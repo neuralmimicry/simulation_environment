@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!--
+SPDX-FileCopyrightText: masterkiga
+SPDX-License-Identifier: MIT
+
+Licensed under the MIT License. See LICENSE in the project root.
+-->
 <project version="4">
   <component name="VcsDirectoryMappings">
     <mapping directory="" vcs="Git" />

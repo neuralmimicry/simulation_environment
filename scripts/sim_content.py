@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
 """Authoritative bounded procedural content compiler. No random global state or assets.
 
 All primitive dimensions are full extents, Z-up; angles are radians around Z.

@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
 #include <webots/Supervisor.hpp>
 #include <device_mapper.hpp>
 #include "coalesced_frame_metrics.hpp"

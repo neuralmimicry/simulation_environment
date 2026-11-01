@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
 // Webots NAO controller that talks to the NN server over Unix datagram sockets (UDS)
 // Instead of linking the Rust FFI in-process, this controller sends sensor frames
 // to a separate Rust process (nn_uds_server) and receives actuator outputs back.

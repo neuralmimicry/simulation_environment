@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: masterkiga
+// SPDX-License-Identifier: MIT
+//
+// Licensed under the MIT License. See LICENSE in the project root.
 #include "coalesced_frame_metrics.hpp"
 #include "inference_retry_policy.hpp"
 #include "neural_effectors.hpp"

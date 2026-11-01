@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
 """Probe one Webots API robot against a local, bounded neural activity stub.
 
 Run one --kind per process. The output is synthetic and proves controller,

@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
 set -euo pipefail
 
 source_world="${1:?usage: preserve-runtime-viewpoint.sh SOURCE_WORLD RUNTIME_WORLD}"

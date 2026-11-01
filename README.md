@@ -270,3 +270,14 @@ also accepts the shared Customers session cookie for the handoff. Cookie-based
 exchange is restricted to HTTPS requests originating from the commercial site
 or the Webots host and is validated by the internal Customers `/api/session`
 endpoint before the broker creates its own Webots session.
+
+
+## License
+
+All original NeuralMimicry and masterkiga source code that the project owners
+have authority to release is licensed under the MIT License. See LICENSE.
+Copyright notices identify the actual rights holders. Third-party components
+retain their required notices and licence terms. Separately licensed
+non-code assets are identified in their locations.
+
+Webots, NAO/OEM assets and separately installed runtime components retain their own terms; this MIT grant covers original repository source and configuration only.

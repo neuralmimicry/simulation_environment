@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
 CXX_SOURCES = nm_ecology_supervisor.cpp
 WEBOTS_HOME ?= /usr/local/webots
 .DEFAULT_GOAL := all
