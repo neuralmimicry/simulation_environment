@@ -121,8 +121,16 @@ def main() -> int:
                          ("dock", "pad"), ("dock", "bar"), ("dock", "light"), ("npc", "def")):
         check(f"DEF {play[section][key]} " in world, f"world lacks DEF {play[section][key]}")
     for section in ("button", "dock"):
-        check(re.search(rf'TouchSensor \{{\n[^}}]*name "{play[section]["sensor"]}"', world)
-              is not None, f"supervisor lacks TouchSensor {play[section]['sensor']}")
+        sensor = re.search(rf'TouchSensor \{{\n\s+translation \S+ \S+ (\S+)\n\s+name '
+                           rf'"{play[section]["sensor"]}"\n\s+boundingObject \w+ \{{([^}}]*)\}}',
+                           world)
+        check(sensor is not None, f"supervisor lacks TouchSensor {play[section]['sensor']}")
+        if sensor:
+            # A pad resting exactly on the static floor reads as permanently touched.
+            height = float((re.search(r"(?:size \S+ \S+|height) (\S+)", sensor.group(2))
+                            or [None, "0"])[1])
+            check(float(sensor.group(1)) - height / 2 > 1e-4,
+                  f"TouchSensor {play[section]['sensor']} must sit above the floor")
     for spot in play["rearrange"]["spots"]:
         check(interior["min_x"] < spot[0] < interior["max_x"]
               and interior["min_y"] < spot[1] < interior["max_y"],

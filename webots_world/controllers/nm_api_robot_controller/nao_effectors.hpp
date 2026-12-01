@@ -9,6 +9,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -234,6 +236,26 @@ inline std::vector<std::string> parse_motion_joint_names(const std::string &head
     ++index;
   }
   return names;
+}
+
+// First pose of a Webots .motion file: "<time>,<pose name>,<value>,..." with
+// "*" for joints the pose leaves unchanged. Returns one entry per header joint
+// (NaN for "*" or unparsable values).
+inline std::vector<double> parse_motion_pose(const std::string &pose_line, std::size_t joints) {
+  std::vector<double> values(joints, std::numeric_limits<double>::quiet_NaN());
+  std::stringstream stream(pose_line);
+  std::string token;
+  std::size_t index = 0;
+  while (std::getline(stream, token, ',')) {
+    if (index >= 2 && index - 2 < joints && token != "*") {
+      char *end = nullptr;
+      const double value = std::strtod(token.c_str(), &end);
+      if (end != token.c_str() && std::isfinite(value))
+        values[index - 2] = value;
+    }
+    ++index;
+  }
+  return values;
 }
 
 // Move at most max_delta towards the target in one control step.

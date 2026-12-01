@@ -453,15 +453,16 @@ Robot {
   supervisor TRUE
   controller "nm_ecology_supervisor"
   # Contact sensors for the NAO play area's button and dock. They are static
-  # 8 mm pads on the floor; any foot, ball or rover resting on one counts.
+  # 8 mm pads held 1 mm above the floor (touching the floor would read as a
+  # permanent contact); any foot, ball or rover resting on one counts.
   children [
     TouchSensor {
-      translation -0.2 -6.55 0.004
+      translation -0.2 -6.55 0.005
       name "nm_play_button"
       boundingObject Box { size 0.3 0.3 0.008 }
     }
     TouchSensor {
-      translation -1.6 -4.75 0.004
+      translation -1.6 -4.75 0.005
       name "nm_play_dock"
       boundingObject Cylinder { radius 0.22 height 0.008 }
     }

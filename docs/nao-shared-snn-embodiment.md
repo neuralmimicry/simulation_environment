@@ -172,7 +172,9 @@ self-righting.
 - **Fall detection.** A fall is a torso tilt above 50° sustained for 2 s,
   using the low-passed accelerometer.
 - **Face-down falls.** The controller plays `StandUpFromFront`, up to 2
-  attempts.
+  attempts. Before each attempt it eases the limbs into the motion's prone
+  first frame over 1 s, because `Motion::play()` would snap every joint there
+  at once.
 - **Back falls, side falls, failed stand-ups, and leaving the region.** The
   supervisor API resets the NAO to its home pad. It places each hinge in the
   stand pose (`setJointPosition`), sets translation and rotation, and calls
@@ -292,6 +294,62 @@ effects (lamp light, dock glow) reach the NAO through vision.
 
 ## Verification
 
-See `scripts/qa/probe_shared_nao_body.py`. It runs headless with
-`--no-rendering` against a scripted local AARNN stub, one scenario per
-process. Results from the change's local QA run are in the pull request.
+`scripts/qa/probe_shared_nao_body.py --scenario flat|shared|fall|speed`
+runs Webots headless (`--batch --mode=fast --no-rendering`) against a scripted
+local AARNN stub, one scenario per process. The stub returns plain 2xx for
+admitted frames, 202 deferrals, and chosen output indices. That proves
+plumbing, body control and world interaction, not trained-network behaviour.
+
+Local results from 2026-12-01:
+
+- **Environment.** Ubuntu 26.04 laptop, Webots R2025a, Mesa llvmpipe under
+  Xvfb, 12 GB memory cap. The host was heavily loaded by other work (load
+  average 15–34).
+- **Alignment.** 32 senses / 16 commands connected with the NAO contracts.
+  24 of 24 joints and 8 of 8 motion primitives loaded. Frames used spike
+  indices 0–31 only.
+- **Flat floor.**
+  - Silent: 0.000 m displacement.
+  - `walk_forward` for 22 s: 0.70 m.
+  - `turn_left` for 16 s: +3.17 rad.
+  - Upright 100 % throughout.
+  - Gaze-left commands turned the head: `head_yaw_left` appeared in 69 of
+    72 frames.
+- **Deferral.**
+  - 4 deferred POSTs, never closer than 1.8 s apart.
+  - 0 activity reads while deferred.
+  - The running step finished; the NAO then stood still for 23 s (0.000 m).
+- **Falls.**
+  - Pushed face down three times: upright again (≥ 5 s) after 6.9 s by
+    `StandUpFromFront`, and after 9.6 s and 15.7 s by a reset when the
+    stand-up tipped backwards or failed twice.
+  - Laid on its back: reset once the 15 s rate limit allowed; upright 9.8 s
+    after being laid down.
+- **Play area, NAO walking into it.** It pushed the red ball 0.38 m ahead of
+  it, knocked the skittle over (displaced 0.49 m; its colour changed), and
+  caught the gate, which swung 0.33 rad and sprang back to 0.
+- **Rover.** It covered 14.7 m in 148 s and was moving 72 % of the time.
+- **Upkeep.** A ball thrown over the wall was returned home after 2.06 s.
+- **Button.** Each new contact toggled the lamp: on for a ball, off for the
+  NAO stepping on it (plus two toggles by rolling bodies).
+- **Dock.** 25 s with the NAO on it raised the charge to 1.0 and the light
+  from 0.05 to 0.65.
+- **Senses, mean input spikes per frame, without objects (flat floor) → with
+  objects (play area):**
+  - Standing: vision 0 → 0.07–0.23 ON and 0.04–0.23 OFF (the rover moving
+    in view).
+  - Walking: sonar 0 → 1.16, bumpers 0 → 0.04.
+  - Turning: sonar 0 → 1.79, vision ON/OFF 0.9/0.6 → 1.7/1.8 (wall stripes).
+- **Simulation cost, 40 s fast-mode runs with silent output.** CPU seconds of
+  the whole Webots process tree per simulated second:
+
+  | World | CPU-s per sim-s | Speed |
+  |---|---|---|
+  | Before: Hexapod body | 22.1 | 0.06x |
+  | NAO, no play area | 4.8 | 0.34x |
+  | NAO and play area | 6.3 | 0.23x |
+
+  The old body's camera was enabled at the 8 ms physics step through
+  `DeviceMapper`, so the scene was rendered every step. Here, llvmpipe renders
+  in software; on sm00's GPU the absolute numbers will be lower. The play
+  area's own cost is about +1.5 CPU-s per sim-s over the bare NAO.

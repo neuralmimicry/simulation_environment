@@ -7,6 +7,7 @@
 
 Scenarios (run one per process; Webots runs headless with --no-rendering):
 
+  fall    Three forward pushes on a flat floor: StandUpFromFront versus resets.
   flat    NAO alone on a flat floor. Checks the 32/16 channel alignment,
           standing while silent, forward and turn primitives, deferral (HTTP
           202) handling and fall recovery (forward push and a back fall).
@@ -430,11 +431,15 @@ def run_flat(args, out):
     if paused and resumed:
         # Frame steps use the shared 32 ms source-sequence quantum.
         start_s, end_s = int(paused.group(1)) * 0.032, int(resumed.group(1)) * 0.032
-        running = [t for _, t in timed if t <= start_s]
-        settle_s = (max(running) + 3.0) if running else start_s
+        # Any primitive executing at the pause (Forwards lasts 2.6 s) has
+        # finished 3 s later; from then on the body must stand still.
+        settle_s = start_s + 3.0
         pause_window = {
             "paused_sim_s": round(start_s, 2), "resumed_sim_s": round(end_s, 2),
-            "primitives_started_while_paused": sum(1 for _, t in timed if start_s < t < end_s),
+            # Primitive-start log lines are rate-limited after the first ten,
+            # so the trace below (no displacement) is the stronger evidence.
+            "logged_primitive_starts_while_paused": sum(1 for _, t in timed
+                                                         if start_s < t < end_s),
             # Stop before the scripted push so only standing is measured.
             "after_running_primitive_finished": seg(max(start_s, settle_s),
                                                     min(end_s, PUSH_S - 0.1)),
@@ -468,6 +473,49 @@ def run_flat(args, out):
                         "max_spike_index": max((max(i["spikes"]) for i in stub.injects
                                                 if i["spikes"]), default=None)}
     return report, log
+
+
+def run_fall(args, out):
+    """Repeated forward pushes on a flat floor: self-righting versus resets."""
+    binding = site_binding()
+    pushes = [8.0, 48.0, 88.0]
+    plan = {"robot": SLOT, "sample_s": 0.1, "end_s": args.duration or 125.0,
+            "actions": [{"t": t, "kind": "force", "force": [55.0, 0.0, 0.0], "relative": True,
+                         "repeat": 31} for t in pushes]}
+    stub = Stub([(0, 10000, "silent", [])], args.latency_ms)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), stub.handler())
+    Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        project, world = prepare_project(out, flat_world(nao_node_text(WORLD.read_text())))
+        fleet = write_fleet(out, server.server_port, binding)
+        code, wall, log = run_webots(out, world, base_env(out, fleet, plan), args.timeout,
+                                     args.memory_max)
+    finally:
+        server.shutdown()
+        server.server_close()
+    samples = json.loads((out / "trace.json").read_text()).get("samples", [])
+    episodes = []
+    for start, end in zip(pushes, pushes[1:] + [plan["end_s"]]):
+        rows = window(samples, start, end)
+        stand_ups = [float(t) for t in re.findall(
+            r"nao self-righting robot=\S+ sim_s=([\d.]+)", log) if start <= float(t) < end]
+        resets = [float(t) for t in re.findall(
+            r"nao reset to home robot=\S+ reason=\S+ sim_s=([\d.]+)", log)
+            if start <= float(t) < end]
+        fell = next((r["t"] for r in rows if r["robot"]["up_z"] < 0.5), None)
+        upright = next((r["t"] for r in rows if fell and r["t"] > fell + 2.5
+                        and r["robot"]["up_z"] > 0.94), None)
+        method = None
+        if upright is not None:
+            method = "reset" if any(t <= upright for t in resets) else (
+                "stand_up" if stand_ups else "none_needed")
+        episodes.append({"push_s": start, "fell": fell is not None,
+                         "stand_up_attempts": len(stand_ups), "resets": len(resets),
+                         "upright_again_after_s": round(upright - start, 2) if upright else None,
+                         "recovered_by": method})
+    return {"scenario": "fall", "returncode": code, "wall_s": round(wall, 1),
+            "episodes": episodes,
+            "falls": re.findall(r"nao fall detected robot=\S+ sim_s=\S+ kind=(\S+)", log)}, log
 
 
 SENSE_GROUPS = {
@@ -708,7 +756,7 @@ def run_speed(args, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--scenario", choices=["flat", "shared", "speed"], required=True)
+    parser.add_argument("--scenario", choices=["flat", "shared", "speed", "fall"], required=True)
     parser.add_argument("--variant", choices=["before", "nao_only", "nao_play_area"],
                         default="nao_play_area", help="speed scenario world variant")
     parser.add_argument("--before-ref", default="origin/main",
@@ -722,7 +770,8 @@ def main():
     suffix = f"-{args.variant}" if args.scenario == "speed" else ""
     out = args.out / f"{args.scenario}{suffix}-{time.strftime('%Y%m%dT%H%M%S')}"
     out.mkdir(parents=True, exist_ok=True)
-    runner = {"flat": run_flat, "shared": run_shared, "speed": run_speed}[args.scenario]
+    runner = {"flat": run_flat, "shared": run_shared, "speed": run_speed,
+              "fall": run_fall}[args.scenario]
     report, _ = runner(args, out)
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))

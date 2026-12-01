@@ -230,7 +230,11 @@ class NaoBody {
         std::cout << "[nm_api_robot] nao self-righting robot=" << robot_name_
                   << " sim_s=" << sim_ms * 0.001 << " action=stand_up_from_front"
                   << " attempt=" << safety_.stand_up_attempts() << std::endl;
-        play(NaoPrimitive::stand_up_from_front, sim_ms);
+        // Ease the limbs into the motion's first (prone) frame before playing
+        // it; Motion::play() would otherwise snap every joint there at once
+        // and can kick the lying body onto its side.
+        stand_up_play_at_ms_ = sim_ms + kStandUpPrepareMs;
+        seed_commands_from_sensors();
         break;
       case NaoRecoveryAction::reset_to_home:
         reset_to_home(sim_ms);
@@ -250,7 +254,12 @@ class NaoBody {
                 << " sim_s=" << sim_ms * 0.001 << " recoveries=" << safety_.recoveries()
                 << " resets=" << safety_.resets() << std::endl;
 
-    if (current_ == NaoPrimitive::none) {
+    if (stand_up_play_at_ms_ >= 0.0 && sim_ms >= stand_up_play_at_ms_) {
+      stand_up_play_at_ms_ = -1.0;
+      play(NaoPrimitive::stand_up_from_front, sim_ms);
+    }
+
+    if (current_ == NaoPrimitive::none && stand_up_play_at_ms_ < 0.0) {
       const NaoPrimitive next = effectors_.select(sim_ms, available_, safety_.body_ready());
       if (next != NaoPrimitive::none) {
         const double vote = effectors_.trace(nao_primitive_command_channel(next), sim_ms);
@@ -349,10 +358,19 @@ class NaoBody {
         continue;
       }
       motion->setLoop(false);
-      for (const auto &joint : parse_motion_joint_names(header))
+      const auto joints = parse_motion_joint_names(header);
+      std::string first_pose;
+      std::getline(file, first_pose);
+      const auto pose = parse_motion_pose(first_pose, joints.size());
+      for (std::size_t k = 0; k < joints.size(); ++k)
         for (std::size_t j = 0; j < kNaoStandJoints; ++j)
-          if (joint == stand[j].joint)
+          if (joints[k] == stand[j].joint) {
             owned_[i].set(j);
+            if (primitive == NaoPrimitive::stand_up_from_front && std::isfinite(pose[k])) {
+              stand_up_first_pose_[j] = pose[k];
+              stand_up_first_mask_.set(j);
+            }
+          }
       motions_[i] = std::move(motion);
       available_[i] = true;
     }
@@ -432,10 +450,14 @@ class NaoBody {
     const std::size_t index = nao_primitive_index(current_);
     if (index < kNaoPrimitiveCount && motions_[index])
       motions_[index]->stop();
-    if (current_ == NaoPrimitive::stand_up_from_front)
+    if (current_ == NaoPrimitive::stand_up_from_front) {
       safety_.on_stand_up_finished();
-    else if (current_ != NaoPrimitive::none)
+      // The motion ends straight-legged with the body still swaying; hold
+      // that pose until it settles before folding into the crouched stance.
+      hold_pose_until_ms_ = sim_ms + kStandUpSettleMs;
+    } else if (current_ != NaoPrimitive::none) {
       effectors_.on_primitive_finished(sim_ms);
+    }
     current_ = NaoPrimitive::none;
     // Continue from where the motion left each joint, not from a stale target.
     seed_commands_from_sensors();
@@ -476,6 +498,8 @@ class NaoBody {
       reason = "stand_up_failed";
     if (current_ != NaoPrimitive::none)
       stop_motion(sim_ms);
+    stand_up_play_at_ms_ = -1.0;
+    hold_pose_until_ms_ = -1.0;
     const auto &stand = nao_stand_pose();
     std::size_t joints_placed = 0;
     for (std::size_t j = 0; j < kNaoStandJoints; ++j) {
@@ -531,6 +555,10 @@ class NaoBody {
         target[j] = posture.l_shoulder_pitch;
       else if (j == nao_joint::r_shoulder_pitch)
         target[j] = posture.r_shoulder_pitch;
+      if (stand_up_play_at_ms_ >= 0.0 && stand_up_first_mask_.test(j))
+        target[j] = stand_up_first_pose_[j];
+      if (sim_ms < hold_pose_until_ms_)
+        target[j] = last_command_[j];
       const bool owned = owner < kNaoPrimitiveCount && owned_[owner].test(j);
       // Primitives own their joints; writing them here would fight the gait.
       free_joint[j] = motors_[j] && !owned;
@@ -581,6 +609,8 @@ class NaoBody {
   }
 
   static constexpr double kPostureSlewRadPerS = 1.5;
+  static constexpr double kStandUpPrepareMs = 1000.0;
+  static constexpr double kStandUpSettleMs = 1500.0;
   static constexpr int kRetinaCols = 16;
   static constexpr int kRetinaRows = 12;
 
@@ -620,6 +650,10 @@ class NaoBody {
   std::array<bool, kNaoPrimitiveCount> available_{};
   std::array<std::bitset<kNaoStandJoints>, kNaoPrimitiveCount> owned_{};
   NaoPrimitive current_ = NaoPrimitive::none;
+  double stand_up_play_at_ms_ = -1.0;
+  double hold_pose_until_ms_ = -1.0;
+  std::array<double, kNaoStandJoints> stand_up_first_pose_{};
+  std::bitset<kNaoStandJoints> stand_up_first_mask_;
   std::array<std::uint64_t, kNaoPrimitiveCount> primitive_counts_{};
   std::uint64_t primitives_started_ = 0;
   double next_primitive_log_ms_ = 0.0;

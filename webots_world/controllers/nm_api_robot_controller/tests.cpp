@@ -253,6 +253,9 @@ void test_nao_motion_helpers() {
       "#WEBOTS_MOTION,V1.0,LHipYawPitch,LHipRoll,LHipPitch,LKneePitch\r");
   assert(joints.size() == 4 && joints.front() == "LHipYawPitch");
   assert(parse_motion_joint_names("garbage,V1.0,HeadYaw").empty());
+  const auto pose = parse_motion_pose("00:00:000,Pose1,1.56552,-0.33,*,0,bad", 5);
+  assert(near(pose[0], 1.56552) && near(pose[1], -0.33) && std::isnan(pose[2]));
+  assert(near(pose[3], 0.0) && std::isnan(pose[4]));
   assert(near(slew_toward(0.0, 1.0, 0.1), 0.1));
   assert(near(slew_toward(0.0, -0.05, 0.1), -0.05));
   // Leg chain from straight to crouch: hip and ankle stay at minus half the
