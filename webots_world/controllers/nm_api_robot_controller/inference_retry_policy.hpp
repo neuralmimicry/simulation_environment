@@ -15,6 +15,9 @@ inline constexpr std::chrono::seconds kSameFrameRetryWindow{120};
 
 enum class InjectionResult {
   admitted,
+  // 2xx with status "deferred": the brain is busy with a Gail-mirrored
+  // stimulus, so this frame was not injected and must not be retried as-is.
+  deferred,
   retryable_failure,
   permanent_failure,
 };

@@ -3,7 +3,11 @@
 //
 // Licensed under the MIT License. See LICENSE in the project root.
 #include "coalesced_frame_metrics.hpp"
+#include "exploration_gate.hpp"
 #include "inference_retry_policy.hpp"
+#include "nao_effectors.hpp"
+#include "nao_safety.hpp"
+#include "nao_senses.hpp"
 #include "neural_effectors.hpp"
 
 #include <algorithm>
@@ -11,8 +15,462 @@
 #include <chrono>
 #include <cmath>
 #include <iomanip>
+#include <iostream>
+#include <regex>
+#include <set>
 #include <sstream>
+#include <string>
 #include <vector>
+
+#ifdef NDEBUG
+#error "tests.cpp relies on assert(); build it without NDEBUG"
+#endif
+
+namespace {
+
+bool near(double a, double b, double tolerance = 1e-6) { return std::fabs(a - b) <= tolerance; }
+
+void test_deferral_contract() {
+  using nm_webots::classify_inject_reply;
+  // The parallel AARNN change answers 202 with a deferral while it mirrors Gail.
+  const auto deferred = classify_inject_reply(
+      202,
+      R"({"status":"deferred","reason":"llm_mirror_active","retry_after_ms":1800,)"
+      R"("llm_mirror":{"active":true,"idle_ms":1200,"hold_ms":3000}})");
+  assert(deferred.deferred);
+  assert(deferred.retry_after_ms == 1800);
+  assert(deferred.reason == "llm_mirror_active");
+  assert(deferred.llm_mirror.present && deferred.llm_mirror.active);
+  assert(deferred.llm_mirror.idle_known && deferred.llm_mirror.idle_ms == 1200);
+  assert(deferred.llm_mirror.hold_ms == 3000);
+
+  // Today's server: 2xx without a status field is an admitted frame.
+  for (const char *legacy : {"", "{}", R"({"ok":true})", R"({"status":"accepted"})", "not json",
+                             "[1,2]"}) {
+    assert(!classify_inject_reply(200, legacy).deferred);
+    assert(!classify_inject_reply(202, legacy).deferred);
+  }
+  assert(!classify_inject_reply(204, "").deferred);
+
+  // Back-off hints are bounded; missing or malformed hints use the default.
+  const auto hint = [](const std::string &value) {
+    return classify_inject_reply(202, R"({"status":"deferred","retry_after_ms":)" + value + "}")
+        .retry_after_ms;
+  };
+  assert(hint("5") == nm_webots::kMinDeferralRetryMs);
+  assert(hint("-40") == nm_webots::kMinDeferralRetryMs);
+  assert(hint("1e9") == nm_webots::kMaxDeferralRetryMs);
+  assert(hint(R"("soon")") == nm_webots::kDefaultDeferralRetryMs);
+  assert(hint("null") == nm_webots::kDefaultDeferralRetryMs);
+  const auto no_hint = classify_inject_reply(202, R"({"status":"deferred"})");
+  assert(no_hint.deferred && no_hint.retry_after_ms == nm_webots::kDefaultDeferralRetryMs);
+  assert(no_hint.reason == "unspecified" && !no_hint.llm_mirror.present);
+
+  // Activity may carry llm_mirror with a null idle time.
+  const auto activity = nlohmann::json::parse(
+      R"({"sim_step":4,"llm_mirror":{"active":false,"idle_ms":null,"hold_ms":3000}})");
+  const auto mirror = nm_webots::parse_llm_mirror(activity);
+  assert(mirror.present && !mirror.active && !mirror.idle_known && mirror.hold_ms == 3000);
+  assert(!nm_webots::parse_llm_mirror(nlohmann::json::parse(R"({"sim_step":4})")).present);
+
+  // Deferral is not a failure class: retry policy for 4xx/5xx is unchanged.
+  assert(nm_webots::classify_injection_failure(false, 503) ==
+         nm_webots::InjectionResult::retryable_failure);
+
+  nm_webots::ExplorationGate gate;
+  assert(!gate.on_admitted(0.0).changed);
+  const auto paused = gate.on_deferred(100.0);
+  assert(paused.changed && gate.paused() && paused.deferred_frames == 1);
+  const auto still = gate.on_deferred(2000.0);
+  assert(!still.changed && still.deferred_frames == 2);
+  const auto resumed = gate.on_admitted(4100.0);
+  assert(resumed.changed && !gate.paused());
+  assert(near(resumed.paused_ms, 4000.0) && resumed.deferred_frames == 2);
+  assert(!gate.on_admitted(4200.0).changed);
+}
+
+void test_nao_channel_names() {
+  const std::regex sensor_regex("^nao_s_[0-9]{2}_.*$");
+  const std::regex actuator_regex("^nao_o_[0-9]{2}_.*$");
+  std::set<std::string> unique;
+  for (std::size_t i = 0; i < nm_webots::kNaoSenseChannels; ++i) {
+    const std::string name = nm_webots::nao_sense_channel_names()[i];
+    assert(std::regex_match(name, sensor_regex));
+    std::ostringstream prefix;
+    prefix << "nao_s_" << std::setw(2) << std::setfill('0') << i << "_";
+    assert(name.rfind(prefix.str(), 0) == 0);  // The index is in the name.
+    unique.insert(name);
+  }
+  assert(unique.size() == 32);
+  unique.clear();
+  for (std::size_t i = 0; i < nm_webots::kNaoCommandChannels; ++i) {
+    const std::string name = nm_webots::nao_command_channel_names()[i];
+    assert(std::regex_match(name, actuator_regex));
+    std::ostringstream prefix;
+    prefix << "nao_o_" << std::setw(2) << std::setfill('0') << i << "_";
+    assert(name.rfind(prefix.str(), 0) == 0);
+    unique.insert(name);
+  }
+  assert(unique.size() == 16);
+}
+
+void test_nao_standing_default() {
+  using namespace nm_webots;
+  NaoEffectors effectors;
+  std::array<bool, kNaoPrimitiveCount> all{};
+  all.fill(true);
+  // No output spikes: no primitive and exactly the standing posture.
+  assert(effectors.select(0.0, all) == NaoPrimitive::none);
+  assert(effectors.select(60000.0, all) == NaoPrimitive::none);
+  const auto posture = effectors.posture(1000.0);
+  const auto &stand = nao_stand_pose();
+  assert(near(posture.head_yaw, stand[nao_joint::head_yaw].position));
+  assert(near(posture.head_pitch, stand[nao_joint::head_pitch].position));
+  assert(near(posture.l_shoulder_pitch, stand[nao_joint::l_shoulder_pitch].position));
+  assert(near(posture.r_shoulder_pitch, stand[nao_joint::r_shoulder_pitch].position));
+  // The stand pose is the walk-ready crouch with arms down, not the joint
+  // mid-range a 0.5 command would give (shoulders mid-range is arms forward).
+  for (const auto &joint : stand) {
+    assert(joint.position >= joint.min_position && joint.position <= joint.max_position);
+  }
+  assert(stand[nao_joint::l_shoulder_pitch].position > 1.5);
+  assert(near(stand[14].position + stand[15].position + stand[16].position, 0.0));
+  assert(std::string(stand[15].joint) == "LKneePitch" && stand[15].position > 0.9);
+  assert(effectors.active_channels(0.0) == 0);
+}
+
+void test_nao_vote_and_hysteresis() {
+  using namespace nm_webots;
+  std::array<bool, kNaoPrimitiveCount> all{};
+  all.fill(true);
+  NaoEffectors effectors;
+  effectors.observe(nao_cmd::walk_forward, 1000.0);
+  assert(effectors.select(1008.0, all) == NaoPrimitive::walk_forward);
+  effectors.on_primitive_started(NaoPrimitive::walk_forward, 1008.0);
+  // A primitive always runs to completion: nothing else may start meanwhile.
+  effectors.observe(nao_cmd::turn_left, 1500.0);
+  effectors.observe(nao_cmd::turn_left, 1600.0);
+  assert(effectors.running() == NaoPrimitive::walk_forward);
+  assert(effectors.select(1700.0, all) == NaoPrimitive::none);
+  effectors.on_primitive_finished(3600.0);
+  // A short refractory settle, then the pending turn command wins.
+  assert(effectors.select(3700.0, all) == NaoPrimitive::none);
+  assert(effectors.select(3950.0, all) == NaoPrimitive::turn_left);
+  effectors.on_primitive_started(NaoPrimitive::turn_left, 3950.0);
+  effectors.on_primitive_finished(6800.0);
+  // Votes were spent and old evidence decayed: the robot stands.
+  assert(effectors.select(7200.0, all) == NaoPrimitive::none);
+
+  // Traces saturate: a long burst stops driving the body soon after it ends.
+  NaoEffectors burst;
+  for (int i = 0; i < 40; ++i)
+    burst.observe(nao_cmd::walk_forward, i * 100.0);
+  assert(burst.trace(nao_cmd::walk_forward, 3900.0) <= 3.0 + 1e-9);
+  assert(burst.select(3900.0 + 3000.0, all) == NaoPrimitive::walk_forward);
+  assert(burst.select(3900.0 + 3500.0, all) == NaoPrimitive::none);
+
+  // Old single spikes fade below the vote threshold.
+  NaoEffectors stale;
+  stale.observe(nao_cmd::walk_forward, 0.0);
+  assert(stale.select(5000.0, all) == NaoPrimitive::none);
+
+  // Hysteresis: the incumbent keeps going against a slightly stronger rival.
+  NaoEffectors incumbent;
+  incumbent.observe(nao_cmd::walk_forward, 0.0);
+  incumbent.on_primitive_started(NaoPrimitive::walk_forward, 0.0);
+  incumbent.on_primitive_finished(2600.0);
+  incumbent.observe(nao_cmd::walk_forward, 2700.0);
+  incumbent.observe(nao_cmd::turn_right, 2700.0);
+  incumbent.observe(nao_cmd::turn_right, 2700.0);
+  incumbent.observe(nao_cmd::walk_forward, 2800.0);
+  // forward ~1.96, turn ~1.92 decayed; bonus keeps forward ahead.
+  assert(incumbent.select(2950.0, all) == NaoPrimitive::walk_forward);
+
+  // Antagonists cancel; hold_still inhibits; missing motions are skipped.
+  NaoEffectors conflict;
+  conflict.observe(nao_cmd::walk_forward, 0.0);
+  conflict.observe(nao_cmd::walk_backward, 0.0);
+  assert(conflict.select(10.0, all) == NaoPrimitive::none);
+  NaoEffectors held;
+  held.observe(nao_cmd::sidestep_left, 0.0);
+  held.observe(nao_cmd::hold_still, 0.0);
+  assert(held.select(10.0, all) == NaoPrimitive::none);
+  NaoEffectors partial;
+  partial.observe(nao_cmd::hand_wave, 0.0);
+  auto no_wave = all;
+  no_wave[nao_primitive_index(NaoPrimitive::hand_wave)] = false;
+  assert(partial.select(10.0, no_wave) == NaoPrimitive::none);
+  assert(partial.select(10.0, all) == NaoPrimitive::hand_wave);
+  // The safety layer can veto brain commands while the body is not ready.
+  assert(partial.select(10.0, all, false) == NaoPrimitive::none);
+  // The reserved self-righting channel cannot be voted for.
+  for (std::size_t channel = 0; channel < kNaoCommandChannels; ++channel)
+    partial.observe(channel, 20.0);
+  assert(partial.select(30.0, all) != NaoPrimitive::stand_up_from_front);
+}
+
+void test_nao_pause_and_posture() {
+  using namespace nm_webots;
+  std::array<bool, kNaoPrimitiveCount> all{};
+  all.fill(true);
+  NaoEffectors effectors;
+  for (int i = 0; i < 10; ++i)
+    effectors.observe(nao_cmd::gaze_left, 0.0);
+  const auto turned = effectors.posture(0.0);
+  assert(turned.head_yaw > 0.85 && turned.head_yaw <= 0.9 + 1e-9);  // Bounded.
+  effectors.observe(nao_cmd::gaze_up, 0.0);
+  assert(effectors.posture(0.0).head_pitch < -0.1);  // NAO pitch up is negative.
+  for (int i = 0; i < 5; ++i)
+    effectors.observe(nao_cmd::left_arm_raise, 0.0);
+  const auto raised = effectors.posture(0.0);
+  assert(raised.l_shoulder_pitch < 1.745 - 1.1 && raised.l_shoulder_pitch >= 1.745 - 1.2 - 1e-9);
+  assert(near(raised.r_shoulder_pitch, 1.745));
+  // Offsets decay back to the stand pose without further spikes.
+  const auto later = effectors.posture(20000.0);
+  assert(std::fabs(later.head_yaw) < 0.01 && std::fabs(later.l_shoulder_pitch - 1.745) < 0.01);
+
+  // Deferral: running primitive keeps going, nothing new starts, posture
+  // returns to standing and stale votes are dropped for the resume.
+  effectors.observe(nao_cmd::walk_forward, 100.0);
+  effectors.on_primitive_started(effectors.select(100.0, all), 100.0);
+  assert(effectors.running() == NaoPrimitive::walk_forward);
+  effectors.observe(nao_cmd::turn_right, 200.0);
+  effectors.set_paused(true);
+  assert(effectors.running() == NaoPrimitive::walk_forward);
+  effectors.observe(nao_cmd::turn_right, 300.0);  // Ignored while paused.
+  effectors.on_primitive_finished(2700.0);
+  assert(effectors.select(3500.0, all) == NaoPrimitive::none);
+  assert(near(effectors.posture(3500.0).head_yaw, 0.0));
+  effectors.set_paused(false);
+  assert(effectors.select(3600.0, all) == NaoPrimitive::none);
+  effectors.observe(nao_cmd::turn_right, 3700.0);
+  assert(effectors.select(3710.0, all) == NaoPrimitive::turn_right);
+}
+
+void test_nao_motion_helpers() {
+  using namespace nm_webots;
+  const auto joints = parse_motion_joint_names(
+      "#WEBOTS_MOTION,V1.0,LHipYawPitch,LHipRoll,LHipPitch,LKneePitch\r");
+  assert(joints.size() == 4 && joints.front() == "LHipYawPitch");
+  assert(parse_motion_joint_names("garbage,V1.0,HeadYaw").empty());
+  assert(near(slew_toward(0.0, 1.0, 0.1), 0.1));
+  assert(near(slew_toward(0.0, -0.05, 0.1), -0.05));
+  // Leg chain from straight to crouch: hip and ankle stay at minus half the
+  // knee throughout, so the torso remains upright while it lowers.
+  std::array<double, 3> chain{0.0, 0.0, 0.0};
+  const std::array<double, 3> crouch{-0.525, 1.05, -0.525};
+  const std::array<bool, 3> member{true, true, true};
+  for (int step = 0; step < 20; ++step) {
+    slew_group_toward(chain, crouch, member, 0.012);
+    assert(near(chain[0] + chain[1] + chain[2], 0.0, 1e-9));
+    assert(std::fabs(chain[1]) <= 0.012 * (step + 1) + 1e-9);
+  }
+  for (int step = 0; step < 200; ++step)
+    slew_group_toward(chain, crouch, member, 0.012);
+  assert(near(chain[1], 1.05) && near(chain[0], -0.525));
+}
+
+void test_nao_senses() {
+  using namespace nm_webots;
+  NaoSenses senses;
+  NaoRawSenses raw;
+  raw.sole_force_left_n = 25.2;  // Measured standing load per sole.
+  raw.sole_force_right_n = 25.2;
+  raw.heading_valid = true;
+  auto values = senses.update(raw, 8.0);
+  for (float value : values)
+    assert(value >= 0.0f && value <= 1.0f);
+  // Quiet standing: both soles loaded, nothing else crosses the threshold.
+  for (std::size_t i = 0; i < kNaoSenseChannels; ++i)
+    assert((values[i] >= 0.5f) == (i == 8 || i == 9));
+
+  raw.sonar_left_m = 0.30;
+  raw.sonar_right_m = 1.00;
+  values = senses.update(raw, 8.0);
+  assert(values[0] >= 0.5f && values[1] < 0.5f);
+  assert(values[2] < 0.5f && values[3] >= 0.99f);
+  raw.sonar_right_m = 1.45;
+  assert(senses.update(raw, 8.0)[3] >= 0.5f);
+  raw.sonar_right_m = 1.60;
+  assert(senses.update(raw, 8.0)[3] < 0.5f);
+  raw.sonar_left_m = raw.sonar_right_m = 2.55;  // No echo.
+  values = senses.update(raw, 8.0);
+  assert(values[0] == 0.0f && values[1] == 0.0f && values[2] == 0.0f && values[3] == 0.0f);
+
+  // A brief bumper tap survives until the next ~100 ms frame.
+  raw.bumpers[2] = true;
+  senses.update(raw, 8.0);
+  raw.bumpers[2] = false;
+  for (int i = 0; i < 12; ++i)
+    values = senses.update(raw, 8.0);
+  assert(values[6] >= 0.5f);
+  for (int i = 0; i < 60; ++i)
+    values = senses.update(raw, 8.0);
+  assert(values[6] < 0.5f);
+
+  // Weight on the left foot.
+  raw.sole_force_left_n = 40.0;
+  raw.sole_force_right_n = 10.0;
+  values = senses.update(raw, 8.0);
+  assert(values[10] >= 0.5f && values[11] < 0.5f && values[9] < 0.5f);
+  raw.sole_force_left_n = raw.sole_force_right_n = 0.0;  // Airborne or lying.
+  values = senses.update(raw, 8.0);
+  assert(values[8] < 0.5f && values[10] == 0.0f && values[11] == 0.0f);
+
+  // Leaning forward 0.2 rad: world-up tips towards the torso's -x axis.
+  raw.up_body = {-std::sin(0.2), 0.0, std::cos(0.2)};
+  values = senses.update(raw, 8.0);
+  assert(values[12] >= 0.5f && values[13] < 0.5f && values[14] < 0.5f && values[15] < 0.5f);
+  raw.up_body = {0.0, std::sin(0.2), std::cos(0.2)};  // Up towards +y: rolled right.
+  values = senses.update(raw, 8.0);
+  assert(values[15] >= 0.5f && values[14] < 0.5f);
+  raw.up_body = {0.0, 0.0, 1.0};
+
+  // Turning left at 0.5 rad/s, including across the +/-pi seam.
+  double heading = kPi - 0.2;
+  for (int i = 0; i < 100; ++i) {
+    heading += 0.5 * 0.008;
+    if (heading > kPi)
+      heading -= 2.0 * kPi;
+    raw.heading_rad = heading;
+    values = senses.update(raw, 8.0);
+  }
+  assert(values[16] >= 0.5f && values[17] < 0.5f);
+  assert(std::fabs(senses.yaw_rate() - 0.5) < 0.05);
+
+  raw.pitch_rate = -0.9;  // Falling backwards.
+  values = senses.update(raw, 8.0);
+  assert(values[19] >= 0.5f && values[18] < 0.5f);
+  raw.pitch_rate = 0.0;
+
+  raw.head_yaw = -0.4;
+  raw.head_pitch = 0.2;
+  values = senses.update(raw, 8.0);
+  assert(values[21] >= 0.5f && values[20] < 0.5f && values[22] >= 0.5f && values[23] < 0.5f);
+
+  // Retina: black start-up frames are ignored, the first real image sets the
+  // baselines, and a small bright object moving right across a dark view
+  // gives ON cells at its new position and OFF cells where it was.
+  raw.retina_cols = 12;
+  raw.retina_rows = 6;
+  raw.retina_fresh = true;
+  raw.retina_cells.assign(72, 0.0f);
+  values = senses.update(raw, 64.0);  // Black frame: ignored.
+  raw.retina_cells.assign(72, 0.2f);
+  auto place_object = [&](int col) {
+    raw.retina_cells.assign(72, 0.2f);
+    for (int row = 2; row < 4; ++row)
+      raw.retina_cells[static_cast<std::size_t>(row * 12 + col)] = 0.8f;
+  };
+  place_object(1);  // In the left third.
+  values = senses.update(raw, 64.0);
+  for (std::size_t i = 24; i < 30; ++i)
+    assert(values[i] < 0.5f);  // First real image only sets baselines.
+  place_object(5);  // Moved into the centre third.
+  values = senses.update(raw, 64.0);
+  assert(values[25] >= 0.5f && values[27] >= 0.5f);  // ON centre, OFF left.
+  assert(values[24] < 0.5f && values[26] < 0.5f && values[28] < 0.5f && values[29] < 0.5f);
+  for (int i = 0; i < 60; ++i)
+    values = senses.update(raw, 64.0);
+  for (std::size_t i = 24; i < 30; ++i)
+    assert(values[i] < 0.5f);  // Adapted: a still scene is silent.
+  // Slow global drift (day-night light) adapts without events.
+  for (int i = 0; i < 100; ++i) {
+    for (auto &cell : raw.retina_cells)
+      cell *= 1.002f;
+    values = senses.update(raw, 64.0);
+    for (std::size_t c = 24; c < 30; ++c)
+      assert(values[c] < 0.5f);
+  }
+  raw.retina_fresh = false;
+
+  raw.gait_active = true;
+  raw.posture_alarm = true;
+  values = senses.update(raw, 8.0);
+  assert(values[30] == 1.0f && values[31] == 1.0f);
+}
+
+void test_nao_fall_recovery() {
+  using namespace nm_webots;
+  // Up vectors derived from Webots R2025a accelerometer readings, (ax,-ay,-az).
+  const std::array<double, 3> upright{-0.001, 0.0, 9.625};
+  const std::array<double, 3> face_down{-9.882, 0.0, -0.613};
+  const std::array<double, 3> face_up{9.906, 0.0, -0.215};
+  const std::array<double, 3> left_side{0.147, -9.298, 0.634};
+  const std::array<double, 3> right_side{3.095, 9.289, 0.211};
+  assert(classify_nao_fall(upright, 0.87) == NaoFallKind::upright);
+  assert(classify_nao_fall(face_down, 0.87) == NaoFallKind::face_down);
+  assert(classify_nao_fall(face_up, 0.87) == NaoFallKind::face_up);
+  assert(classify_nao_fall(left_side, 0.87) == NaoFallKind::side_left);
+  assert(classify_nao_fall(right_side, 0.87) == NaoFallKind::side_right);
+  // Leaning 30 deg while walking is not a fall.
+  assert(classify_nao_fall({-0.5, 0.0, 0.866}, 0.87) == NaoFallKind::upright);
+
+  NaoSafety safety;
+  double t = 0.0;
+  auto run = [&](const std::array<double, 3> &up, double duration_ms) {
+    for (double end = t + duration_ms; t < end; t += 8.0)
+      safety.update(up, t);
+  };
+  run(upright, 1000.0);
+  assert(!safety.fallen() && safety.body_ready());
+  assert(safety.next_action(true) == NaoRecoveryAction::none);
+  // A fall must be sustained for ~2 s before any recovery is attempted.
+  run(face_down, 1900.0);
+  assert(safety.lying() && !safety.fallen() && !safety.body_ready());
+  assert(safety.next_action(true) == NaoRecoveryAction::none);
+  run(face_down, 200.0);
+  assert(safety.fallen());
+  assert(safety.next_action(true) == NaoRecoveryAction::stand_up_from_front);
+  assert(safety.recovering() && safety.alarm());
+  assert(safety.next_action(true) == NaoRecoveryAction::none);  // One at a time.
+  run(face_down, 3700.0);
+  safety.on_stand_up_finished();
+  run(upright, 2000.0);
+  assert(safety.take_recovered_event());
+  assert(!safety.take_recovered_event());
+  assert(safety.recoveries() == 1 && safety.resets() == 0);
+
+  // Repeated face-down failures escalate to a supervisor reset.
+  run(face_down, 2100.0);
+  assert(safety.next_action(true) == NaoRecoveryAction::stand_up_from_front);
+  run(face_down, 3700.0);
+  safety.on_stand_up_finished();
+  run(face_down, 1500.0);  // Settling grace: no action yet.
+  assert(safety.next_action(true) == NaoRecoveryAction::none);
+  run(face_down, 2100.0);
+  assert(safety.next_action(true) == NaoRecoveryAction::reset_to_home);
+  safety.on_reset();
+  assert(safety.resets() == 1 && !safety.body_ready());
+
+  // Back falls go straight to a reset, which is rate-limited with back-off.
+  run(face_up, 2100.0);
+  assert(safety.fallen() && safety.kind() == NaoFallKind::face_up);
+  assert(safety.next_action(true) == NaoRecoveryAction::none);  // 3 s post-reset grace.
+  assert(!safety.take_reset_deferred());
+  run(face_up, 1000.0);
+  assert(safety.next_action(true) == NaoRecoveryAction::none);  // < 15 s since reset.
+  assert(safety.take_reset_deferred());
+  run(face_up, 15000.0);
+  assert(safety.next_action(true) == NaoRecoveryAction::reset_to_home);
+  safety.on_reset();
+  assert(safety.next_reset_allowed_ms() - t >= 29900.0);  // Doubled interval.
+  run(left_side, 2100.0);
+  assert(safety.next_action(false) == NaoRecoveryAction::none);
+  run(left_side, 30000.0);
+  assert(safety.next_action(false) == NaoRecoveryAction::reset_to_home);
+  safety.on_reset();
+  // A long upright spell clears the back-off; out-of-bounds can ask for a reset.
+  run(upright, 31000.0);
+  safety.request_reset();
+  assert(safety.next_action(true) == NaoRecoveryAction::none);  // Still rate-limited.
+  run(upright, 40000.0);
+  assert(safety.next_action(true) == NaoRecoveryAction::reset_to_home);
+  safety.on_reset();
+  assert(safety.next_reset_allowed_ms() - t <= 15000.0 + 1e-6);
+}
+
+}  // namespace
 
 int main() {
   using nm_webots::InjectionResult;
@@ -98,4 +556,14 @@ int main() {
   for (int channel = 0; channel < 8; ++channel)
     fly_commands[channel] = 0.5f;
   assert(fly.apply(fly_commands, 8.0f) == 0.0f);
+
+  test_deferral_contract();
+  test_nao_channel_names();
+  test_nao_standing_default();
+  test_nao_vote_and_hysteresis();
+  test_nao_pause_and_posture();
+  test_nao_motion_helpers();
+  test_nao_senses();
+  test_nao_fall_recovery();
+  std::cout << "nm_api_robot_controller tests passed" << std::endl;
 }

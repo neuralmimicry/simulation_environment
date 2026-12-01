@@ -5,7 +5,9 @@
 #include <webots/Supervisor.hpp>
 #include <device_mapper.hpp>
 #include "coalesced_frame_metrics.hpp"
+#include "exploration_gate.hpp"
 #include "inference_retry_policy.hpp"
+#include "nao_body.hpp"
 #include "neural_effectors.hpp"
 
 #include <curl/curl.h>
@@ -35,12 +37,22 @@ using webots::DeviceMapper;
 using webots::Supervisor;
 
 namespace {
+// Channel contracts between a body and its network. "devices" exposes the
+// DeviceMapper's raw sensors and motors; the NAO contracts expose 32 encoded
+// senses and 16 descending commands (see nao_senses.hpp / nao_effectors.hpp).
+constexpr const char *kAutoContract = "auto";
+constexpr const char *kDeviceContract = "devices";
+constexpr const char *kNaoSensoryContract = "nao_senses_v1";
+constexpr const char *kNaoMotorContract = "nao_descending_v1";
+
 struct Binding {
   std::string network_id;
   std::regex sensor_pattern;
   std::regex actuator_pattern;
   std::size_t expected_sensory = 0;
   std::size_t expected_outputs = 0;
+  std::string sensory_encoder = kAutoContract;
+  std::string motor_decoder = kAutoContract;
 };
 
 struct Frame {
@@ -185,6 +197,10 @@ class InferenceWorker {
     condition_.notify_one();
   }
 
+  // True while AARNN defers frames because it is answering a Gail-mirrored
+  // stimulus. The body then stops starting new exploratory actions.
+  bool exploration_paused() const { return exploration_paused_.load(); }
+
   bool take_outputs(std::vector<std::uint32_t> &outputs) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!outputs_pending_)
@@ -227,6 +243,15 @@ class InferenceWorker {
   nm_webots::CoalescedFrameMetrics coalesced_frames_;
   std::chrono::steady_clock::time_point next_activity_warning_ =
       std::chrono::steady_clock::time_point::min();
+  // Deferral state is owned by the worker thread; only the flag is shared.
+  std::atomic<bool> exploration_paused_{false};
+  nm_webots::ExplorationGate exploration_gate_;
+  const std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
+  std::chrono::steady_clock::time_point not_before_ = std::chrono::steady_clock::time_point::min();
+  std::chrono::steady_clock::time_point next_deferral_log_ =
+      std::chrono::steady_clock::time_point::min();
+  bool llm_mirror_seen_ = false;
+  bool llm_mirror_active_ = false;
   std::thread thread_;
 
   bool reload_rotated_token() {
@@ -258,10 +283,25 @@ class InferenceWorker {
     return retry;
   }
 
+  double elapsed_ms(std::chrono::steady_clock::time_point at) const {
+    return std::chrono::duration<double, std::milli>(at - started_).count();
+  }
+
+  void note_llm_mirror(const nm_webots::LlmMirrorState &mirror, const char *source) {
+    if (!mirror.present || (llm_mirror_seen_ && mirror.active == llm_mirror_active_))
+      return;
+    llm_mirror_seen_ = true;
+    llm_mirror_active_ = mirror.active;
+    std::cout << "[nm_api_robot] llm mirror state robot=" << robot_name_
+              << " network=" << network_id_ << " active=" << (mirror.active ? "true" : "false")
+              << " idle_ms=" << (mirror.idle_known ? std::to_string(mirror.idle_ms) : "null")
+              << " hold_ms=" << mirror.hold_ms << " source=" << source << std::endl;
+  }
+
   nm_webots::InjectionResult infer(
       CURL *curl, const Frame &frame, std::vector<std::uint32_t> &result,
       bool &activity_available, double &request_ms, long &new_connections,
-      long injection_timeout_ms) {
+      long injection_timeout_ms, nm_webots::InjectReply &inject_reply) {
     // Leave the injection address unset so the orchestrator can choose the
     // current sensory bridge and preserve cluster fan-out. A configured worker
     // address may be a backup or become stale after a placement change.
@@ -313,6 +353,13 @@ class InferenceWorker {
       return nm_webots::classify_injection_failure(injection.code != CURLE_OK,
                                                    injection.status);
     }
+    inject_reply = nm_webots::classify_inject_reply(injection.status, injection.body);
+    note_llm_mirror(inject_reply.llm_mirror, "inject");
+    if (inject_reply.deferred) {
+      // The frame was not injected; activity would only describe the brain's
+      // work on the mirrored stimulus, so do not read or act on it.
+      return nm_webots::InjectionResult::deferred;
+    }
 
     char *escaped_network = curl_easy_escape(
         curl, network_id_.c_str(), static_cast<int>(network_id_.size()));
@@ -360,6 +407,7 @@ class InferenceWorker {
 
     try {
       const auto parsed = json::parse(activity.body);
+      note_llm_mirror(nm_webots::parse_llm_mirror(parsed), "activity");
       const std::uint64_t sim_step = parsed.value("sim_step", std::uint64_t{0});
       const bool step_reset = has_last_activity_step_ && sim_step < last_activity_step_;
       const std::uint64_t previous_step = step_reset ? 0 : last_activity_step_;
@@ -459,6 +507,13 @@ class InferenceWorker {
         });
         if (stopping_ || session_stopped_)
           break;
+        if (std::chrono::steady_clock::now() < not_before_) {
+          // Honour the orchestrator's retry_after_ms after a deferral. The
+          // controller keeps replacing pending_, so the newest frame is sent.
+          condition_.wait_until(lock, not_before_, [this] { return stopping_; });
+          if (stopping_)
+            break;
+        }
         frame = std::move(pending_);
         has_pending_ = false;
         coalesced_snapshot = coalesced_frames_.take_snapshot();
@@ -496,13 +551,49 @@ class InferenceWorker {
 
         double attempt_request_ms = 0.0;
         long attempt_new_connections = 0;
+        nm_webots::InjectReply inject_reply;
         const auto injection_result = infer(
             curl, frame, next_outputs, activity_available, attempt_request_ms,
-            attempt_new_connections, timeout_ms);
+            attempt_new_connections, timeout_ms, inject_reply);
         total_request_ms += attempt_request_ms;
         total_new_connections += attempt_new_connections;
 
-        if (injection_result == nm_webots::InjectionResult::admitted) {
+        if (injection_result == nm_webots::InjectionResult::deferred) {
+          const auto now = std::chrono::steady_clock::now();
+          not_before_ = now + std::chrono::milliseconds(inject_reply.retry_after_ms);
+          exploration_paused_.store(true);
+          const auto transition = exploration_gate_.on_deferred(elapsed_ms(now));
+          if (transition.changed || now >= next_deferral_log_) {
+            std::cout << "[nm_api_robot] exploration "
+                      << (transition.changed ? "paused" : "still paused")
+                      << " robot=" << robot_name_ << " network=" << network_id_
+                      << " reason=" << inject_reply.reason
+                      << " retry_after_ms=" << inject_reply.retry_after_ms
+                      << " deferred_frames=" << transition.deferred_frames
+                      << " step=" << frame.step;
+            if (inject_reply.llm_mirror.present)
+              std::cout << " llm_mirror_active="
+                        << (inject_reply.llm_mirror.active ? "true" : "false")
+                        << " llm_mirror_idle_ms="
+                        << (inject_reply.llm_mirror.idle_known
+                                ? std::to_string(inject_reply.llm_mirror.idle_ms)
+                                : std::string("null"))
+                        << " llm_mirror_hold_ms=" << inject_reply.llm_mirror.hold_ms;
+            std::cout << std::endl;
+            next_deferral_log_ = now + std::chrono::seconds(30);
+          }
+          frame_finished = true;
+        } else if (injection_result == nm_webots::InjectionResult::admitted) {
+          const auto resumed = exploration_gate_.on_admitted(
+              elapsed_ms(std::chrono::steady_clock::now()));
+          if (resumed.changed) {
+            exploration_paused_.store(false);
+            std::cout << "[nm_api_robot] exploration resumed robot=" << robot_name_
+                      << " network=" << network_id_
+                      << " paused_ms=" << static_cast<long>(resumed.paused_ms)
+                      << " deferred_frames=" << resumed.deferred_frames
+                      << " step=" << frame.step << std::endl;
+          }
           const auto mapped_outputs = static_cast<std::size_t>(std::count_if(
               next_outputs.begin(), next_outputs.end(),
               [this](std::uint32_t index) { return index < actuator_count_; }));
@@ -589,7 +680,40 @@ Binding load_binding(const json &config, const std::string &robot_name) {
           std::regex(sensor_regex),
           std::regex(actuator_regex),
           entry.value("expected_sensory", std::size_t{0}),
-          entry.value("expected_outputs", std::size_t{0})};
+          entry.value("expected_outputs", std::size_t{0}),
+          entry.value("sensory_encoder", std::string(kAutoContract)),
+          entry.value("motor_decoder", std::string(kAutoContract))};
+}
+
+// Resolve "auto" against the body and refuse contracts the body cannot honour.
+// Raw per-joint mapping on a NAO would drive every joint to mid-range when the
+// network is silent, which folds the biped, so it is rejected outright.
+void resolve_contracts(Binding &binding, bool nao_body) {
+  if (binding.sensory_encoder.empty() || binding.sensory_encoder == kAutoContract)
+    binding.sensory_encoder = nao_body ? kNaoSensoryContract : kDeviceContract;
+  if (binding.motor_decoder.empty() || binding.motor_decoder == kAutoContract)
+    binding.motor_decoder = nao_body ? kNaoMotorContract : kDeviceContract;
+  if (nao_body && (binding.sensory_encoder != kNaoSensoryContract ||
+                   binding.motor_decoder != kNaoMotorContract))
+    throw std::runtime_error(std::string("a NAO body requires sensory_encoder=") +
+                             kNaoSensoryContract + " and motor_decoder=" + kNaoMotorContract +
+                             "; got " + binding.sensory_encoder + "/" + binding.motor_decoder);
+  if (!nao_body && (binding.sensory_encoder != kDeviceContract ||
+                    binding.motor_decoder != kDeviceContract))
+    throw std::runtime_error("sensory_encoder/motor_decoder " + binding.sensory_encoder + "/" +
+                             binding.motor_decoder + " need a NAO body; this robot supports " +
+                             kDeviceContract + " only");
+}
+
+std::string resolve_nao_motions_dir(const json &config) {
+  const std::string from_env = env_or("NM_NAO_MOTIONS_DIR", "");
+  if (!from_env.empty())
+    return from_env;
+  const std::string from_config = config.value("nao_motions_dir", std::string{});
+  if (!from_config.empty())
+    return from_config;
+  // Webots exports WEBOTS_HOME to controllers; the motions ship with R2025a.
+  return env_or("WEBOTS_HOME", "/usr/local/webots") + "/projects/robots/softbank/nao/motions";
 }
 }  // namespace
 
@@ -598,8 +722,6 @@ int main() {
   const int timestep = static_cast<int>(robot.getBasicTimeStep());
   const double world_elapsed_before_start = load_world_elapsed_seconds(
       env_or("NM_WEBOTS_RUNTIME_WORLD_FILE", ""));
-  DeviceMapper mapper;
-  mapper.discover(robot, timestep);
 
   const std::string robot_name = robot.getName();
   const std::string config_path = env_or("NM_WEBOTS_FLEET_CONFIG", "/etc/neuralmimicry/webots/fleet.json");
@@ -619,18 +741,40 @@ int main() {
     config = json::object();
   }
 
+  // A NAO gets its own body model: encoded senses and descending commands.
+  // Skipping DeviceMapper for it also avoids enabling both 160x120 cameras at
+  // the physics rate and building tens of thousands of unused retina channels.
+  DeviceMapper mapper;
+  std::unique_ptr<nm_webots::NaoBody> nao;
+  std::vector<std::string> sensor_names;
+  std::vector<std::string> actuator_names;
+  if (nm_webots::NaoBody::detect(robot)) {
+    nao = std::make_unique<nm_webots::NaoBody>(robot, timestep, robot_name,
+                                                resolve_nao_motions_dir(config));
+    if (!nao->ready())
+      std::cerr << "[nm_api_robot] NAO body is missing joints or its accelerometer robot="
+                << robot_name << "; it will not be driven\n";
+    const auto &senses = nm_webots::nao_sense_channel_names();
+    const auto &commands = nm_webots::nao_command_channel_names();
+    sensor_names.assign(senses.begin(), senses.end());
+    actuator_names.assign(commands.begin(), commands.end());
+  } else {
+    mapper.discover(robot, timestep);
+    sensor_names = mapper.get_sensor_names();
+    actuator_names = mapper.get_actuator_names();
+  }
+
   std::unique_ptr<InferenceWorker> worker;
   Binding binding;
   std::vector<int> sensor_indices;
   std::vector<int> actuator_indices;
-  const auto sensor_names = mapper.get_sensor_names();
-  const auto actuator_names = mapper.get_actuator_names();
   nm_webots::CelegansSpineEffectors celegans_effectors(static_cast<float>(timestep));
   nm_webots::FlyEffectors fly_effectors;
   celegans_effectors.discover(actuator_names);
   fly_effectors.discover(actuator_names);
   try {
     binding = load_binding(config, robot_name);
+    resolve_contracts(binding, nao != nullptr);
     for (std::size_t i = 0; i < sensor_names.size(); ++i)
       if (std::regex_match(sensor_names[i], binding.sensor_pattern))
         sensor_indices.push_back(static_cast<int>(i));
@@ -647,6 +791,8 @@ int main() {
           (binding.expected_outputs && actuator_indices.size() != binding.expected_outputs)) {
         throw std::runtime_error("Webots device alignment differs from the configured AARNN profile");
       }
+      if (nao && !nao->ready())
+        throw std::runtime_error("NAO body is incomplete");
       curl_global_init(CURL_GLOBAL_DEFAULT);
       worker = std::make_unique<InferenceWorker>(api_base, activity_addr,
                                                  token_file, token,
@@ -654,7 +800,21 @@ int main() {
                                                  actuator_indices.size(),
                                                  config.value("input_spike_threshold", 0.5f));
       std::cout << "[nm_api_robot] connected robot=" << robot_name << " network=" << binding.network_id
-                << " sensors=" << sensor_indices.size() << " actuators=" << actuator_indices.size() << "\n";
+                << " sensors=" << sensor_indices.size() << " actuators=" << actuator_indices.size()
+                << " sensory_encoder=" << binding.sensory_encoder
+                << " motor_decoder=" << binding.motor_decoder << "\n";
+      if (nao) {
+        nao->set_network(binding.network_id);
+        nao->set_bound(true);
+        // Record the exact channel order the network receives, once per start.
+        std::cout << "[nm_api_robot] nao channel map robot=" << robot_name << " sensors=";
+        for (std::size_t i = 0; i < sensor_indices.size(); ++i)
+          std::cout << (i ? "," : "") << sensor_names[static_cast<std::size_t>(sensor_indices[i])];
+        std::cout << " actuators=";
+        for (std::size_t i = 0; i < actuator_indices.size(); ++i)
+          std::cout << (i ? "," : "") << actuator_names[static_cast<std::size_t>(actuator_indices[i])];
+        std::cout << std::endl;
+      }
     } else {
       std::cout << "[nm_api_robot] robot=" << robot_name
                 << " has no active AARNN binding; set its network_id and access_token_file in "
@@ -679,35 +839,77 @@ int main() {
   double previous_fly_altitude = 0.0;
   bool fly_altitude_initialized = false;
 
+  // Build one sensory frame from the selected channels, stamped on the shared
+  // world clock, and hand it to the worker (which keeps only the newest).
+  auto submit_frame = [&](const auto &channel_values) {
+    const double world_time_ms =
+        (world_elapsed_before_start + robot.getTime()) * 1000.0;
+    // Preserve the shared world's established 32 ms source-sequence
+    // mapping when the physics step is refined to 8 ms for flight. Capture
+    // time stays at the actual Webots instant; two captures in one source
+    // quantum receive distinct sequence numbers in this session.
+    constexpr double kSourceSequenceQuantumMs = 32.0;
+    const auto world_step = std::llround(world_time_ms / kSourceSequenceQuantumMs);
+    Frame frame;
+    // Sparse AARNN ingress sequences frames by step_index. Derive it from
+    // the shared, persisted world clock instead of advancing a private
+    // controller counter, so every network sees the same world timeline.
+    const auto mapped_step = world_step > 0 ? static_cast<std::uint64_t>(world_step) : 0;
+    frame.step = std::max(mapped_step, last_source_step + 1);
+    last_source_step = frame.step;
+    // Webots supplies one simulation clock to every robot and the ecology
+    // supervisor. Restore the persisted epoch so a simulator restart does
+    // not move sensory timestamps backwards relative to the living network.
+    frame.time_ms = world_time_ms;
+    frame.dt_ms = timestep;
+    frame.values.reserve(sensor_indices.size());
+    for (int index : sensor_indices)
+      frame.values.push_back(channel_values[static_cast<std::size_t>(index)]);
+    worker->submit(std::move(frame));
+  };
+
   while (robot.step(timestep) != -1) {
+    if (nao) {
+      // The NAO body runs whether or not a network is bound, so an unbound or
+      // paused NAO still stands and rights itself.
+      const double sim_ms = robot.getTime() * 1000.0;
+      const auto &channels = nao->sense(sim_ms);
+      if (worker) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= next_inference) {
+          submit_frame(channels);
+          next_inference = now + interval;
+        }
+        std::vector<std::uint32_t> outputs;
+        if (worker->take_outputs(outputs)) {
+          std::vector<std::size_t> commands;
+          commands.reserve(outputs.size());
+          for (std::uint32_t index : outputs)
+            if (index < actuator_indices.size())
+              commands.push_back(static_cast<std::size_t>(actuator_indices[index]));
+          nao->command_spikes(commands, sim_ms);
+        }
+        nao->set_exploration_paused(worker->exploration_paused());
+      }
+      if (nao->ready())
+        nao->step(sim_ms);
+      const std::size_t active_motors = nao->commanded_joints();
+      if (worker && active_motors > 0 && std::chrono::steady_clock::now() >= next_motor_status_log) {
+        std::cout << "[nm_api_robot] motor outputs applied robot=" << robot_name
+                  << " network=" << binding.network_id
+                  << " active_motors=" << active_motors
+                  << " nao_action=" << nm_webots::nao_primitive_name(nao->current_primitive())
+                  << " active_commands=" << nao->effectors().active_channels(sim_ms)
+                  << std::endl;
+        next_motor_status_log = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+      }
+      continue;
+    }
     if (worker) {
       mapper.fill_sensors(all_sensors);
       const auto now = std::chrono::steady_clock::now();
       if (now >= next_inference) {
-        const double world_time_ms =
-            (world_elapsed_before_start + robot.getTime()) * 1000.0;
-        // Preserve the shared world's established 32 ms source-sequence
-        // mapping when the physics step is refined to 8 ms for flight. Capture
-        // time stays at the actual Webots instant; two captures in one source
-        // quantum receive distinct sequence numbers in this session.
-        constexpr double kSourceSequenceQuantumMs = 32.0;
-        const auto world_step = std::llround(world_time_ms / kSourceSequenceQuantumMs);
-        Frame frame;
-        // Sparse AARNN ingress sequences frames by step_index. Derive it from
-        // the shared, persisted world clock instead of advancing a private
-        // controller counter, so every network sees the same world timeline.
-        const auto mapped_step = world_step > 0 ? static_cast<std::uint64_t>(world_step) : 0;
-        frame.step = std::max(mapped_step, last_source_step + 1);
-        last_source_step = frame.step;
-        // Webots supplies one simulation clock to every robot and the ecology
-        // supervisor. Restore the persisted epoch so a simulator restart does
-        // not move sensory timestamps backwards relative to the living network.
-        frame.time_ms = world_time_ms;
-        frame.dt_ms = timestep;
-        frame.values.reserve(sensor_indices.size());
-        for (int index : sensor_indices)
-          frame.values.push_back(all_sensors[static_cast<std::size_t>(index)]);
-        worker->submit(std::move(frame));
+        submit_frame(all_sensors);
         next_inference = now + interval;
       }
 

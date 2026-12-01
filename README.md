@@ -3,10 +3,10 @@ Simulation environments and robot bridges for AARNN.
 
 ## Persistent shared Webots world
 
-`webots_world/worlds/shared_fleet_neuroworld.wbt` provides eight robot slots:
-two Celegans (24/96), one Hexapod (34/18), two generic-profile (32/16) slots
-using the existing Hexapod model with its camera channels excluded, a
-Drosophila, a Zebrafish, and one amphibious Celegans slot. The site profile
+`webots_world/worlds/shared_fleet_neuroworld.wbt` provides seven robot slots:
+two Celegans (24/96), one Hexapod (34/18), the shared SNN's NAO humanoid
+(32/16, encoded senses and descending commands) in an interactive play area,
+a Drosophila, a Zebrafish, and one amphibious Celegans slot. The site profile
 binds only the logical networks listed below; a robot profile in the world
 does not imply that an AARNN network is active.
 Bindings follow network IDs rather than compute-host names, because each
@@ -46,7 +46,8 @@ bounded API bridge check, run
 `python3 scripts/qa/probe_shared_api_robot.py --kind celegans`, then repeat
 with `drosophila-banc`, `drosophila-fafb`, `hexapod`, `zebrafish`, and `nao`,
 one invocation at a time. The probe uses synthetic activity and a local HTTP
-stub; live neural-output acceptance remains a separate gate.
+stub; live neural-output acceptance remains a separate gate. For the shared
+SNN's NAO body and its play area, use `scripts/qa/probe_shared_nao_body.py`.
 
 Install Webots and run the shared world on `sm00` and `sm01` with Ansible:
 
@@ -73,8 +74,9 @@ Use this option only when the saved world remains compatible with the source
 world and PROTO graph.
 
 Robot slots default to unbound so the world can be inspected before selecting
-networks. The current NeuralMimicry site profile defines one generic 32/16
-binding: `neuralmimicry-shared-snn`. Earlier Celegans and
+networks. The current NeuralMimicry site profile defines one 32/16 binding,
+`neuralmimicry-shared-snn`, embodied by the NAO (`robot_profile: nao`,
+`sensory_encoder: nao_senses_v1`, `motor_decoder: nao_descending_v1`). Earlier Celegans and
 Hexapod bindings are not active merely because their robot profiles remain in
 the world. Add a binding only after verifying that its existing AARNN network
 is available and publishes the required sensory I/O bridge. The service token
@@ -93,9 +95,11 @@ with the logical network ID, `robot_profile`, compatible device regexes, and
 exact input/output counts for each robot key, then keep its AARNN grant mapping
 in sync. Ansible checks each bound profile against
 `robot_capabilities.json`; the world supervisor uses that same profile to
-enforce its land, water, amphibious, or flight movement class. The
-Hexapod camera is sampled at 1x1 resolution to keep its two event channels
-aligned with the existing 34-channel AARNN profile. The C++
+enforce its land, water, amphibious, or flight movement class. A bound
+Hexapod's camera is sampled at 1x1 resolution to keep its two event channels
+aligned with the existing 34-channel AARNN profile. A NAO binding also names
+its channel contracts (`sensory_encoder`/`motor_decoder`, default `auto`); the
+role refuses a NAO binding that is not 32/16. The C++
 bridge converts normalized sensor readings to raw AER spike indices locally,
 using the configurable `simulation_environment_webots_input_spike_threshold`
 (default `0.5`). This avoids downloading full AARNN snapshots just to encode
@@ -258,6 +262,58 @@ application was observed. The detailed result is in
 Keep the live shared SNN running and repeat the full check after resolving the
 missing output activity; a successful sensory admission alone is not end-to-end
 robot I/O evidence.
+
+## Shared SNN body: a NAO in an interactive play area
+
+The shared SNN (`neuralmimicry-shared-snn`, slot `AARNN_NETWORK_SHARED_SNN`)
+is embodied by a NAO humanoid. It lives in a walled pen (2.90 m x 2.55 m)
+in the room habitat, and its trained 32-input/16-output contract is
+unchanged.
+
+- **Senses.** The controller encodes 32 NAO senses: sonar near/mid bands,
+  four foot bumpers, sole load and load shift, vestibular tilt and rotation,
+  head proprioception, an ON/OFF retina over three thirds of `CameraTop`,
+  gait efference and a posture alarm.
+- **Commands.** It decodes 16 descending commands: gaze, walking, turning
+  and side-step primitives chosen by vote with hysteresis, arm raise/lower,
+  hold-still and a wave.
+- **Silence and deferral.** With no output, or while AARNN defers frames
+  (HTTP 202 `status: deferred`) because it is answering a Gail-mirrored
+  stimulus, the NAO finishes any running step and stands.
+- **Self-righting.** It gets up from face-down falls with `StandUpFromFront`.
+  Otherwise it is reset upright on its pad, with rate-limited resets.
+
+The play area has physical objects to push and kick: balls, blocks, a
+skittle, a roller, a spring gate, and a ramp with a step. It also has a
+button that toggles a lamp and a dock that glows and charges while the NAO
+rests on it, which is an innate contact effect only. A rolling rover NPC
+wanders and visits the NAO. The ecology supervisor nudges balls, gently
+rearranges objects and returns strays, and the world snapshot keeps all of
+this state.
+
+Channel tables, the deferral contract, safety rules and the play-area design
+are in [`docs/nao-shared-snn-embodiment.md`](docs/nao-shared-snn-embodiment.md).
+`python3 scripts/qa/probe_shared_nao_body.py --scenario flat|shared|speed`
+runs the headless checks against a local AARNN stub, and
+`python3 scripts/check_shared_world_contract.py` checks that the world,
+binding, channel tables and play-area config agree.
+
+Deploying this changes the world source revision. The runtime world then
+restarts from the source world, with the shared clock preserved. The
+previous snapshot is kept as `shared_fleet_neuroworld.wbt.pre-<revision>`
+(see `ansible/roles/webots_shared_world/files/start-world.sh`).
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every pull request and on pushes to `main`:
+
+- the controller and supervisor logic tests;
+- a build of both Webots controllers against Webots R2025a with the public
+  AARNN headers;
+- the shared-world contract check;
+- the habitat generator check;
+- Python compilation;
+- `ansible-playbook --syntax-check` for every playbook.
 
 The authenticated browser broker, world catalogue, robot bindings, controllers,
 and Ansible runtime installation all live in this repository. The website's

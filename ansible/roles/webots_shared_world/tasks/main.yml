@@ -52,6 +52,25 @@
     - item.value.network_id is defined
     - item.value.network_id | string | trim | length > 0
 
+- name: Validate NAO bindings against the fixed 32-sense / 16-command contract
+  ansible.builtin.assert:
+    that:
+      - item.value.expected_sensory | int == 32
+      - item.value.expected_outputs | int == 16
+      - item.value.sensory_encoder | default('auto') in ['auto', 'nao_senses_v1']
+      - item.value.motor_decoder | default('auto') in ['auto', 'nao_descending_v1']
+    fail_msg: >-
+      {{ item.key }} binds a NAO body. The controller encodes 32 senses and decodes
+      16 descending commands (nao_senses_v1 / nao_descending_v1); raw per-joint
+      mapping would fold the biped.
+  loop: "{{ simulation_environment_webots_network_bindings | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when:
+    - item.value.network_id is defined
+    - item.value.network_id | string | trim | length > 0
+    - item.value.robot_profile | default('') == 'nao'
+
 - name: Check the reused AARNN device mapper header on the control node
   delegate_to: localhost
   become: false
@@ -380,6 +399,38 @@
     or '# linking ' in (simulation_environment_webots_controller_build.stdout | default(''))
   when: simulation_environment_webots_build_controllers | bool
   notify: Reload systemd and restart the shared Webots world
+
+- name: Check the Webots NAO motion primitives used by a bound NAO body
+  ansible.builtin.stat:
+    path: "{{ simulation_environment_webots_nao_motions_dir }}/{{ item }}"
+  loop:
+    - Forwards.motion
+    - Backwards.motion
+    - TurnLeft40.motion
+    - TurnRight40.motion
+    - SideStepLeft.motion
+    - SideStepRight.motion
+    - HandWave.motion
+    - StandUpFromFront.motion
+  register: simulation_environment_webots_nao_motion_files
+  when: >-
+    simulation_environment_webots_network_bindings | dict2items
+    | selectattr('value.robot_profile', 'defined')
+    | selectattr('value.robot_profile', 'equalto', 'nao')
+    | list | length > 0
+
+- name: Require the Webots NAO motion primitives for a bound NAO body
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists | default(false)
+    fail_msg: >-
+      {{ item.item }} is missing from {{ simulation_environment_webots_nao_motions_dir }}.
+      The NAO controller needs the Webots R2025a NAO motion files to walk, turn and
+      stand up; without them it can only hold its standing posture.
+  loop: "{{ simulation_environment_webots_nao_motion_files.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item | default('') }}"
+  when: item.stat is defined
 
 - name: Create the runtime resource links used by world snapshots
   ansible.builtin.file:

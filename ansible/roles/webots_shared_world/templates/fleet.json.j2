@@ -5,6 +5,7 @@
   "input_spike_threshold": {{ simulation_environment_webots_input_spike_threshold | float }},
   "inference_interval_ms": {{ simulation_environment_webots_inference_interval_ms | int }},
   "output_hold_ms": {{ simulation_environment_webots_output_hold_ms | int }},
+  "nao_motions_dir": {{ simulation_environment_webots_nao_motions_dir | to_json }},
   "robots": {
 {% for robot_name, binding in (simulation_environment_webots_network_bindings | dictsort) %}
     {{ robot_name | to_json }}: {
@@ -14,7 +15,9 @@
       "sensor_regex": {{ binding.sensor_regex | default('^celegans_s_.*$') | to_json }},
       "actuator_regex": {{ binding.actuator_regex | default('^celegans_o_.*$') | to_json }},
       "expected_sensory": {{ binding.expected_sensory | default(24) | int }},
-      "expected_outputs": {{ binding.expected_outputs | default(96) | int }}
+      "expected_outputs": {{ binding.expected_outputs | default(96) | int }},
+      "sensory_encoder": {{ binding.sensory_encoder | default('auto') | to_json }},
+      "motor_decoder": {{ binding.motor_decoder | default('auto') | to_json }}
     }{{ "," if not loop.last else "" }}
 {% endfor %}
   }
