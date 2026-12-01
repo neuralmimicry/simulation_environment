@@ -1,0 +1,123 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The controllers reuse AARNN's public DeviceMapper and response headers.
+  AARNN_RUST_REPOSITORY: https://github.com/neuralmimicry/aarnn_rust.git
+  AARNN_RUST_REF: main
+  WEBOTS_VERSION: R2025a
+
+jobs:
+  logic-tests:
+    name: Controller and supervisor logic tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install compiler and JSON headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ nlohmann-json3-dev
+      - name: Fetch the AARNN controller headers
+        run: |
+          git clone --depth 1 --branch "$AARNN_RUST_REF" --filter=blob:none --sparse \
+            "$AARNN_RUST_REPOSITORY" "$RUNNER_TEMP/aarnn_rust"
+          git -C "$RUNNER_TEMP/aarnn_rust" sparse-checkout set include
+      - name: nm_api_robot_controller tests (deferral, NAO senses, commands, safety)
+        working-directory: webots_world/controllers/nm_api_robot_controller
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -pedantic -I. -I"$RUNNER_TEMP/aarnn_rust/include" \
+            tests.cpp -o "$RUNNER_TEMP/controller_tests"
+          "$RUNNER_TEMP/controller_tests"
+      - name: nm_ecology_supervisor tests (habitat policy, NAO play area)
+        working-directory: webots_world/controllers/nm_ecology_supervisor
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -pedantic -I. habitat_policy_tests.cpp \
+            -o "$RUNNER_TEMP/policy_tests"
+          "$RUNNER_TEMP/policy_tests"
+          g++ -std=c++17 -Wall -Wextra -Werror -pedantic -I. play_area_tests.cpp \
+            -o "$RUNNER_TEMP/play_area_tests"
+          "$RUNNER_TEMP/play_area_tests"
+
+  webots-build:
+    name: Build Webots controllers (R2025a)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ make libcurl4-openssl-dev \
+            nlohmann-json3-dev bzip2
+      - name: Fetch the AARNN controller headers
+        run: |
+          git clone --depth 1 --branch "$AARNN_RUST_REF" --filter=blob:none --sparse \
+            "$AARNN_RUST_REPOSITORY" "$RUNNER_TEMP/aarnn_rust"
+          git -C "$RUNNER_TEMP/aarnn_rust" sparse-checkout set include
+      - name: Cache the Webots release
+        id: webots-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/webots
+          key: webots-${{ env.WEBOTS_VERSION }}-x86-64
+      - name: Download Webots
+        if: steps.webots-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/webots.tar.bz2" \
+            "https://github.com/cyberbotics/webots/releases/download/${WEBOTS_VERSION}/webots-${WEBOTS_VERSION}-x86-64.tar.bz2"
+          tar -xjf "$RUNNER_TEMP/webots.tar.bz2" -C "$RUNNER_TEMP"
+      - name: Build nm_api_robot_controller and nm_ecology_supervisor
+        run: |
+          for controller in nm_api_robot_controller nm_ecology_supervisor; do
+            make -C "webots_world/controllers/$controller" \
+              WEBOTS_HOME="$RUNNER_TEMP/webots" AARNN_INCLUDE_ROOT="$RUNNER_TEMP/aarnn_rust/include"
+          done
+      - name: Check libController is bound before libcurl's OpenSSL
+        run: |
+          first="$(readelf -d webots_world/controllers/nm_api_robot_controller/nm_api_robot_controller \
+            | awk '/NEEDED/ {print $5; exit}')"
+          echo "first NEEDED library: $first"
+          test "$first" = "[libController.so]"
+
+  content-and-config:
+    name: World, config and Ansible checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Ansible and Python checks
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "ansible-core>=2.17,<2.21" pyyaml jinja2
+          ansible-galaxy collection install ansible.posix community.general kubernetes.core
+      - name: Shared world NAO and play-area contract
+        run: python scripts/check_shared_world_contract.py
+      - name: Habitat PROTOs match the content generator
+        run: python scripts/sim_content.py --check --webots-only
+      - name: Python scripts compile
+        run: python -m py_compile scripts/*.py scripts/qa/*.py webots_service/*.py
+      - name: Ansible playbook syntax
+        working-directory: ansible
+        env:
+          ANSIBLE_CONFIG: ./ansible.cfg
+        run: |
+          for playbook in playbooks/*.yml; do
+            ansible-playbook --syntax-check -i inventory/hosts.ini "$playbook"
+          done

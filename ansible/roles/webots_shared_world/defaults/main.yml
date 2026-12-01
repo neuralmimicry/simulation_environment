@@ -25,12 +25,22 @@ simulation_environment_webots_state_world: "{{ simulation_environment_webots_sta
 simulation_environment_webots_config_dir: /etc/neuralmimicry/webots
 simulation_environment_webots_fleet_config: "{{ simulation_environment_webots_config_dir }}/fleet.json"
 simulation_environment_webots_capabilities_file: "{{ simulation_environment_webots_repo_path }}/webots_world/configs/robot_capabilities.json"
+# Layout, upkeep and schedules of the NAO play area driven by nm_ecology_supervisor.
+simulation_environment_webots_play_area_file: "{{ simulation_environment_webots_repo_path }}/webots_world/configs/nao_play_area.json"
+# Webots ships the NAO walking, turning, side-step, wave and stand-up motions here.
+simulation_environment_webots_nao_motions_dir: "{{ simulation_environment_webots_home_dir }}/projects/robots/softbank/nao/motions"
 simulation_environment_webots_access_token_file: "{{ simulation_environment_webots_config_dir }}/aarnn_access_token"
 simulation_environment_webots_api_base: https://aarnn.neuralmimicry.ai/api
 simulation_environment_webots_activity_addr: ""
 simulation_environment_webots_input_spike_threshold: 0.5
 simulation_environment_webots_inference_interval_ms: 100
 simulation_environment_webots_output_hold_ms: 1500
+# Each bound slot names network_id, robot_profile (a key of
+# robot_capabilities.json's profiles, matching the slot), sensor_regex,
+# actuator_regex and expected_sensory/expected_outputs. sensory_encoder and
+# motor_decoder default to "auto": "devices" (raw DeviceMapper channels) for
+# most bodies and, for a NAO, "nao_senses_v1"/"nao_descending_v1" (32 encoded
+# senses and 16 descending commands; raw per-joint mapping is refused).
 simulation_environment_webots_network_bindings:
   AARNN_NETWORK_CELEGANS_01: {}
   AARNN_NETWORK_CELEGANS_02: {}

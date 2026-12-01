@@ -47,12 +47,18 @@ continuum_tenant_webots_hpa_max_replicas: 8
 simulation_environment_webots_network_bindings:
   AARNN_NETWORK_SHARED_SNN:
     network_id: neuralmimicry-shared-snn
-    robot_profile: hexapod
-    # The AARNN shared SNN uses the generic 32/16 profile. Reuse the existing
-    # Hexapod body, excluding its 1x1 event camera (two channels) from inputs
-    # and using the first 16 of its 18 motors.
-    sensor_regex: '^hex_s_(0[0-9]|1[0-9]|2[0-5]|27|28)_.*$'
-    actuator_regex: '^hex_o_(00[0-9]|01[0-5])_.*$'
+    # The shared SNN is embodied by a NAO humanoid in the room habitat's play
+    # area. Its trained 32-input/16-output contract is unchanged: the
+    # controller encodes 32 NAO senses (sonar, foot bumpers and load,
+    # vestibular tilt and rotation, head proprioception, a coarse CameraTop
+    # retina, gait efference and a posture alarm) and decodes 16 descending
+    # commands (gaze, walking/turning/side-step primitives, arm raise/lower,
+    # hold-still and a wave gesture). See docs/nao-shared-snn-embodiment.md.
+    robot_profile: nao
+    sensory_encoder: nao_senses_v1
+    motor_decoder: nao_descending_v1
+    sensor_regex: '^nao_s_[0-9]{2}_.*$'
+    actuator_regex: '^nao_o_[0-9]{2}_.*$'
     expected_sensory: 32
     expected_outputs: 16
 

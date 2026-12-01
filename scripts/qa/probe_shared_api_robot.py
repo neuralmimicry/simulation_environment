@@ -30,7 +30,9 @@ PROFILES = {
     "drosophila-fafb": ("DrosophilaFafbRobot", "DROS_FAFB_01", 418, 48, "dros"),
     "hexapod": ("HexapodRobot", "HEXAPOD_01", 34, 18, "hex"),
     "zebrafish": ("ZebrafishRobot", "ZEBRAFISH_01", 32, 32, "zebrafish"),
-    "nao": (None, "NAO_01", 250, 40, "nao"),
+    # NAO bodies use the encoded nao_senses_v1 / nao_descending_v1 contract
+    # (see probe_shared_nao_body.py for behaviour checks).
+    "nao": (None, "NAO_01", 32, 16, "nao"),
 }
 
 FINISH_CONTROLLER = '''from controller import Supervisor
@@ -175,8 +177,8 @@ def run(kind):
                 "output_hold_ms": 250,
                 "robots": {robot_name: {
                     "network_id": "synthetic-local-probe",
-                    "sensor_regex": ".*" if kind == "nao" else f"^{prefix}_s_.*$",
-                    "actuator_regex": ".*" if kind == "nao" else f"^{prefix}_o_.*$",
+                    "sensor_regex": f"^{prefix}_s_.*$",
+                    "actuator_regex": f"^{prefix}_o_.*$",
                     "expected_sensory": sensory_count,
                     "expected_outputs": output_count,
                 }},
@@ -218,9 +220,15 @@ def run(kind):
         r"\[DeviceMapper\] motor diag robot=" + re.escape(robot_name) +
         r" active=(\d+)/(\d+) max_target_fraction=([\d.e+-]+) target_mismatches=(\d+)",
         log)
-    assert motor_rows and any(int(active) > 0 and float(fraction) > 0.01 and
-                              int(mismatches) == 0
-                              for active, _, fraction, mismatches in motor_rows), log_path
+    if kind == "nao":
+        # The NAO decoder plays primitives and postures instead of writing raw
+        # targets through DeviceMapper, so it has no motor diagnostics rows.
+        assert "nao body ready" in log, log_path
+        motor_rows = [("0", "0", "0", "0")]
+    else:
+        assert motor_rows and any(int(active) > 0 and float(fraction) > 0.01 and
+                                  int(mismatches) == 0
+                                  for active, _, fraction, mismatches in motor_rows), log_path
     assert Handler.sequences == sorted(set(Handler.sequences)), log_path
     assert Handler.capture_times == sorted(Handler.capture_times), log_path
     moved = None

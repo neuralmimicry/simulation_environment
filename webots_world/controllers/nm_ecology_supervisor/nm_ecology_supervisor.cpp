@@ -7,6 +7,7 @@
 #include <webots/Supervisor.hpp>
 #include <nlohmann/json.hpp>
 #include "habitat_policy.hpp"
+#include "play_area_runtime.hpp"
 
 #include <array>
 #include <chrono>
@@ -260,11 +261,18 @@ int main() {
   const int step_ms = static_cast<int>(supervisor.getBasicTimeStep());
   RobotMobility mobility_by_robot;
   Bounds3d water_bounds{2.82, 7.38, -2.28, 2.28, 0.06, 0.44};
+  const std::string capabilities_path = env_or(
+      "NM_WEBOTS_CAPABILITIES_FILE",
+      "/opt/neuralmimicry/simulation_environment/webots_world/configs/robot_capabilities.json");
   remove_unbound_robots(
       supervisor, env_or("NM_WEBOTS_FLEET_CONFIG", "/etc/neuralmimicry/webots/fleet.json"),
-      env_or("NM_WEBOTS_CAPABILITIES_FILE",
-             "/opt/neuralmimicry/simulation_environment/webots_world/configs/robot_capabilities.json"),
-      mobility_by_robot, water_bounds);
+      capabilities_path, mobility_by_robot, water_bounds);
+  // The NAO play area's layout sits next to the capability contract.
+  const std::string default_play_area =
+      (std::filesystem::path(capabilities_path).parent_path() / "nao_play_area.json").string();
+  nm_webots::PlayAreaRuntime play_area;
+  play_area.load(supervisor, env_or("NM_WEBOTS_PLAY_AREA_FILE", default_play_area.c_str()),
+                 step_ms);
   Node *daylight = supervisor.getFromDef("NM_DAYLIGHT");
   Field *light_intensity = daylight ? daylight->getField("intensity") : nullptr;
   Field *light_color = daylight ? daylight->getField("color") : nullptr;
@@ -332,6 +340,8 @@ int main() {
       const double color[3]{1.0, 0.91 + warmth, 0.78 + warmth};
       light_color->setSFColor(color);
     }
+
+    play_area.step(t, step_ms * 0.001);
 
     for (const auto &robot : tracked_robots) {
       const double *current = robot.translation->getSFVec3f();

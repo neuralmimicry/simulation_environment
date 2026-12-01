@@ -3,6 +3,7 @@
 EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/backgrounds/protos/TexturedBackground.proto"
 EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/backgrounds/protos/TexturedBackgroundLight.proto"
 EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/floors/protos/RectangleArena.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/softbank/nao/protos/Nao.proto"
 EXTERNPROTO "../protos/CelegansRobot.proto"
 EXTERNPROTO "../protos/DrosophilaBancRobot.proto"
 EXTERNPROTO "../protos/HexapodRobot.proto"
@@ -11,6 +12,7 @@ EXTERNPROTO "../protos/NmHabitatOrchard.proto"
 EXTERNPROTO "../protos/NmHabitatRoom.proto"
 EXTERNPROTO "../protos/NmHabitatStream.proto"
 EXTERNPROTO "../protos/NmHabitatTerrain.proto"
+EXTERNPROTO "../protos/NmNaoPlayArea.proto"
 
 WorldInfo {
   # Habitat geometry uses X/Y as the ground plane and Z as vertical.
@@ -28,6 +30,27 @@ WorldInfo {
       bounceVelocity 0.01
       softCFM 1e-05
       softERP 0.8
+    }
+    # NAO shell on the ground: plastic-like friction and little bounce. The
+    # StandUpFromFront primitive slides the knees and torso under the body;
+    # local QA showed it succeeds at 0.5 but stalls at 1.0-3.0.
+    ContactProperties {
+      material1 "NAO material"
+      coulombFriction [
+        0.5
+      ]
+      bounce 0.1
+      bounceVelocity 0.01
+    }
+    # Grip for the NAO's soles, as in the Webots NAO demonstration worlds:
+    # the recorded walking motions assume high foot friction and little bounce.
+    ContactProperties {
+      material1 "NAO foot material"
+      coulombFriction [
+        7
+      ]
+      bounce 0.3
+      bounceVelocity 0.003
     }
   ]
 }
@@ -274,10 +297,176 @@ DEF NPC_FIREFLY_00 Solid {
   boundingObject Sphere { radius 0.04 }
 }
 
+# --- NAO play area begin ---
+# The shared SNN's NAO lives in a walled pen in the open south half of the
+# room habitat (interior x -2.05..0.85, y -6.90..-4.35). Everything below has
+# real physics or is driven by the ecology supervisor, so the NAO's actions
+# change the world: balls roll, blocks slide and topple and change colour when
+# bumped, the gate swings back on its spring, the button toggles a lamp, the
+# dock charges and glows while touched, and a small rover wanders, visits the
+# NAO and is nudged about. Layout, upkeep and schedules are in
+# configs/nao_play_area.json. Masses suit a 5.5 kg humanoid.
+NmNaoPlayArea { translation -0.6 -5.625 0 }
+DEF NM_PLAY_BALL_RED Solid {
+  translation -0.05 -5.62 0.09
+  name "nm_play_ball_red"
+  children [ Shape { appearance PBRAppearance { baseColor 0.9 0.12 0.1 roughness 0.45 metalness 0 } geometry Sphere { radius 0.09 subdivision 2 } } ]
+  boundingObject Sphere { radius 0.09 }
+  physics Physics { density -1 mass 0.25 damping Damping { linear 0.05 angular 0.25 } }
+}
+DEF NM_PLAY_BALL_YELLOW Solid {
+  translation 0.05 -5.05 0.065
+  name "nm_play_ball_yellow"
+  children [ Shape { appearance PBRAppearance { baseColor 0.98 0.85 0.1 roughness 0.45 metalness 0 } geometry Sphere { radius 0.065 subdivision 2 } } ]
+  boundingObject Sphere { radius 0.065 }
+  physics Physics { density -1 mass 0.1 damping Damping { linear 0.05 angular 0.25 } }
+}
+DEF NM_PLAY_BALL_BLUE Solid {
+  translation 0.2 -6.3 0.13
+  name "nm_play_ball_blue"
+  children [ Shape { appearance PBRAppearance { baseColor 0.12 0.35 0.95 roughness 0.45 metalness 0 } geometry Sphere { radius 0.13 subdivision 2 } } ]
+  boundingObject Sphere { radius 0.13 }
+  physics Physics { density -1 mass 0.3 damping Damping { linear 0.05 angular 0.25 } }
+}
+DEF NM_PLAY_BLOCK_WHITE Solid {
+  translation -0.45 -6.1 0.08
+  name "nm_play_block_white"
+  children [ Shape { appearance PBRAppearance { baseColor 0.95 0.95 0.92 roughness 0.7 metalness 0 } geometry Box { size 0.16 0.16 0.16 } } ]
+  boundingObject Box { size 0.16 0.16 0.16 }
+  physics Physics { density -1 mass 0.3 }
+}
+DEF NM_PLAY_BLOCK_TALL Solid {
+  translation -0.15 -4.75 0.14
+  name "nm_play_block_tall"
+  children [ Shape { appearance PBRAppearance { baseColor 0.06 0.06 0.07 roughness 0.7 metalness 0 } geometry Box { size 0.14 0.14 0.28 } } ]
+  boundingObject Box { size 0.14 0.14 0.28 }
+  physics Physics { density -1 mass 0.35 }
+}
+DEF NM_PLAY_CRATE Solid {
+  translation 0.55 -6.55 0.1
+  name "nm_play_crate"
+  children [ Shape { appearance PBRAppearance { baseColor 0.95 0.45 0.1 roughness 0.7 metalness 0 } geometry Box { size 0.3 0.2 0.2 } } ]
+  boundingObject Box { size 0.3 0.2 0.2 }
+  physics Physics { density -1 mass 0.8 }
+}
+DEF NM_PLAY_SKITTLE Solid {
+  translation -0.5 -5.68 0.2
+  name "nm_play_skittle"
+  children [ Shape { appearance PBRAppearance { baseColor 0.97 0.97 0.97 roughness 0.5 metalness 0 } geometry Cylinder { radius 0.045 height 0.4 subdivision 16 } } ]
+  boundingObject Cylinder { radius 0.045 height 0.4 }
+  physics Physics { density -1 mass 0.2 }
+}
+DEF NM_PLAY_ROLLER Solid {
+  translation -1.25 -6.0 0.07
+  rotation 1 0 0 1.5708
+  name "nm_play_roller"
+  children [ Shape { appearance PBRAppearance { baseColor 0.15 0.7 0.3 roughness 0.6 metalness 0 } geometry Cylinder { radius 0.07 height 0.3 subdivision 16 } } ]
+  boundingObject Cylinder { radius 0.07 height 0.3 }
+  physics Physics { density -1 mass 0.4 damping Damping { linear 0.05 angular 0.3 } }
+}
+# Swinging gate: a light leaf on a spring hinge at the end of the wall stub.
+DEF NM_PLAY_GATE Solid {
+  translation -0.95 -4.95 0
+  name "nm_play_gate"
+  children [
+    HingeJoint {
+      jointParameters HingeJointParameters { axis 0 0 1 springConstant 1.5 dampingConstant 0.8 }
+      endPoint Solid {
+        translation 0 -0.26 0.19
+        name "nm_play_gate_leaf"
+        children [ Shape { appearance PBRAppearance { baseColor 0.95 0.62 0.15 roughness 0.6 metalness 0 } geometry Box { size 0.03 0.5 0.3 } } ]
+        boundingObject Box { size 0.03 0.5 0.3 }
+        physics Physics { density -1 mass 0.5 }
+      }
+    }
+  ]
+}
+# NPC rover: a small rolling robot the supervisor drives with bounded forces.
+DEF NM_PLAY_NPC Solid {
+  translation -1.4 -5.5 0.1
+  name "nm_play_npc_rover"
+  children [
+    Shape { appearance PBRAppearance { baseColor 0.85 0.2 0.75 roughness 0.3 metalness 0.1 emissiveColor 0.12 0.02 0.1 } geometry Sphere { radius 0.1 subdivision 3 } }
+    Pose { translation 0.085 0 0.03 children [ Shape { appearance PBRAppearance { baseColor 1 1 1 emissiveColor 0.9 0.9 0.9 } geometry Sphere { radius 0.025 } } ] }
+  ]
+  boundingObject Sphere { radius 0.1 }
+  physics Physics { density -1 mass 0.8 damping Damping { linear 0.1 angular 0.3 } }
+}
+# Button pad (visual; contact is sensed by the supervisor's nm_play_button)
+# and the lamp it toggles.
+DEF NM_PLAY_BUTTON Solid {
+  translation -0.2 -6.55 0.003
+  name "nm_play_button_pad"
+  children [ Shape { appearance PBRAppearance { baseColor 0.75 0.12 0.1 roughness 0.5 metalness 0 emissiveColor 0.2 0 0 } geometry Box { size 0.3 0.3 0.006 } } ]
+}
+DEF NM_PLAY_LAMP Solid {
+  translation -0.2 -6.86 0
+  name "nm_play_lamp_post"
+  children [ Pose { translation 0 0 0.25 children [ Shape { appearance PBRAppearance { baseColor 0.3 0.3 0.32 roughness 0.6 metalness 0.3 } geometry Cylinder { radius 0.015 height 0.5 } } ] } ]
+  boundingObject Pose { translation 0 0 0.25 children [ Cylinder { radius 0.015 height 0.5 } ] }
+}
+DEF NM_PLAY_LAMP_BULB Solid {
+  translation -0.2 -6.82 0.53
+  name "nm_play_lamp_bulb"
+  children [ Shape { appearance PBRAppearance { baseColor 1 0.9 0.6 roughness 0.3 metalness 0 emissiveColor 0 0 0 } geometry Sphere { radius 0.05 subdivision 2 } } ]
+}
+DEF NM_PLAY_LAMP_LIGHT PointLight {
+  location -0.2 -6.7 0.55
+  on FALSE
+  color 1 0.85 0.6
+  intensity 0.6
+  attenuation 0 0 1
+  radius 2.5
+  castShadows FALSE
+}
+# Dock: an innate contact effect only. While anything rests on it the supervisor
+# raises its charge, which brightens the pad, the bar on its beacon and its
+# light; it drains slowly otherwise. Nothing steers the NAO towards it.
+DEF NM_PLAY_DOCK Solid {
+  translation -1.6 -4.75 0.003
+  name "nm_play_dock_pad"
+  children [ Shape { appearance PBRAppearance { baseColor 0.1 0.35 0.4 roughness 0.4 metalness 0 emissiveColor 0 0.05 0.06 } geometry Cylinder { radius 0.22 height 0.006 subdivision 24 } } ]
+}
+DEF NM_PLAY_DOCK_BEACON Solid {
+  translation -1.95 -4.45 0
+  name "nm_play_dock_beacon"
+  children [ Pose { translation 0 0 0.25 children [ Shape { appearance PBRAppearance { baseColor 0.3 0.3 0.32 roughness 0.6 metalness 0.3 } geometry Box { size 0.05 0.05 0.5 } } ] } ]
+  boundingObject Pose { translation 0 0 0.25 children [ Box { size 0.05 0.05 0.5 } ] }
+}
+DEF NM_PLAY_DOCK_BAR Transform {
+  translation -1.915 -4.45 0.03
+  scale 1 1 0.02
+  children [ Pose { translation 0 0 0.225 children [ Shape { appearance PBRAppearance { baseColor 0.2 1 0.45 roughness 0.4 metalness 0 emissiveColor 0.1 0.6 0.25 } geometry Box { size 0.02 0.035 0.45 } } ] } ]
+}
+DEF NM_PLAY_DOCK_LIGHT PointLight {
+  location -1.6 -4.75 0.6
+  color 0.4 1 0.85
+  intensity 0.05
+  attenuation 0 0 1
+  radius 2
+  castShadows FALSE
+}
+# --- NAO play area end ---
+
 Robot {
   name "NM_SHARED_WORLD_SUPERVISOR"
   supervisor TRUE
   controller "nm_ecology_supervisor"
+  # Contact sensors for the NAO play area's button and dock. They are static
+  # 8 mm pads held 1 mm above the floor (touching the floor would read as a
+  # permanent contact); any foot, ball or rover resting on one counts.
+  children [
+    TouchSensor {
+      translation -0.2 -6.55 0.005
+      name "nm_play_button"
+      boundingObject Box { size 0.3 0.3 0.008 }
+    }
+    TouchSensor {
+      translation -1.6 -4.75 0.005
+      name "nm_play_dock"
+      boundingObject Cylinder { radius 0.22 height 0.008 }
+    }
+  ]
 }
 
 CelegansRobot {
@@ -293,7 +482,19 @@ CelegansRobot {
   controller "nm_api_robot_controller"
 }
 HexapodRobot { translation 0.62 -1.75 0.190 rotation 0 0 1 3.14159 name "AARNN_NETWORK_HEXAPOD_01" controller "nm_api_robot_controller" }
-HexapodRobot { translation -0.90 4.15 0.190 rotation 0 0 1 0 name "AARNN_NETWORK_SHARED_SNN" controller "nm_api_robot_controller" }
+# The shared SNN's body: a NAO humanoid in its play area in the room habitat.
+# customData holds its home pad (where self-righting resets return it) and
+# the region outside which it is returned home; snapshots keep this field.
+Nao {
+  translation 0.35 -5.62 0.334
+  rotation 0 0 1 3.14159
+  name "AARNN_NETWORK_SHARED_SNN"
+  controller "nm_api_robot_controller"
+  customData "{\"nm_home\":{\"translation\":[0.35,-5.62,0.334],\"yaw\":3.14159,\"bounds\":[-2.2,1.0,-7.05,-4.2]}}"
+  supervisor TRUE
+  cameraWidth 80
+  cameraHeight 60
+}
 DrosophilaBancRobot { translation -5.100000 0 0.028 rotation 1 0 0 1.5708 name "AARNN_SLOT_06" controller "nm_api_robot_controller" }
 ZebrafishRobot { translation 5.100000 0 0.140 rotation 0 0 1 0 name "AARNN_SLOT_07" controller "nm_api_robot_controller" }
 CelegansRobot { translation 4.600000 -3.200000 0.032 rotation 0 0 1 0 name "AARNN_SLOT_08" controller "nm_api_robot_controller" }
