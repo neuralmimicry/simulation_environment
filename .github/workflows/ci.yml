@@ -112,7 +112,9 @@ jobs:
       - name: Habitat PROTOs match the content generator
         run: python scripts/sim_content.py --check --webots-only
       - name: Python scripts compile
-        run: python -m py_compile scripts/*.py scripts/qa/*.py webots_service/*.py
+        run: python -m py_compile scripts/*.py scripts/qa/*.py webots_service/*.py ansible/roles/webots_shared_world/files/*.py
+      - name: Shared-world keepalive tests
+        run: python scripts/qa/test_webots_world_keepalive.py
       - name: Ansible playbook syntax
         working-directory: ansible
         env:

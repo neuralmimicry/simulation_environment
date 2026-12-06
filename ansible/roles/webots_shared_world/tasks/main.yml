@@ -645,6 +645,9 @@
     state: "{{ 'started' if inventory_hostname == simulation_environment_webots_primary_host else 'stopped' }}"
     daemon_reload: true
 
+- name: Resume the shared world whenever a viewer leaves it paused
+  ansible.builtin.import_tasks: keepalive.yml
+
 - name: Check Webots is listening for W3D streaming on the primary host
   ansible.builtin.wait_for:
     host: 127.0.0.1
