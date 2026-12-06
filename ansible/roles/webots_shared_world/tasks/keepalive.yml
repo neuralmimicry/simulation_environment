@@ -1,0 +1,65 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+---
+# A W3D viewer can pause the shared world, which cuts the NAO off from the
+# AARNN shared brain until someone resumes it. This check resumes a world
+# left paused. It can be deployed on its own, without restarting the world:
+#   include_role: {name: .../webots_shared_world, tasks_from: keepalive.yml}
+- name: Install the shared-world keepalive check
+  ansible.builtin.copy:
+    src: world-keepalive.py
+    dest: /usr/local/sbin/nm-webots-world-keepalive
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the shared-world keepalive service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/nm-webots-world-keepalive.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Resume the shared Webots world if it has been left paused
+      After={{ simulation_environment_webots_runtime_service }}
+
+      [Service]
+      Type=oneshot
+      User={{ simulation_environment_webots_service_user }}
+      SupplementaryGroups=systemd-journal
+      ExecStart=/usr/bin/python3 -I /usr/local/sbin/nm-webots-world-keepalive --service {{ simulation_environment_webots_runtime_service }} --port {{ simulation_environment_webots_port }} --window {{ simulation_environment_webots_keepalive_window_seconds }} --hold-file {{ simulation_environment_webots_keepalive_hold_file }}
+      NoNewPrivileges=yes
+      ProtectSystem=strict
+      ProtectHome=yes
+      PrivateTmp=yes
+      RestrictAddressFamilies=AF_INET AF_UNIX
+      IPAddressDeny=any
+      IPAddressAllow=localhost
+
+- name: Install the shared-world keepalive timer
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/nm-webots-world-keepalive.timer
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Check every minute that the shared Webots world is running
+
+      [Timer]
+      OnBootSec=5min
+      OnUnitActiveSec={{ simulation_environment_webots_keepalive_interval_seconds }}s
+      AccuracySec=5s
+
+      [Install]
+      WantedBy=timers.target
+
+- name: Run the keepalive only on the primary stream host
+  ansible.builtin.systemd:
+    name: nm-webots-world-keepalive.timer
+    enabled: "{{ simulation_environment_webots_keepalive_enabled and inventory_hostname == simulation_environment_webots_primary_host }}"
+    state: "{{ 'started' if (simulation_environment_webots_keepalive_enabled and inventory_hostname == simulation_environment_webots_primary_host) else 'stopped' }}"
+    daemon_reload: true

@@ -68,6 +68,13 @@ simulation_environment_webots_build_controllers: true
 simulation_environment_webots_runtime_service: nm-webots-shared-world.service
 simulation_environment_webots_runtime_script: /usr/local/sbin/nm-webots-shared-world
 simulation_environment_webots_preserve_runtime_viewpoint: false
+# A W3D viewer can pause the shared world and leave the NAO cut off from the
+# AARNN shared brain. Every interval the keepalive resumes a world that has
+# been idle and silent for the window; the hold file keeps a deliberate pause.
+simulation_environment_webots_keepalive_enabled: true
+simulation_environment_webots_keepalive_interval_seconds: 60
+simulation_environment_webots_keepalive_window_seconds: 180
+simulation_environment_webots_keepalive_hold_file: /run/neuralmimicry/webots-world-hold
 simulation_environment_webots_open_gl_vendor: nvidia
 simulation_environment_webots_stream_allowed_sources:
   # Webots is exposed through the authenticated Kubernetes ingress. Restrict
