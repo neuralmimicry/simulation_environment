@@ -39,6 +39,30 @@
     simulation_environment_webots_capability_slots: >-
       {{ (simulation_environment_webots_capability_contract_raw.content | b64decode | from_json).slots }}
 
+- name: Check the robot slots held back from this deploy
+  ansible.builtin.assert:
+    that:
+      - simulation_environment_webots_held_back_slots is sequence
+      - simulation_environment_webots_held_back_slots is not string
+      - >-
+        simulation_environment_webots_held_back_slots
+        | difference(simulation_environment_webots_network_bindings.keys() | list)
+        | length == 0
+      - "'AARNN_NETWORK_SHARED_SNN' not in simulation_environment_webots_held_back_slots"
+    fail_msg: >-
+      simulation_environment_webots_held_back_slots must be a list of slot names from
+      simulation_environment_webots_network_bindings, without AARNN_NETWORK_SHARED_SNN;
+      got {{ simulation_environment_webots_held_back_slots }}.
+
+- name: Leave the held-back robots unbound for this deploy
+  ansible.builtin.set_fact:
+    simulation_environment_webots_network_bindings: >-
+      {{
+        simulation_environment_webots_network_bindings
+        | combine(dict(simulation_environment_webots_held_back_slots | zip_longest([], fillvalue={})))
+      }}
+  when: simulation_environment_webots_held_back_slots | length > 0
+
 - name: Validate each configured network against a known robot profile
   ansible.builtin.assert:
     that:

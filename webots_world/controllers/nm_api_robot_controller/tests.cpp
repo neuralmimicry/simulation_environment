@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Licensed under the MIT License. See LICENSE in the project root.
+#include "camera_sampling.hpp"
 #include "coalesced_frame_metrics.hpp"
 #include "exploration_gate.hpp"
 #include "inference_retry_policy.hpp"
@@ -486,8 +487,9 @@ void test_nao_fall_recovery() {
 void test_nao_reset_place() {
   using nm_webots::NaoResetPlace;
   // A fall is righted where the NAO lies, so two NAOs sharing the play area
-  // are never put back on a pad the other may be standing on; leaving the
-  // reset bounds or dropping through the floor goes home.
+  // are never put back on a pad the other may be standing on, and a NAO that
+  // walked into another habitat stays there; leaving the reset bounds (the
+  // world's ground) or dropping through the floor goes home.
   assert(nm_webots::nao_reset_place(false) == NaoResetPlace::where_it_lies);
   assert(nm_webots::nao_reset_place(true) == NaoResetPlace::home_pad);
   // Row-major 3x3 orientations: yaw about +Z.
@@ -1037,6 +1039,26 @@ void test_nao_joint_drive() {
   assert(drive.active_channels(3200.0) == 1);
 }
 
+void test_camera_sampling() {
+  using nm_webots::camera_sample_period_ms;
+  using nm_webots::parse_camera_period_ms;
+  // Unset or short periods keep the physics step.
+  assert(camera_sample_period_ms(8, 0) == 8);
+  assert(camera_sample_period_ms(8, 5) == 8);
+  assert(camera_sample_period_ms(8, 8) == 8);
+  // Longer periods round up to whole physics steps.
+  assert(camera_sample_period_ms(8, 64) == 64);
+  assert(camera_sample_period_ms(8, 60) == 64);
+  assert(camera_sample_period_ms(8, 65) == 72);
+  assert(camera_sample_period_ms(0, 10) == 10);
+  assert(parse_camera_period_ms(nullptr) == 0);
+  assert(parse_camera_period_ms("") == 0);
+  assert(parse_camera_period_ms("64") == 64);
+  assert(parse_camera_period_ms("-4") == 0);
+  assert(parse_camera_period_ms("64ms") == 0);
+  assert(parse_camera_period_ms("99999") == 0);
+}
+
 int main() {
   using nm_webots::InjectionResult;
 
@@ -1144,5 +1166,6 @@ int main() {
   test_nao_hearing();
   test_nao_voice();
   test_nao_audio_path();
+  test_camera_sampling();
   std::cout << "nm_api_robot_controller tests passed" << std::endl;
 }

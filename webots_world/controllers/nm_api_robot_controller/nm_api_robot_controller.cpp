@@ -2,8 +2,12 @@
 // SPDX-License-Identifier: MIT
 //
 // Licensed under the MIT License. See LICENSE in the project root.
+#include <webots/Camera.hpp>
+#include <webots/Device.hpp>
+#include <webots/Node.hpp>
 #include <webots/Supervisor.hpp>
 #include <device_mapper.hpp>
+#include "camera_sampling.hpp"
 #include "coalesced_frame_metrics.hpp"
 #include "exploration_gate.hpp"
 #include "inference_retry_policy.hpp"
@@ -812,6 +816,21 @@ int main() {
     mapper.discover(robot, timestep);
     sensor_names = mapper.get_sensor_names();
     actuator_names = mapper.get_actuator_names();
+    const int camera_period = nm_webots::camera_sample_period_ms(
+        timestep, nm_webots::parse_camera_period_ms(std::getenv("NM_WEBOTS_CAMERA_PERIOD_MS")));
+    if (camera_period > timestep) {
+      int cameras = 0;
+      for (int i = 0; i < robot.getNumberOfDevices(); ++i) {
+        webots::Device *device = robot.getDeviceByIndex(i);
+        if (device && device->getNodeType() == webots::Node::CAMERA) {
+          static_cast<webots::Camera *>(device)->enable(camera_period);
+          ++cameras;
+        }
+      }
+      if (cameras > 0)
+        std::cout << "[nm_api_robot] camera sampling robot=" << robot_name
+                  << " cameras=" << cameras << " period_ms=" << camera_period << std::endl;
+    }
   }
 
   std::unique_ptr<InferenceWorker> worker;
