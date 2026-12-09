@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Licensed under the MIT License. See LICENSE in the project root.
+#include "camera_sampling.hpp"
 #include "coalesced_frame_metrics.hpp"
 #include "exploration_gate.hpp"
 #include "inference_retry_policy.hpp"
@@ -473,7 +474,41 @@ void test_nao_fall_recovery() {
   assert(safety.next_reset_allowed_ms() - t <= 15000.0 + 1e-6);
 }
 
+void test_nao_reset_place() {
+  using nm_webots::NaoResetPlace;
+  // A fall is righted where the NAO lies, so a NAO that walked into another
+  // habitat stays there; leaving the ground or dropping through it goes home.
+  assert(nm_webots::nao_reset_place(false) == NaoResetPlace::where_it_lies);
+  assert(nm_webots::nao_reset_place(true) == NaoResetPlace::home_pad);
+  // Row-major 3x3 orientations: yaw about +Z.
+  for (const double yaw : {0.0, 1.0, -2.5, 3.14159}) {
+    const double c = std::cos(yaw), s = std::sin(yaw);
+    const double orientation[9]{c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0};
+    assert(std::fabs(nm_webots::nao_yaw_from_orientation(orientation) - yaw) < 1e-9);
+  }
+}
+
 }  // namespace
+
+void test_camera_sampling() {
+  using nm_webots::camera_sample_period_ms;
+  using nm_webots::parse_camera_period_ms;
+  // Unset or short periods keep the physics step.
+  assert(camera_sample_period_ms(8, 0) == 8);
+  assert(camera_sample_period_ms(8, 5) == 8);
+  assert(camera_sample_period_ms(8, 8) == 8);
+  // Longer periods round up to whole physics steps.
+  assert(camera_sample_period_ms(8, 64) == 64);
+  assert(camera_sample_period_ms(8, 60) == 64);
+  assert(camera_sample_period_ms(8, 65) == 72);
+  assert(camera_sample_period_ms(0, 10) == 10);
+  assert(parse_camera_period_ms(nullptr) == 0);
+  assert(parse_camera_period_ms("") == 0);
+  assert(parse_camera_period_ms("64") == 64);
+  assert(parse_camera_period_ms("-4") == 0);
+  assert(parse_camera_period_ms("64ms") == 0);
+  assert(parse_camera_period_ms("99999") == 0);
+}
 
 int main() {
   using nm_webots::InjectionResult;
@@ -492,6 +527,13 @@ int main() {
   for (std::uint32_t index = 0; index < 8; ++index)
     assert(nm_webots::same_frame_retry_delay(index) ==
            std::chrono::milliseconds(expected_delays[index]));
+
+  // A permanent rejection parks the session: 30 s, doubling to a 10 min cap,
+  // so a network registered or granted later is picked up without a restart.
+  const long parked_s[] = {30, 30, 60, 120, 240, 480, 600, 600, 600};
+  for (std::uint32_t rejections = 0; rejections < 9; ++rejections)
+    assert(nm_webots::parked_session_delay(rejections) ==
+           std::chrono::seconds(parked_s[rejections]));
 
   nm_webots::CoalescedFrameMetrics metrics;
   auto empty = metrics.take_snapshot();
@@ -568,5 +610,7 @@ int main() {
   test_nao_motion_helpers();
   test_nao_senses();
   test_nao_fall_recovery();
+  test_nao_reset_place();
+  test_camera_sampling();
   std::cout << "nm_api_robot_controller tests passed" << std::endl;
 }

@@ -9,6 +9,10 @@ assigns to the `nao` profile. The network keeps its trained I/O contract of
 its sensory frames. While the brain answers a stimulus mirrored from Gail,
 AARNN defers frames, and the NAO stops starting new actions and stands.
 
+A second NAO, slot `AARNN_NETWORK_NAO_0`, embodies the network `nao_0` on the
+same 32/16 contract and shares the play area, so the two can meet, push each
+other and sense each other (see [Two NAOs](#two-naos)).
+
 This replaces the earlier embodiment, which reused a Hexapod and drove 32 of
 its raw sensors and 16 of its 18 motors directly. The channel semantics change
 with the body, but the dimensions do not, so the trained network state still
@@ -175,11 +179,15 @@ self-righting.
   attempts. Before each attempt it eases the limbs into the motion's prone
   first frame over 1 s, because `Motion::play()` would snap every joint there
   at once.
-- **Back falls, side falls, failed stand-ups, and leaving the region.** The
-  supervisor API resets the NAO to its home pad. It places each hinge in the
-  stand pose (`setJointPosition`), sets translation and rotation, and calls
-  `resetPhysics()`. A body that drops 0.6 m below its pad, or leaves its
-  region, counts as leaving the region.
+- **Back falls, side falls and failed stand-ups.** The supervisor API rights
+  the NAO where it lies: same x and y, pad height, current heading. It places
+  each hinge in the stand pose (`setJointPosition`), sets translation and
+  rotation, and calls `resetPhysics()`. A NAO that has walked out of the pen
+  into another habitat therefore stays there.
+- **Leaving the world.** A NAO that leaves its region, or drops 0.6 m below
+  its pad, is reset the same way but on its home pad. The region is the whole
+  shared ground (x −9.8…9.8, y −8.8…8.8), so this only catches a body that
+  falls off the world, not one that explores.
 - **Home pad.** The pad and region come from the robot's `customData`
   (`nm_home`), so they survive world snapshots.
 - **Reset rate limit.** Resets are at least 15 s apart. The interval doubles
@@ -196,10 +204,14 @@ first attempt with shell friction 0.5, but stalled with friction 1.0 to 3.0.
 ## The play area
 
 The play area is a 2.90 m x 2.55 m pen with walls 0.40 m tall, inside the
-room habitat (world x −2.05…0.85, y −6.90…−4.35). Its static structure is
+room habitat (world x −2.05…0.85, y −6.90…−4.35). Two 0.8 m doorways, in the
+north wall (world x −0.25…0.55) and the east wall (y −6.025…−5.225), let the
+NAOs walk out into the rest of the room and on to the other land habitats,
+and let other robots in. Its static structure is
 `webots_world/protos/NmNaoPlayArea.proto`:
 
-- walls with dark vertical stripes for optic flow and retinal events;
+- walls with dark vertical stripes for optic flow and retinal events, and the
+  two doorways;
 - a dark play mat;
 - a 5 cm step with a 4.8° ramp;
 - the wall stub that carries the gate.
@@ -217,8 +229,8 @@ schedules and limits are in `webots_world/configs/nao_play_area.json`.
 | Roller | green 0.30 m cylinder lying down, 0.4 kg | rolls when pushed |
 | Gate | 0.5 m leaf on a spring hinge, 0.5 kg | swings when pushed; springs back closed |
 | Button | 0.30 m pad and lamp | each new contact toggles the lamp (light and bulb) and the pad colour |
-| Dock | 0.22 m pad, beacon bar and light | while the NAO itself rests on it, charge rises (full in 20 s), drains over 10 min, and the pad glow, bar height and light scale with it |
-| Rover | magenta rolling robot, r 0.10 m, 0.8 kg | wanders between waypoints; every fourth one stops 0.6 m in front of the NAO |
+| Dock | 0.22 m pad, beacon bar and light | while either NAO rests on it, charge rises (full in 20 s), drains over 10 min, and the pad glow, bar height and light scale with it |
+| Rover | magenta rolling robot, r 0.10 m, 0.8 kg | wanders between waypoints; every fourth one stops 0.6 m in front of a NAO that is inside the pen, taking the two NAOs in turn |
 | Ramp and step | 4.8° ramp onto a 5 cm platform | balls roll off it; a tilt challenge |
 
 ### Supervisor behaviour
@@ -232,22 +244,28 @@ following each step. All of it is non-blocking field I/O.
 - **Button and dock.** It reads the two 8 mm contact pads, which are
   `TouchSensor` children of the supervisor robot. The button toggles on each
   new contact from any body, with a 1 s debounce. The dock only charges for
-  the NAO, as an innate contact effect. Nothing pulls the NAO towards the
-  dock, and the controller never steers to a target: whether the NAO comes
-  back is for the network to learn.
+  a NAO, as an innate contact effect. Nothing pulls a NAO towards the dock,
+  and the controller never steers to a target: whether a NAO comes back is
+  for its network to learn.
 - **Bumps.** It changes a block's colour when it starts moving after resting
   for at least 1 s. Its own moves never count as bumps.
 - **Nudges.** Every 45–75 world seconds it nudges one resting ball at
-  0.35–0.6 m/s roughly towards the pen centre. A ball within 0.6 m of the
-  NAO is never nudged.
+  0.35–0.6 m/s roughly towards the pen centre. A ball within 0.6 m of any
+  robot is never nudged.
 - **Rearrangement.** Every 8 world minutes it moves one resting object to a
-  clear spot at least 1 m from the NAO, for novelty.
+  clear spot at least 1 m from every robot, for novelty.
 - **Upkeep.** After a 2 s grace it returns an object to its home if the
   object has left the pen, fallen below the floor, or come to rest on a wall
   top. Returns are rate-limited to one per object per 30 s and one overall
-  per 3 s, and never happen while the NAO stands on the object's home. A tall
-  object left lying for 3 minutes, with the NAO away, is stood back up in
+  per 3 s, and never happen while a robot stands on the object's home. A tall
+  object left lying for 3 minutes, with every robot away, is stood back up in
   place.
+- **Who counts.** The two NAOs (`occupants` in `nao_play_area.json`) are the
+  residents: the rover visits them and the dock charges them. Every robot
+  whose name starts with `AARNN_` (`keep_clear_robot_prefix`) is kept clear
+  of nudges, rearrangements and returns, so a visiting worm or fly is never
+  hit by a moved object. The supervisor resolves both lists once, after it
+  has removed the unbound robot slots.
 - **Logging and persistence.** It logs each return, the first toggles and
   contacts, and a 10-minute summary. Schedules are derived from the shared
   world clock, so a restart needs no extra persisted state. The lamp state,
@@ -267,13 +285,38 @@ following each step. All of it is non-blocking field I/O.
 The button and dock pads are 8 mm high and are not separately sensed. Their
 effects (lamp light, dock glow) reach the NAO through vision.
 
+## Two NAOs
+
+`AARNN_NETWORK_NAO_0` starts on its own pad at (−1.65, −5.3), facing east
+towards the shared SNN's NAO, about 2 m away. Both use the same body model,
+channel tables and safety rules. They can walk into each other, push each
+other and the play objects, and leave through either doorway.
+
+What each NAO can sense of the other is limited, and this should be read
+before drawing conclusions from their encounters:
+
+- **Sonar.** The other NAO excites sonar near/mid like any obstacle in front
+  of the chest sonars.
+- **Vision.** It moves and so produces ON/OFF retinal events, as the rover
+  does. The retina is three coarse strips of `CameraTop`; it does not
+  recognise a body.
+- **Touch.** The R2025a Webots `Nao` has no head or hand touch sensors. A
+  push is felt only through the foot bumpers, the sole load and load shift,
+  and the tilt and rate channels.
+
+AARNN's MuJoCo perception check (aarnn_rust `docs/lec-crow-delivery.md`, NPC
+teacher experiments) found the same: the sonars detect another NAO-sized
+body, the cameras barely register it, and so a NAO cannot yet tell a
+conspecific from a wall. Conspecific recognition is the missing sense for
+imitation between the two.
+
 ## Deployment notes
 
 - **Fresh scene.** The world source, the PROTO graph and the binding all
   change. `start-world.sh` therefore computes a new source revision, keeps
   the previous runtime snapshot as `shared_fleet_neuroworld.wbt.pre-<rev12>`,
   and starts from the source world. The ecology supervisor preserves the
-  shared world clock separately, and the NAO starts on its home pad.
+  shared world clock separately, and each NAO starts on its home pad.
 - **Restart.** The Ansible sync marks the world, PROTOs, controllers and
   configs as changed, so a normal `playbooks/shared_world.yml` run rebuilds
   both controllers and restarts `nm-webots-shared-world.service`.

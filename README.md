@@ -74,19 +74,80 @@ Use this option only when the saved world remains compatible with the source
 world and PROTO graph.
 
 Robot slots default to unbound so the world can be inspected before selecting
-networks. The current NeuralMimicry site profile defines one 32/16 binding,
-`neuralmimicry-shared-snn`, embodied by the NAO (`robot_profile: nao`,
-`sensory_encoder: nao_senses_v1`, `motor_decoder: nao_descending_v1`). Earlier Celegans and
-Hexapod bindings are not active merely because their robot profiles remain in
-the world. Add a binding only after verifying that its existing AARNN network
-is available and publishes the required sensory I/O bridge. The service token
+networks. The NeuralMimicry site profile binds six robots, each to its own
+AARNN network:
+
+| Slot | Body and habitat | Network | Inputs/outputs |
+|---|---|---|---|
+| `AARNN_NETWORK_SHARED_SNN` | NAO, room play area | `neuralmimicry-shared-snn` | 32/16 |
+| `AARNN_NETWORK_NAO_0` | NAO, room play area | `nao_0` | 32/16 |
+| `AARNN_NETWORK_CELEGANS_01` | C. elegans, agar | `celegans_0` | 24/96 |
+| `AARNN_SLOT_06` | Drosophila (BANC), orchard | `drosophila_banc_0` | 418/48 |
+| `AARNN_SLOT_09` | Drosophila (FAFB), orchard | `drosophila_fafb_0` | 418/48 |
+| `AARNN_SLOT_07` | Zebrafish, stream | `zebrafish_0` | 32/32 |
+
+The NAOs use `sensory_encoder: nao_senses_v1` and
+`motor_decoder: nao_descending_v1`; the other bodies use their AARNN
+`DeviceMapper` channels. All six networks run in the one distributed AARNN
+engine, which places each across the qc/sm workers. The second worm, the
+hexapod and slot 08 stay unbound and are removed from the physics scene. The
+five fleet bindings sample every 250 ms instead of the fleet-wide 100 ms
+(`inference_interval_ms` per binding), which keeps their added API load to
+about 40 requests/s.
+
+Neither a missing network nor a missing grant stalls the world; each robot
+talks to AARNN from its own worker thread.
+
+- **Grant missing, or frame refused (HTTP 4xx).** The robot keeps stepping
+  with its input session parked. The controller retries after 30 s, doubling
+  to a 10-minute ceiling, and resumes when a frame is admitted, without a
+  world restart.
+- **Network granted but not registered yet.** AARNN answers HTTP 503, as it
+  does for a busy or restarting route. The worker retries the same frame
+  after 0.25 s, doubling to 16 s, for up to 120 s. It then moves on to the
+  newest frame. That is about one request every 9 s per robot.
+
+Every robot except the zebrafish can reach every land habitat. The shared
+ground sits 2 mm below the habitat floors, so there is no step to climb
+between them, and the land region is marked `connected` in
+`robot_capabilities.json`. The NAO pen has 0.8 m doorways in its north and
+east walls, and a NAO that falls outside the pen is righted where it lies
+rather than returned to its pad. The flies are not clipped by any region. The
+zebrafish stays in the stream (`swim_only`), and land-only bodies that enter
+the water are still returned to the south bank.
+
+Every body shares the world's one physics thread. The world keeps real time
+only while each 8 ms step takes no more than 8 ms of wall time. The ecology
+supervisor logs the ratio every 30 s (`world clock pace ... ratio=`).
+
+The bodies cost very different amounts. Measured locally with cameras off:
+
+| Scene | Pace |
+|---|---|
+| A NAO alone | about 0.94x |
+| A second NAO added | about 0.6x |
+| One Drosophila added (instead) | about 0.2x |
+| The whole fleet | 0.10-0.16x |
+
+`simulation_environment_webots_held_back_slots` deploys the listed slots
+unbound, so the world drops those bodies but keeps their bindings. Use it to
+add bodies one at a time and stop at the pace you accept.
+
+The fly and fish eyes are read through DeviceMapper. They are sampled every
+`simulation_environment_webots_camera_period_ms` (64 ms), not every physics
+step, because each camera sample renders the whole scene while the world
+waits.
+
+The service token
 can be supplied via `AARNN_WEBOTS_ACCESS_TOKEN` or
 `AARNN_WEBOTS_ACCESS_TOKEN_FILE`, which points at a
 control-node secret file containing the Webots service token. It needs general
 `aarnn:use` access and an active network-scoped peripheral-input grant in
 `simulation_environment_webots_peripheral_input_grants`, as a list of
 `{principal, brain_id}` objects; the site profile grants the `webots` service
-principal only the shared SNN network ID listed above.
+principal exactly the six bound network IDs, and
+`scripts/check_shared_world_contract.py` fails if the grants and the bound
+networks differ.
 Keep the credential independent of a browser login. When its protected file is
 rotated, each robot controller reloads it after an HTTP 401 and retries the
 current request without restarting the shared world.
@@ -268,7 +329,9 @@ robot I/O evidence.
 The shared SNN (`neuralmimicry-shared-snn`, slot `AARNN_NETWORK_SHARED_SNN`)
 is embodied by a NAO humanoid. It lives in a walled pen (2.90 m x 2.55 m)
 in the room habitat, and its trained 32-input/16-output contract is
-unchanged.
+unchanged. A second NAO, embodying `nao_0` on the same contract, shares the
+pen; the two can meet, push each other and walk out through the pen's two
+doorways.
 
 - **Senses.** The controller encodes 32 NAO senses: sonar near/mid bands,
   four foot bumpers, sole load and load shift, vestibular tilt and rotation,
@@ -281,15 +344,19 @@ unchanged.
   (HTTP 202 `status: deferred`) because it is answering a Gail-mirrored
   stimulus, the NAO finishes any running step and stands.
 - **Self-righting.** It gets up from face-down falls with `StandUpFromFront`.
-  Otherwise it is reset upright on its pad, with rate-limited resets.
+  Otherwise it is set upright where it lies, with rate-limited resets. Only a
+  NAO that falls off the shared ground is returned to its pad.
 
 The play area has physical objects to push and kick: balls, blocks, a
 skittle, a roller, a spring gate, and a ramp with a step. It also has a
-button that toggles a lamp and a dock that glows and charges while the NAO
+button that toggles a lamp and a dock that glows and charges while a NAO
 rests on it, which is an innate contact effect only. A rolling rover NPC
-wanders and visits the NAO. The ecology supervisor nudges balls, gently
-rearranges objects and returns strays, and the world snapshot keeps all of
-this state.
+wanders and visits the NAOs in turn. The ecology supervisor nudges balls,
+gently rearranges objects and returns strays, keeping every robot clear of
+its moves, and the world snapshot keeps all of this state. What the two NAOs
+can sense of each other is limited (sonar, coarse vision, foot contact; no
+head or hand touch on the R2025a model): see "Two NAOs" in the embodiment
+document.
 
 Channel tables, the deferral contract, safety rules and the play-area design
 are in [`docs/nao-shared-snn-embodiment.md`](docs/nao-shared-snn-embodiment.md).
