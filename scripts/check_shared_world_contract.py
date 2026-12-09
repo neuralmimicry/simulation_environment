@@ -315,8 +315,8 @@ def main() -> int:
     check(sorted(g.get("brain_id") for g in grants) == sorted(network_ids),
           "peripheral input grants must match the bound network IDs one for one")
     held_back = site.get("simulation_environment_webots_held_back_slots", [])
-    check(isinstance(held_back, list) and set(held_back) <= set(bindings) and SLOT not in held_back,
-          f"held-back slots {held_back} must be binding slots other than {SLOT}")
+    check(isinstance(held_back, list) and set(held_back) <= set(bound) and SLOT not in held_back,
+          f"held-back slots {held_back} must be bound slots other than {SLOT}")
 
     # Paths between habitats: the shared ground is flush with the habitat
     # floors (no step to climb) and the pen has doorways a NAO fits through.
@@ -414,8 +414,10 @@ def main() -> int:
                       f"{(bindings.get(slot) or {}).get('expected_sensory')} / "
                       f"{(bindings.get(slot) or {}).get('expected_outputs')} NAO+ labels")
         for slot in NAO_SLOTS)
+    held = ", ".join(held_back) or "none"
     print(f"shared world contract OK: two NAO+ bodies share the play area ({contracts}); "
-          f"bound {summary}; {len(play['objects'])} play objects match the world")
+          f"bound {summary}; held back from the scene: {held}; "
+          f"{len(play['objects'])} play objects match the world")
     # A NAO on the shared SNN's 32/16 contract has no channel for the NAO+
     # devices; they stay unconnected until the owner approves an expansion.
     plus = naoplus_devices()

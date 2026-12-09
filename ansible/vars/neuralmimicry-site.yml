@@ -143,14 +143,20 @@ simulation_environment_webots_network_bindings:
     expected_outputs: 32
     inference_interval_ms: 250
 
-# Bound robots kept out of the physics scene. The world runs on one physics
-# thread on sm00, and every body adds to each 8 ms step (measured locally: a
-# second NAO takes the world from about 0.94x to 0.6x real time, a Drosophila
-# to about 0.2x). The rollout adds the fleet one body at a time, watching the
-# "world clock pace" journal line, and stops at the pace the owner accepts;
-# record here any body that has to stay out, so a routine deploy keeps the
-# same scene.
-simulation_environment_webots_held_back_slots: []
+# Bound robots kept out of the physics scene. The four fleet robots start
+# held back, so a deploy of this profile still simulates only the two NAOs
+# (nao_0 shipped with the second-NAO change); the supervisor removes the
+# held-back bodies. The world runs on
+# one physics thread on sm00, and every body adds to each 8 ms step (measured
+# locally: a second NAO takes the world from about 0.94x to 0.6x real time, a
+# Drosophila to about 0.2x). The rollout releases one body at a time: remove
+# its slot here by PR, deploy, and check the "world clock pace" journal line.
+# A slot stays listed until the owner accepts the pace with it in the scene.
+simulation_environment_webots_held_back_slots:
+  - AARNN_SLOT_07
+  - AARNN_NETWORK_CELEGANS_01
+  - AARNN_SLOT_06
+  - AARNN_SLOT_09
 
 # Let the AARNN API resolve a live activity source from current placement.
 # Fixed worker addresses can point at a backup shard or become stale after a

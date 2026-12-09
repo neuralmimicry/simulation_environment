@@ -78,23 +78,25 @@ world and PROTO graph.
 
 Robot slots default to unbound so the world can be inspected before selecting
 networks. The NeuralMimicry site profile binds six robots, each to its own
-AARNN network:
+AARNN network. The four fleet robots beyond the two NAOs start held back from
+the scene; see the pace notes below.
 
 | Slot | Body and habitat | Network | Inputs/outputs |
 |---|---|---|---|
-| `AARNN_NETWORK_SHARED_SNN` | NAO, room play area | `neuralmimicry-shared-snn` | 32/16 |
-| `AARNN_NETWORK_NAO_0` | NAO, room play area | `nao_0` | 32/16 |
+| `AARNN_NETWORK_SHARED_SNN` | NAO+, room play area | `neuralmimicry-shared-snn` | 32/16 |
+| `AARNN_NETWORK_NAO_0` | NAO+, room play area | `nao_0` | 403/65 (NAO+ device labels) |
 | `AARNN_NETWORK_CELEGANS_01` | C. elegans, agar | `celegans_0` | 24/96 |
 | `AARNN_SLOT_06` | Drosophila (BANC), orchard | `drosophila_banc_0` | 418/48 |
 | `AARNN_SLOT_09` | Drosophila (FAFB), orchard | `drosophila_fafb_0` | 418/48 |
 | `AARNN_SLOT_07` | Zebrafish, stream | `zebrafish_0` | 32/32 |
 
-The NAOs use `sensory_encoder: nao_senses_v1` and
-`motor_decoder: nao_descending_v1`; the other bodies use their AARNN
-`DeviceMapper` channels. All six networks run in the one distributed AARNN
+The shared SNN's NAO uses `sensory_encoder: nao_senses_v1` and
+`motor_decoder: nao_descending_v1`; `nao_0` uses its network's own NAO+ device
+labels (`nao_proto_labels_v1`/`nao_proto_joints_v1`); the other bodies use
+their AARNN `DeviceMapper` channels. All six networks run in the one distributed AARNN
 engine, which places each across the qc/sm workers. The second worm, the
-hexapod and slot 08 stay unbound and are removed from the physics scene. The
-five fleet bindings sample every 250 ms instead of the fleet-wide 100 ms
+hexapod and slot 08 stay unbound and are removed from the physics scene.
+`nao_0` and the four fleet bindings sample every 250 ms instead of the fleet-wide 100 ms
 (`inference_interval_ms` per binding), which keeps their added API load to
 about 40 requests/s.
 
@@ -133,8 +135,11 @@ The bodies cost very different amounts. Measured locally with cameras off:
 | The whole fleet | 0.10-0.16x |
 
 `simulation_environment_webots_held_back_slots` deploys the listed slots
-unbound, so the world drops those bodies but keeps their bindings. Use it to
-add bodies one at a time and stop at the pace you accept.
+unbound, so the world drops those bodies but keeps their bindings. The site
+profile lists the four fleet robots beyond the two NAOs, so a deploy simulates
+only the NAOs until a body is released. To release one, remove its slot from the
+list by PR, deploy, and check the pace line. Stop at the pace the owner
+accepts. To try a scene first, pass the list with `-e`.
 
 The fly and fish eyes are read through DeviceMapper. They are sampled every
 `simulation_environment_webots_camera_period_ms` (64 ms), not every physics
