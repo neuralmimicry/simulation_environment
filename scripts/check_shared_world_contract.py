@@ -185,8 +185,8 @@ def main() -> int:
     check(sorted(g.get("brain_id") for g in grants) == sorted(network_ids),
           "peripheral input grants must match the bound network IDs one for one")
     held_back = site.get("simulation_environment_webots_held_back_slots", [])
-    check(isinstance(held_back, list) and set(held_back) <= set(bindings) and SLOT not in held_back,
-          f"held-back slots {held_back} must be binding slots other than {SLOT}")
+    check(isinstance(held_back, list) and set(held_back) <= set(bound) and SLOT not in held_back,
+          f"held-back slots {held_back} must be bound slots other than {SLOT}")
 
     # Paths between habitats: the shared ground is flush with the habitat
     # floors (no step to climb) and the pen has doorways a NAO fits through.
@@ -274,7 +274,9 @@ def main() -> int:
             print(f"FAIL: {message}")
         return 1
     summary = ", ".join(f"{slot}={b['network_id']}" for slot, b in sorted(bound.items()))
+    held = ", ".join(held_back) or "none"
     print(f"shared world contract OK: {len(bound)} bound robots ({summary}); "
+          f"held back from the scene: {held}; "
           f"two NAOs with 32 senses / 16 commands share the play area; "
           f"{len(play['objects'])} play objects match the world")
     return 0

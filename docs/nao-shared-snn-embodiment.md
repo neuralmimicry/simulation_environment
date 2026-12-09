@@ -11,7 +11,9 @@ AARNN defers frames, and the NAO stops starting new actions and stands.
 
 A second NAO, slot `AARNN_NETWORK_NAO_0`, embodies the network `nao_0` on the
 same 32/16 contract and shares the play area, so the two can meet, push each
-other and sense each other (see [Two NAOs](#two-naos)).
+other and sense each other (see [Two NAOs](#two-naos)). The site profile holds
+it back from the scene until the rollout releases it
+(`simulation_environment_webots_held_back_slots`).
 
 This replaces the earlier embodiment, which reused a Hexapod and drove 32 of
 its raw sensors and 16 of its 18 motors directly. The channel semantics change

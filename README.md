@@ -75,7 +75,8 @@ world and PROTO graph.
 
 Robot slots default to unbound so the world can be inspected before selecting
 networks. The NeuralMimicry site profile binds six robots, each to its own
-AARNN network:
+AARNN network. The five fleet robots start held back from the scene; see the
+pace notes below.
 
 | Slot | Body and habitat | Network | Inputs/outputs |
 |---|---|---|---|
@@ -130,8 +131,11 @@ The bodies cost very different amounts. Measured locally with cameras off:
 | The whole fleet | 0.10-0.16x |
 
 `simulation_environment_webots_held_back_slots` deploys the listed slots
-unbound, so the world drops those bodies but keeps their bindings. Use it to
-add bodies one at a time and stop at the pace you accept.
+unbound, so the world drops those bodies but keeps their bindings. The site
+profile lists all five fleet robots, so a deploy simulates only the shared
+SNN's NAO until a body is released. To release one, remove its slot from the
+list by PR, deploy, and check the pace line. Stop at the pace the owner
+accepts. To try a scene first, pass the list with `-e`.
 
 The fly and fish eyes are read through DeviceMapper. They are sampled every
 `simulation_environment_webots_camera_period_ms` (64 ms), not every physics
