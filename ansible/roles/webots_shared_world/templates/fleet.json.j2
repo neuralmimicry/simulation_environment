@@ -17,7 +17,8 @@
       "expected_sensory": {{ binding.expected_sensory | default(24) | int }},
       "expected_outputs": {{ binding.expected_outputs | default(96) | int }},
       "sensory_encoder": {{ binding.sensory_encoder | default('auto') | to_json }},
-      "motor_decoder": {{ binding.motor_decoder | default('auto') | to_json }}
+      "motor_decoder": {{ binding.motor_decoder | default('auto') | to_json }},
+      "inference_interval_ms": {{ binding.inference_interval_ms | default(0) | int }}
     }{{ "," if not loop.last else "" }}
 {% endfor %}
   }

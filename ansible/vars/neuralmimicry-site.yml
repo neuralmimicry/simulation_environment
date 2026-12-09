@@ -42,8 +42,16 @@ continuum_tenant_webots_hpa_min_replicas: 2
 continuum_tenant_webots_hpa_max_replicas: 8
 
 # These are logical AARNN networks, not worker hosts. The operational shared
-# SNN is represented by one embodied agent in the persistent shared world;
-# AARNN resolves its live distributed placement across qc/sm.
+# SNN and five fleet networks are each embodied by one robot in the persistent
+# shared world; AARNN resolves each network's live distributed placement
+# across qc/sm. Every robot reaches its network through the same AARNN API
+# path (sensory inject plus activity read). A robot whose network is not yet
+# registered or granted keeps stepping and backs off its requests. It picks
+# the network up when it appears, without a world restart.
+#
+# The five fleet bindings sample at 250 ms instead of the fleet-wide 100 ms.
+# Each robot makes two API requests per sample, so the five add about 40
+# requests/s to the shared API (the shared SNN keeps its 20/s).
 simulation_environment_webots_network_bindings:
   AARNN_NETWORK_SHARED_SNN:
     network_id: neuralmimicry-shared-snn
@@ -61,6 +69,70 @@ simulation_environment_webots_network_bindings:
     actuator_regex: '^nao_o_[0-9]{2}_.*$'
     expected_sensory: 32
     expected_outputs: 16
+  # A second NAO in the same play area, on the same 32-sense / 16-command
+  # contract, so the two can meet, push and sense each other.
+  AARNN_NETWORK_NAO_0:
+    network_id: nao_0
+    robot_profile: nao
+    sensory_encoder: nao_senses_v1
+    motor_decoder: nao_descending_v1
+    sensor_regex: '^nao_s_[0-9]{2}_.*$'
+    actuator_regex: '^nao_o_[0-9]{2}_.*$'
+    expected_sensory: 32
+    expected_outputs: 16
+    inference_interval_ms: 250
+  # C. elegans on the agar: 24 exteroceptive/inertial channels and 96 body-wall
+  # muscle outputs (the Webots variant of the worm network).
+  AARNN_NETWORK_CELEGANS_01:
+    network_id: celegans_0
+    robot_profile: celegans
+    sensor_regex: '^celegans_s_.*$'
+    actuator_regex: '^celegans_o_.*$'
+    expected_sensory: 24
+    expected_outputs: 96
+    inference_interval_ms: 250
+  # Drosophila (BANC and FAFB connectomes) in the orchard: 418 inputs with
+  # each compound eye sampled as a 12x8 event retina, and 48 outputs.
+  AARNN_SLOT_06:
+    network_id: drosophila_banc_0
+    robot_profile: drosophila_banc
+    sensor_regex: '^dros_s_[0-9]{2}_.*$'
+    actuator_regex: '^dros_o_[0-9]{3}_.*$'
+    expected_sensory: 418
+    expected_outputs: 48
+    inference_interval_ms: 250
+  AARNN_SLOT_09:
+    network_id: drosophila_fafb_0
+    robot_profile: drosophila_fafb
+    sensor_regex: '^dros_s_[0-9]{2}_.*$'
+    actuator_regex: '^dros_o_[0-9]{3}_.*$'
+    expected_sensory: 418
+    expected_outputs: 48
+    inference_interval_ms: 250
+  # Zebrafish in the stream, with each eye sampled as a single event cell.
+  AARNN_SLOT_07:
+    network_id: zebrafish_0
+    robot_profile: zebrafish
+    sensor_regex: '^zebrafish_s_.*$'
+    actuator_regex: '^zebrafish_o_.*$'
+    expected_sensory: 32
+    expected_outputs: 32
+    inference_interval_ms: 250
+
+# Bound robots kept out of the physics scene. All five fleet robots start
+# held back, so a deploy of this profile still simulates only the shared SNN's
+# NAO; the supervisor removes the held-back bodies. The world runs on
+# one physics thread on sm00, and every body adds to each 8 ms step (measured
+# locally: a second NAO takes the world from about 0.94x to 0.6x real time, a
+# Drosophila to about 0.2x). The rollout releases one body at a time: remove
+# its slot here by PR, deploy, and check the "world clock pace" journal line.
+# A slot stays listed until the owner accepts the pace with it in the scene.
+simulation_environment_webots_held_back_slots:
+  - AARNN_NETWORK_NAO_0
+  - AARNN_SLOT_07
+  - AARNN_NETWORK_CELEGANS_01
+  - AARNN_SLOT_06
+  - AARNN_SLOT_09
 
 # Let the AARNN API resolve a live activity source from current placement.
 # Fixed worker addresses can point at a backup shard or become stale after a
@@ -69,10 +141,22 @@ simulation_environment_webots_activity_addr: ""
 
 # The AARNN Webots service account receives sensory-input rights only for the
 # networks embodied in this shared scene. Removing a principal/network pair
-# and rolling aarnn-web-ui revokes that peripheral grant.
+# and rolling aarnn-web-ui revokes that peripheral grant. swarmhpc
+# host_vars/spirit.yml carries the same list in the web UI's
+# NM_PERIPHERAL_INPUT_GRANTS_JSON so a tenant deploy keeps it.
 simulation_environment_webots_peripheral_input_grants:
   - principal: webots
     brain_id: neuralmimicry-shared-snn
+  - principal: webots
+    brain_id: nao_0
+  - principal: webots
+    brain_id: celegans_0
+  - principal: webots
+    brain_id: drosophila_banc_0
+  - principal: webots
+    brain_id: drosophila_fafb_0
+  - principal: webots
+    brain_id: zebrafish_0
 simulation_environment_webots_simulation_ingress_principals:
   - webots
 

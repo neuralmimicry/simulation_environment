@@ -56,7 +56,20 @@ class PlayAreaRuntime {
       std::cerr << "[nm_play] play area interior is empty; disabled\n";
       return false;
     }
-    occupant_name_ = config.value("occupant", std::string{});
+    // Residents are the robots that live in the pen (both NAOs). The older
+    // single "occupant" key is still read.
+    resident_names_.clear();
+    for (const auto &name : config.value("occupants", nlohmann::json::array()))
+      if (name.is_string() && !name.get<std::string>().empty())
+        resident_names_.push_back(name.get<std::string>());
+    const std::string single_occupant = config.value("occupant", std::string{});
+    if (!single_occupant.empty() &&
+        std::find(resident_names_.begin(), resident_names_.end(), single_occupant) ==
+            resident_names_.end())
+      resident_names_.push_back(single_occupant);
+    // Every robot whose name has this prefix is kept clear of supervisor-made
+    // moves, including visitors from other habitats.
+    body_prefix_ = config.value("keep_clear_robot_prefix", std::string{"AARNN_"});
     summary_interval_s_ = config.value("summary_interval_s", 600.0);
 
     const auto upkeep = config.value("upkeep", nlohmann::json::object());
@@ -159,12 +172,18 @@ class PlayAreaRuntime {
         spots_.push_back({spot[0].get<double>(), spot[1].get<double>()});
 
     enabled_ = !objects_.empty();
+    resolve_bodies();
+    std::string residents;
+    for (const auto &name : resident_names_)
+      residents += (residents.empty() ? "" : ",") + name;
     std::cout << "[nm_play] NAO play area ready objects=" << objects_.size()
               << " npc=" << (npc_index_ < objects_.size() ? "yes" : "no")
               << " button=" << (button_sensor_ ? "yes" : "no")
               << " dock=" << (dock_sensor_ ? "yes" : "no")
               << " lamp_on=" << (button_.state() ? "true" : "false")
-              << " dock_charge=" << dock_.charge() << " occupant=" << occupant_name_ << std::endl;
+              << " dock_charge=" << dock_.charge() << " residents=" << residents
+              << " residents_present=" << residents_.size()
+              << " robots_kept_clear=" << bodies_.size() << std::endl;
     return enabled_;
   }
 
@@ -177,14 +196,19 @@ class PlayAreaRuntime {
                                               nudge_min_s_, nudge_max_s_);
       next_rearrange_s_ = world_s + rearrange_interval_s_;
       next_summary_s_ = world_s + summary_interval_s_;
+      refresh_body_positions();
       started_ = true;
     }
-    find_occupant();
     drive_npc(world_s);
     update_button(world_s);
     update_dock(world_s, dt_s);
-    if (++step_count_ % 4 == 0)
+    // Each getPosition is a round trip to Webots inside the physics step, so
+    // read the robot bodies every fourth step (32 ms), with the objects; the
+    // keep-clear checks that use them act over seconds.
+    if (++step_count_ % 4 == 0) {
+      refresh_body_positions();
       update_objects(world_s);
+    }
     if (world_s >= next_nudge_s_)
       nudge_ball(world_s);
     if (world_s >= next_rearrange_s_)
@@ -286,39 +310,49 @@ class PlayAreaRuntime {
     return objects_.size();
   }
 
-  void find_occupant() {
-    occupant_ = nullptr;
-    if (occupant_name_.empty())
-      return;
-    // The slot may be pruned when unbound; look it up by name each step at
-    // negligible cost (a handful of root children).
+  // Bound robots are pruned before the play area loads and are never removed
+  // afterwards, so their nodes are resolved once.
+  void resolve_bodies() {
+    residents_.clear();
+    bodies_.clear();
     webots::Field *children = supervisor_->getRoot()->getField("children");
     if (!children)
       return;
-    if (occupant_cache_index_ >= 0 && occupant_cache_index_ < children->getCount()) {
-      webots::Node *candidate = children->getMFNode(occupant_cache_index_);
-      webots::Field *name = candidate ? candidate->getField("name") : nullptr;
-      if (name && name->getSFString() == occupant_name_) {
-        occupant_ = candidate;
-        return;
-      }
-    }
     for (int i = 0; i < children->getCount(); ++i) {
       webots::Node *candidate = children->getMFNode(i);
-      webots::Field *name = candidate ? candidate->getField("name") : nullptr;
-      if (name && name->getSFString() == occupant_name_) {
-        occupant_ = candidate;
-        occupant_cache_index_ = i;
-        return;
-      }
+      webots::Field *name_field = candidate ? candidate->getField("name") : nullptr;
+      if (!name_field)
+        continue;
+      const std::string name = name_field->getSFString();
+      const auto resident = std::find(resident_names_.begin(), resident_names_.end(), name);
+      if (resident != resident_names_.end())
+        residents_.push_back(candidate);
+      if (resident != resident_names_.end() ||
+          (!body_prefix_.empty() && name.rfind(body_prefix_, 0) == 0))
+        bodies_.push_back(candidate);
+    }
+    body_positions_.assign(bodies_.size(), PlayPoint{});
+  }
+
+  void refresh_body_positions() {
+    for (std::size_t i = 0; i < bodies_.size(); ++i) {
+      const double *p = bodies_[i]->getPosition();
+      body_positions_[i] = {p[0], p[1]};
     }
   }
 
+  // Distance to the nearest robot body (residents and visitors).
   double occupant_distance(double x, double y) const {
-    if (!occupant_)
-      return 1e9;
-    const double *p = occupant_->getPosition();
-    return std::hypot(p[0] - x, p[1] - y);
+    return bodies_.empty() ? 1e9 : nearest_body_distance(body_positions_, x, y);
+  }
+
+  bool resident_near(double x, double y, double reach) const {
+    for (webots::Node *resident : residents_) {
+      const double *p = resident->getPosition();
+      if (std::hypot(p[0] - x, p[1] - y) < reach)
+        return true;
+    }
+    return false;
   }
 
   void drive_npc(double world_s) {
@@ -329,16 +363,24 @@ class PlayAreaRuntime {
     const double *v = npc.node->getVelocity();
     const auto bucket = static_cast<std::uint64_t>(world_s / npc_waypoint_s_) + npc_skip_;
     if (bucket != npc_bucket_) {
+      // Take turns visiting the residents that are inside the pen.
+      std::vector<bool> inside(residents_.size(), false);
+      for (std::size_t i = 0; i < residents_.size(); ++i) {
+        const double *rp = residents_[i]->getPosition();
+        inside[i] = bounds_.contains(rp[0], rp[1]);
+      }
+      const std::size_t chosen = npc_visit_choice(bucket, npc_visit_every_, inside);
       PlayPoint robot{0.0, 0.0};
       double heading = 0.0;
-      if (occupant_) {
-        const double *rp = occupant_->getPosition();
-        const double *ro = occupant_->getOrientation();
+      if (chosen < residents_.size()) {
+        const double *rp = residents_[chosen]->getPosition();
+        const double *ro = residents_[chosen]->getOrientation();
         robot = {rp[0], rp[1]};
         heading = std::atan2(ro[3], ro[0]);
       }
-      const NpcWaypoint next = npc_waypoint(bucket, bounds_, npc_margin_, occupant_ != nullptr,
-                                            robot, heading, npc_visit_every_, npc_visit_distance_);
+      const NpcWaypoint next = npc_waypoint(bucket, bounds_, npc_margin_,
+                                            chosen < residents_.size(), robot, heading,
+                                            npc_visit_every_, npc_visit_distance_);
       npc_target_ = next.target;
       npc_bucket_ = bucket;
       npc_stalled_since_s_ = -1.0;
@@ -399,10 +441,11 @@ class PlayAreaRuntime {
     if (!dock_sensor_)
       return;
     const bool touched = dock_sensor_->getValue() > 0.5;
-    // Only the occupant's own contact charges the dock (its energy state); a
-    // ball or the rover on the pad just makes it flicker.
+    // Only a resident NAO's own contact charges the dock (its energy state);
+    // a ball, the rover or a visiting robot on the pad just makes it flicker.
+    // Either NAO may use it; the charge is shared world state.
     const bool occupant_on =
-        touched && occupant_distance(dock_centre_.x, dock_centre_.y) < dock_reach_;
+        touched && resident_near(dock_centre_.x, dock_centre_.y, dock_reach_);
     if (occupant_on != dock_touched_) {
       if (occupant_on)
         ++dock_contacts_;
@@ -571,9 +614,11 @@ class PlayAreaRuntime {
   UpkeepTracker upkeep_;
   double righting_after_s_ = 180.0;
   std::vector<PlayObject> objects_;
-  std::string occupant_name_;
-  webots::Node *occupant_ = nullptr;
-  int occupant_cache_index_ = -1;
+  std::vector<std::string> resident_names_;
+  std::string body_prefix_ = "AARNN_";
+  std::vector<webots::Node *> residents_;
+  std::vector<webots::Node *> bodies_;
+  std::vector<PlayPoint> body_positions_;
 
   std::size_t npc_index_ = 0;
   double npc_speed_ = 0.22;

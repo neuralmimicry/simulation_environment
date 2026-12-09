@@ -516,9 +516,19 @@ class NaoBody {
       motors_[j]->setPosition(stand[j].position);
       last_command_[j] = stand[j].position;
     }
+    // A fall is righted where it happened; only a body that left the world's
+    // ground (customData bounds) or dropped through it goes back to its pad.
+    const NaoResetPlace place = nao_reset_place(bounds_reported_);
+    std::array<double, 3> target = home_;
+    double target_yaw = home_yaw_;
+    if (place == NaoResetPlace::where_it_lies && self_) {
+      const double *position = self_->getPosition();
+      target = {position[0], position[1], home_[2]};
+      target_yaw = nao_yaw_from_orientation(self_->getOrientation());
+    }
     if (translation_ && rotation_) {
-      translation_->setSFVec3f(home_.data());
-      const double rotation[4]{0.0, 0.0, 1.0, home_yaw_};
+      translation_->setSFVec3f(target.data());
+      const double rotation[4]{0.0, 0.0, 1.0, target_yaw};
       rotation_->setSFRotation(rotation);
     }
     if (self_)
@@ -527,7 +537,9 @@ class NaoBody {
     effectors_.clear();
     safety_.on_reset();
     bounds_reported_ = false;
-    std::cout << "[nm_api_robot] nao reset to home robot=" << robot_name_ << " reason=" << reason
+    std::cout << "[nm_api_robot] nao reset robot=" << robot_name_ << " reason=" << reason
+              << " place=" << (place == NaoResetPlace::home_pad ? "home_pad" : "where_it_lies")
+              << " position=(" << target[0] << "," << target[1] << ")"
               << " sim_s=" << sim_ms * 0.001
               << " resets=" << safety_.resets() << " joints_placed=" << joints_placed
               << " next_reset_allowed_in_ms="
