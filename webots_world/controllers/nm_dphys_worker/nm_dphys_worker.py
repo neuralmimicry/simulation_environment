@@ -10,7 +10,10 @@ assigns to it. The agent:
 - reports the sim time, wall pace and the pose and velocity of every owned
   entity to the coordinator;
 - keeps the worker inside the coordinator's clock window (gate), blocking
-  its own step so Webots waits; a silent coordinator never stalls the world;
+  its own step so Webots waits;
+- holds a lease from the coordinator: once connected, a worker that loses
+  the coordinator, or whose Webots stops stepping, kills its own Webots
+  before the coordinator could re-create its bodies elsewhere (fencing);
 - hands entities over: ``release`` exports the node, including its hidden
   joint positions and body velocities, and removes it; ``adopt`` imports it;
 - shows other workers' robots as ghost avatars: static capsules with a
@@ -26,8 +29,11 @@ import math
 import os
 import re
 import select
+import signal
 import socket
+import subprocess
 import sys
+import threading
 import time
 
 from controller import Supervisor
@@ -92,6 +98,74 @@ def scan_entities():
     return found
 
 
+# Lease (fencing). The coordinator declares a worker dead after dead_s of
+# silence (busy_dead_s while it is busy or starting) and re-creates its
+# bodies elsewhere. The agent applies the same limits, minus a margin, to
+# the coordinator's messages: when they stop arriving, because the link is
+# cut or because this Webots hung inside a step, it kills its own Webots
+# first. A watchdog thread does this, as the main thread may be blocked in
+# Webots. Leases carry the limits; with "fence": false (control trials) the
+# old behaviour applies and a silent coordinator releases the clock gate.
+lease = {"fence": False, "dead_s": None, "busy_dead_s": 30.0, "margin_s": 0.5,
+         "busy": False, "reported": False}
+_fencing = threading.Lock()
+
+
+def dump_backtrace(pid, why):
+    gdb = os.environ.get("NM_DPHYS_GDB")
+    out_dir = os.environ.get("NM_DPHYS_TRACE_DIR") or os.path.dirname(_trace_path or "") or "."
+    if not gdb:
+        return
+    path = os.path.join(out_dir, f"{worker}.gdb.{int(time.time())}.txt")
+    try:
+        with open(path, "w") as f:
+            f.write(f"# {why}\n")
+            f.flush()
+            subprocess.run([gdb, "-q", "-batch", "-p", str(pid), "-ex", "set pagination off",
+                            "-ex", "info threads", "-ex", "thread apply all bt 40"],
+                           stdout=f, stderr=subprocess.STDOUT, timeout=120)
+        trace(f"backtrace {path}")
+    except Exception as e:  # never let diagnostics stop the fence
+        trace(f"backtrace failed {e}")
+
+
+def fence_self(why):
+    """Stop this worker's Webots for good (it no longer holds the lease)."""
+    if not _fencing.acquire(blocking=False):
+        return
+    webots_pid = os.getppid()
+    trace(f"fence self: {why}")
+    log(f"FENCE: {why}; killing this worker's Webots (pid {webots_pid})")
+    # Tell the coordinator, so it waits for this fence (and the backtrace)
+    # instead of killing the debugger with the worker.
+    try:
+        if link.sock is not None:
+            os.write(link.sock.fileno(), (json.dumps(
+                {"type": "fencing", "why": why, "gdb": bool(os.environ.get("NM_DPHYS_GDB"))})
+                + "\n").encode())
+    except OSError:
+        pass
+    dump_backtrace(webots_pid, why)
+    try:
+        os.kill(webots_pid, signal.SIGKILL)
+    except OSError:
+        pass
+    os._exit(3)
+
+
+def lease_watchdog():
+    while True:
+        time.sleep(0.1)
+        if not (lease["fence"] and lease["dead_s"] and link.ever):
+            continue
+        limit = (lease["dead_s"] if (lease["reported"] and not lease["busy"])
+                 else lease["busy_dead_s"]) - lease["margin_s"]
+        silent = time.monotonic() - link.last_rx
+        if silent > limit:
+            fence_self(f"lease expired: no coordinator message for {silent:.1f} s "
+                       f"(limit {limit:.1f} s, busy={lease['busy']})")
+
+
 class Link:
     def __init__(self, addr):
         self.addr = addr
@@ -99,6 +173,7 @@ class Link:
         self.buf = b""
         self.last_rx = 0.0
         self.next_try = 0.0
+        self.ever = False  # connected once: from then on the lease applies
 
     def connected(self):
         return self.sock is not None
@@ -113,13 +188,20 @@ class Link:
             s.setblocking(False)
             self.sock = s
             self.last_rx = time.monotonic()
+            # The coordinator fences a dead worker by these: Webots is this
+            # agent's parent, and the launcher gives each worker its own
+            # process group.
             self.send({"type": "hello", "worker": worker, "host": host, "basic_ms": basic,
-                       "agent_ms": agent_step, "pid": os.getpid()})
+                       "agent_ms": agent_step, "pid": os.getpid(), "webots_pid": os.getppid(),
+                       "pgid": os.getpgid(0), "slurm_job": os.environ.get("SLURM_JOB_ID")})
+            self.ever = True
             log(f"connected to coordinator {self.addr}")
         except OSError:
             self.next_try = time.monotonic() + 1.0
 
     def drop(self, why):
+        if self.sock and lease["fence"]:
+            fence_self(f"coordinator link lost ({why})")
         if self.sock:
             log(f"coordinator link lost ({why}); running free")
             try:
@@ -133,6 +215,10 @@ class Link:
     def send(self, msg):
         if not self.sock:
             return
+        if msg.get("type") == "busy":
+            lease["busy"] = bool(msg.get("on"))
+        elif msg.get("type") == "state":
+            lease["reported"] = True
         data = (json.dumps(msg, separators=(",", ":")) + "\n").encode()
         try:
             self.sock.setblocking(True)
@@ -172,6 +258,7 @@ class Link:
 
 
 link = Link(coord_addr)
+threading.Thread(target=lease_watchdog, name="lease", daemon=True).start()
 owned = scan_entities()
 ghosts = {}
 parked = set()
@@ -196,9 +283,15 @@ garage_slots = {}
 garage_built = False
 
 
-def garage_slot(name):
+def garage_slot(name, height=1.0):
+    """Garage slot for a parked body, ``height`` above the garage floor.
+
+    Bodies are parked at the height they had above the world's ground, so
+    they land without a drop: a C. elegans body (240 joints) dropped 1 m on
+    the garage floor left ODE's LCP solver stuck in the next step in `wp2`.
+    """
     k = garage_slots.setdefault(name, len(garage_slots))
-    return [-150.0 + 4.0 * (k % 50), -150.0 - 4.0 * (k // 50), GARAGE_Z + 1.0]
+    return [-150.0 + 4.0 * (k % 50), -150.0 - 4.0 * (k // 50), GARAGE_Z + min(max(height, 0.0), 1.0) + 0.002]
 
 
 def busy(on, why="", ms=None):
@@ -215,10 +308,88 @@ def controller_field(node):
         return None
 
 
+EXIT_TIMEOUT_S = float(os.environ.get("NM_DPHYS_EXIT_TIMEOUT_S", "5"))
+CLEAN_EXIT = os.environ.get("NM_DPHYS_CLEAN_EXIT", "1") == "1"
+CTL_DIR = os.environ.get("NM_DPHYS_CTL_DIR", "")
+
+
+def _write_atomic(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text + "\n")
+    os.replace(tmp, path)
+
+
+def _remove(*paths):
+    for p in paths:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def stop_controller(name, node, cf, then):
+    """Stop a robot's controller, then call ``then`` one step after it has gone.
+
+    The controller is asked to exit by itself and acknowledges before it
+    exits, so Webots never stops a running controller: setting the
+    controller field to <none> under a running controller hung R2025a
+    workers in 3 of 13 worm handoffs. The request is a file
+    NM_DPHYS_CTL_DIR/<robot name>.exit holding a token; the controller
+    answers in <robot name>.exit_ack (see nm_api_robot_controller). Files,
+    not customData, because a PROTO such as the worm's keeps customData
+    internal. A controller that does not answer in time is stopped through
+    the field as before.
+    """
+    if not (CLEAN_EXIT and CTL_DIR):
+        trace(f"controller stop {name} by field")
+        cf.setSFString("<none>")
+        after_step.append(then)
+        return
+    t0 = time.monotonic()
+    base = os.path.join(CTL_DIR, name)
+    token = f"{worker}:{name}:{sup.getTime():.3f}"
+    _remove(base + ".exit_ack")
+    _write_atomic(base + ".exit", token)
+    trace(f"controller exit requested {name}")
+
+    def check(steps=1):
+        try:
+            with open(base + ".exit_ack") as f:
+                acked = f.read().strip() == token
+        except OSError:
+            acked = False
+        if acked or time.monotonic() - t0 > EXIT_TIMEOUT_S:
+            _remove(base + ".exit", base + ".exit_ack")
+            ms = (time.monotonic() - t0) * 1000.0
+            if acked:
+                trace(f"controller exited {name} steps={steps} ms={ms:.0f}")
+            else:
+                trace(f"controller exit timeout {name} steps={steps}; stopping it by field")
+                cf.setSFString("<none>")
+            link.send({"type": "ctl_exit", "name": name, "acked": acked, "steps": steps, "ms": ms})
+            after_step.append(then)  # one more step: the process has gone
+        else:
+            after_step.append(lambda: check(steps + 1))
+
+    after_step.append(check)
+
+
+def start_controller(node, ctrl):
+    """Start ``ctrl`` on a robot whose controller is not running."""
+    cf = controller_field(node)
+    if cf.getSFString() == ctrl:
+        # Left in place by a clean exit: the field already names it.
+        node.restartController()
+    else:
+        cf.setSFString(ctrl)
+
+
 def park(name, node):
     """Move a body to its garage slot, out of reach of the world."""
-    slot = garage_slot(name)
-    node.getField("translation").setSFVec3f(slot)
+    tf = node.getField("translation")
+    slot = garage_slot(name, tf.getSFVec3f()[2])
+    tf.setSFVec3f(slot)
     node.resetPhysics()
 
 
@@ -319,7 +490,12 @@ def run_one_op():
             if m:
                 ctrl = m.group(1)
                 wbt = wbt[:m.start()] + '\n  controller "<none>"' + wbt[m.end():]
-            slot = garage_slot(name)
+            mz = re.search(r'\n  translation \S+ \S+ (\S+)', wbt)
+            try:
+                height = float(mz.group(1)) if mz else 1.0
+            except ValueError:
+                height = 1.0
+            slot = garage_slot(name, height)
             wbt = re.sub(r'\n  translation [^\n]+', f'\n  translation {slot[0]} {slot[1]} {slot[2]}',
                          wbt, count=1)
             wbt = "\n".join(l for l in wbt.split("\n")
@@ -372,7 +548,7 @@ def run_one_op():
                 # through that step, because Webots blocks it until the new
                 # controller connects.
                 if ctrl:
-                    controller_field(node).setSFString(ctrl)
+                    start_controller(node, ctrl)
                     after_step.append(finish)
                 else:
                     finish()
@@ -527,11 +703,30 @@ def apply_state(node, state, offset=(0.0, 0.0, 0.0), layout=None):
     node.resetPhysics()
     for (jn, _axes), row in zip(joints, state["j"]):
         for k, pos in enumerate(row):
-            if pos is not None:
+            if pos is not None and math.isfinite(pos):
                 jn.setJointPosition(pos, k + 1)
     for sn, vel in zip(solids, state["v"]):
-        sn.setVelocity(vel)
+        sn.setVelocity(safe_velocity(vel))
     return len(joints), len(solids)
+
+
+MAX_LIN_V = float(os.environ.get("NM_DPHYS_MAX_LIN_V", "5.0"))  # m/s
+MAX_ANG_V = float(os.environ.get("NM_DPHYS_MAX_ANG_V", "60.0"))  # rad/s
+
+
+def safe_velocity(vel):
+    """A body velocity that cannot destabilise ODE: no NaN or infinity, and
+    linear and angular parts limited to what the robots can reach. ODE's
+    LCP solver never returned from a step after a worm swap in `wp` (gdb:
+    dLCP::solve1 inside dWorldStep)."""
+    if not vel or len(vel) < 6 or not all(math.isfinite(c) for c in vel):
+        return [0.0] * 6
+
+    def cap(v, limit):
+        n = math.sqrt(sum(c * c for c in v))
+        return list(v) if n <= limit else [c * limit / n for c in v]
+
+    return cap(vel[:3], MAX_LIN_V) + cap(vel[3:6], MAX_ANG_V)
 
 
 ownership_path = os.environ.get("NM_DPHYS_OWNERSHIP_FILE")
@@ -569,6 +764,12 @@ def handle(msg):
     kind = msg.get("type")
     if kind == "own":
         pending_own = msg["names"]
+    elif kind == "lease":
+        for k in ("fence", "dead_s", "busy_dead_s", "margin_s"):
+            if k in msg:
+                lease[k] = msg[k]
+    elif kind == "fenced":
+        fence_self("the coordinator has declared this worker dead")
     elif kind == "gate":
         gate_ms = float(msg["t_ms"])
     elif kind == "release" and msg.get("mode") == "swap":
@@ -580,10 +781,6 @@ def handle(msg):
             return
         t0 = time.monotonic()
         layout = layouts.pop(name, None) or body_layout(node)
-        st = capture_state(node, layout)
-        pos, vel = node.getPosition(), node.getVelocity()
-        t_cap = sup.getTime() * 1000.0
-        export_ms = (time.monotonic() - t0) * 1000.0
         drives.pop(name, None)
         trace(f"release swap {name}")
         cf = controller_field(node)
@@ -592,13 +789,19 @@ def handle(msg):
         t1 = time.monotonic()
         replicas[name] = {"node": node, "layout": layout, "controller": ctrl}
 
-        def hand_over(name=name, node=node, t1=t1, st=st, pos=pos, vel=vel, t_cap=t_cap,
-                      export_ms=export_ms, tag=msg.get("tag")):
+        def hand_over(name=name, node=node, t1=t1, layout=layout, tag=msg.get("tag")):
             # The destination starts its swap only once this worker is free
             # again. Each side blocks its own Webots for one or two agent
             # steps (a controller stop or start alone is 100-200 ms); done
             # in turn, one worker is always stepping, so the world never
             # stops for both. The body is absent for that one step.
+            # The state is taken here, after the controller has gone, so the
+            # destination continues from the body as it is now.
+            t2 = time.monotonic()
+            st = capture_state(node, layout)
+            pos, vel = node.getPosition(), node.getVelocity()
+            t_cap = sup.getTime() * 1000.0
+            export_ms = (time.monotonic() - t2) * 1000.0
             park(name, node)
 
             def done():
@@ -609,10 +812,10 @@ def handle(msg):
             after_step.append(done)
 
         if cf is not None and ctrl and ctrl != "<none>":
-            # Stop the controller in this step and move the body away in the
-            # next, so a controller change and a teleport never share a step.
-            cf.setSFString("<none>")
-            after_step.append(hand_over)
+            # Stop the controller first and move the body away a step after
+            # it has gone, so a controller change and a teleport never share
+            # a step.
+            stop_controller(name, node, cf, hand_over)
         else:
             hand_over()
     elif kind == "release":
@@ -621,15 +824,36 @@ def handle(msg):
         if node is None:
             link.send({"type": "exported", "name": name, "error": "not owned", "tag": msg.get("tag")})
             return
-        t0 = time.monotonic()
-        wbt = node.exportString()
-        pos, vel = node.getPosition(), node.getVelocity()
-        trace(f"release {name} {len(wbt)} bytes")
-        node.remove()
         drives.pop(name, None)
-        link.send({"type": "exported", "name": name, "wbt": wbt, "t_ms": sup.getTime() * 1000.0,
-                   "pos": pos, "vel": vel, "export_ms": (time.monotonic() - t0) * 1000.0,
-                   "tag": msg.get("tag")})
+        tag = msg.get("tag")
+
+        def export_remove(name=name, node=node, tag=tag):
+            t0 = time.monotonic()
+            wbt = node.exportString()
+            pos, vel = node.getPosition(), node.getVelocity()
+            trace(f"release {name} {len(wbt)} bytes")
+            node.remove()
+            link.send({"type": "exported", "name": name, "wbt": wbt, "t_ms": sup.getTime() * 1000.0,
+                       "pos": pos, "vel": vel, "export_ms": (time.monotonic() - t0) * 1000.0,
+                       "tag": tag})
+
+        # Export and import (no replica, no teleport): the path for bodies
+        # whose state swap stalled ODE (the worm). The controller still
+        # exits by itself first; the exported node keeps its controller
+        # field, so the import on the destination starts it again.
+        cf = controller_field(node)
+        ctrl = cf.getSFString() if cf is not None else None
+        if tag == "async" and cf is not None and ctrl and ctrl != "<none>":
+            t1 = time.monotonic()
+            busy(True, f"release {name}")
+
+            def then(export_remove=export_remove, t1=t1):
+                export_remove()
+                busy(False, ms=(time.monotonic() - t1) * 1000.0)
+
+            stop_controller(name, node, cf, then)
+        else:
+            export_remove()
     elif kind == "adopt":
         trace(f"queue adopt {msg['name']}")
         ops.append(("adopt", msg["name"], msg))
@@ -890,7 +1114,8 @@ while True:
             ents[name] = {"p": node.getPosition(), "v": node.getVelocity()[:3],
                           "yaw": math.atan2(o[3], o[0])}
         state = {"type": "state", "worker": worker, "t_ms": sim * 1000.0, "pace": pace,
-                 "wall": time.time(), "ents": ents, "replicas": sorted(replicas)}
+                 "wall": time.time(), "ents": ents, "replicas": sorted(replicas),
+                 "own_applied": _own_applied}
         if watch_contacts:
             cache = {}
             state["contacts"] = {n: robot_contacts(n, cache) for n in watch_contacts if n in owned}
@@ -908,7 +1133,7 @@ while True:
             # are busy too the whole world stops. The overshoot is a single
             # agent step per change.
             break
-        if time.monotonic() - link.last_rx > 2.0:
+        if not lease["fence"] and time.monotonic() - link.last_rx > 2.0:
             log("coordinator silent for 2 s; releasing the clock gate")
             gate_ms = float("inf")
             break

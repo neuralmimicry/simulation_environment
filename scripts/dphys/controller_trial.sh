@@ -11,6 +11,7 @@
 #     --robot-controller nm_dphys_load --basic-step 8 --ecology --keep-controller AARNN_NETWORK_NAO_0
 # The fleet file points only at the private engine on 127.0.0.1.
 cd ~/dphys; out=runs/${CTL_OUT:-ctl}; rm -rf $out; mkdir -p $out/state
+E="${DPHYS_ENGINE_DIR:-$HOME/dphys/engine}"; export DPHYS_ENGINE_DIR="$E"
 S/scripts/dphys/test_engine/start_engine.sh
 for i in $(seq 1 60); do curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/api/auth/mode | grep -q 200 && break; sleep 2; done
 echo "web_ui up after ~$((i*2)) s"; sleep 15
@@ -18,7 +19,7 @@ cat > $out/fleet.json <<JSON
 {
   "api_base": "http://127.0.0.1:18081/api",
   "activity_addr": "",
-  "access_token_file": "$HOME/dphys/engine/token",
+  "access_token_file": "$E/token",
   "input_spike_threshold": 0.5,
   "inference_interval_ms": 250,
   "output_hold_ms": 1500,
@@ -42,5 +43,5 @@ NM_DPHYS_TRACE_DIR=$HOME/dphys/$out COORD_ARGS="--report-s 5 --handoff swap" \
   S/scripts/dphys/run_trial.sh $out ${CTL_CONFIG:-runs/chb.json} ${CTL_DUR:-230} realtime w0:1250:dphys_w8e.wbt w1:1251:dphys_w8e.wbt
 kill $mp 2>/dev/null; wait
 S/scripts/dphys/test_engine/stop_engine.sh
-cp -r engine/logs $out/engine_logs
+cp -r "$E/logs" $out/engine_logs
 echo CTL-DONE

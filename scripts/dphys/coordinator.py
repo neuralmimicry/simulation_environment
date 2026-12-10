@@ -12,6 +12,9 @@ Placement (hybrid of spatial regions and interaction groups):
 - entities closer than their pair's merge radius form one interaction group,
   which always lives in a single worker, so contact between them (two NAOs,
   a NAO and a ball) is solved exactly by one ODE island;
+- a group lives on the worker that owns its robots' cells when every robot
+  stands inside that worker's cells (past the margin), else on the worker
+  that already holds most of it (robots count double);
 - co-located pairs split only beyond 1.33x the merge radius (hysteresis).
 
 Clock: every worker may run at most WINDOW ms ahead of the slowest live one.
@@ -28,6 +31,10 @@ import argparse
 import asyncio
 import json
 import math
+import os
+import re
+import signal
+import socket
 import time
 
 KINDS = {  # prefix -> (kind, merge radius m)
@@ -75,6 +82,12 @@ class Worker:
         self.reported = False  # has sent a state message since hello
         self.catching_up = False  # paused for a scene change, now running free
         self.gate_sent = None
+        # Fencing: how to stop this worker's Webots, and whether it has been.
+        self.webots_pid = None
+        self.pgid = None
+        self.fence_started = False
+        self.fenced = False
+        self.last_ents = set()
 
     def send(self, msg):
         if not self.alive:
@@ -113,10 +126,12 @@ class Coordinator:
         self.replica_needed = {}  # (wid, name) -> last wall time it was a likely owner
         self.yaw = {}
         self.observers = []
+        self.fence_tasks = set()
 
     # ----- logging
     def event(self, **kw):
         kw["wall_s"] = round(time.monotonic() - self.t0, 3)
+        kw["t"] = round(time.time(), 3)
         line = json.dumps(kw, separators=(",", ":"))
         print(line, flush=True)
         if self.events:
@@ -173,6 +188,16 @@ class Coordinator:
                 for m in members:
                     count[self.owner[m]] = count.get(self.owner[m], 0) + (2 if m in robots else 1)
                 target = max(sorted(count), key=lambda w: (count[w], -self.load(w)))
+                # A group follows its robots across a region boundary: when
+                # every robot in it stands inside (past the margin) cells of
+                # one live worker, the whole group moves there. Otherwise a
+                # NAO with props near it would never leave its first worker.
+                if robots:
+                    owners = {cell_map.get(self.cell(self.pos[r])) for r in robots}
+                    if (len(owners) == 1 and owners <= live_ids
+                            and all(self.inside_margin(self.pos[r], self.cell(self.pos[r]))
+                                    for r in robots)):
+                        target = owners.pop()
                 for m in members:
                     desired[m] = target
                 if len({self.owner[m] for m in members}) > 1:
@@ -233,7 +258,7 @@ class Coordinator:
                 self.prebuild_inflight.pop(wid)
         wanted = []
         for name in list(self.owner):
-            if name in self.migrating:
+            if name in self.migrating or self.import_only(name):
                 continue
             for wid in self.likely_owners(name):
                 self.replica_needed[(wid, name)] = now
@@ -379,7 +404,8 @@ class Coordinator:
         self.event(ev="migrate_start", name=name, src=src, dst=dst, T_ms=T, reason=reason,
                    mode=self.args.handoff)
         if phase == "export":
-            swap = self.args.handoff == "swap" and name in self.replicas.get(dst, set())
+            swap = (self.args.handoff == "swap" and name in self.replicas.get(dst, set())
+                    and not self.import_only(name))
             self.migrating[name]["swap"] = swap
             ws.send({"type": "release", "name": name, "tag": "async", "mode": "swap" if swap else "export"})
         self.push_gates()
@@ -461,7 +487,10 @@ class Coordinator:
             if w.alive and now - w.seen > limit:
                 w.alive = False
                 self.event(ev="worker_dead", worker=w.wid, last_t_ms=w.t_ms)
-        dead = {w.wid for w in self.workers.values() if not w.alive}
+                self.start_fence(w, "silent")
+        # A dead worker's bodies are re-created only once it is fenced:
+        # its Webots is confirmed stopped, or its lease has run out.
+        dead = {w.wid for w in self.workers.values() if not w.alive and w.fenced}
         live = self.live()
         if not live:
             return
@@ -473,6 +502,97 @@ class Coordinator:
                     self.owner[name] = target.wid
                     target.send({"type": "adopt", "name": name, "wbt": cp[1], "tag": "recover"})
                     self.event(ev="recover", name=name, dst=target.wid, checkpoint_t_ms=cp[0])
+
+    def import_only(self, name):
+        """Bodies handed over by export and import, never by a state swap."""
+        return bool(self.args.import_handoff) and re.search(self.args.import_handoff, name) is not None
+
+    # ----- fencing
+    def start_fence(self, w, reason, self_wait_s=0.0):
+        if w.fence_started:
+            return
+        w.fence_started = True
+        if not self.args.fence:
+            w.fenced = True  # control trials: recover at once, as before
+            self.event(ev="fence", worker=w.wid, reason=reason, method="off", confirmed=False)
+            return
+        task = asyncio.ensure_future(self.fence(w, reason, self_wait_s))
+        self.fence_tasks.add(task)
+        task.add_done_callback(self.fence_tasks.discard)
+
+    async def fence(self, w, reason, self_wait_s=0.0):
+        t0 = time.monotonic()
+        # A worker fencing itself kills its own Webots, after a backtrace
+        # when a debugger is set up; give it that long before killing it.
+        deadline = t0 + self_wait_s
+        if self_wait_s and w.host not in (socket.gethostname(), "localhost", "127.0.0.1"):
+            await asyncio.sleep(self_wait_s)  # remote: no cheap way to watch the pid
+        while self_wait_s and time.monotonic() < deadline and w.webots_pid \
+                and self.pid_running(w.webots_pid):
+            await asyncio.sleep(0.1)
+        try:
+            ok, how = await self.kill_worker(w)
+            if self_wait_s and how == "kill":
+                how = "self" if time.monotonic() < deadline else "kill after self-fence wait"
+        except Exception as e:  # never leave a worker unfenced on a bug
+            ok, how = False, f"error {e}"
+        if not ok:
+            # Fall back on the lease: the agent kills its own Webots once
+            # it has heard nothing for its limit (minus a margin). Nothing
+            # is sent to a dead worker, so waiting out the limit is enough.
+            grace = self.args.busy_dead_s if (w.busy or not w.reported) else self.args.dead_s
+            self.event(ev="fence_wait_lease", worker=w.wid, method=how, wait_s=grace + 1.0)
+            await asyncio.sleep(grace + 1.0)
+            how += "+lease"
+        w.fenced = True
+        self.event(ev="fence", worker=w.wid, reason=reason, method=how, confirmed=ok,
+                   webots_pid=w.webots_pid, host=w.host,
+                   ms=round((time.monotonic() - t0) * 1000.0, 1))
+
+    @staticmethod
+    def pid_running(pid):
+        """True if pid exists and is not a zombie (a zombie runs no physics)."""
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except (OSError, IndexError):
+            return False
+
+    async def kill_worker(self, w):
+        if not w.webots_pid:
+            return False, "no pid"
+        local = w.host in (socket.gethostname(), "localhost", "127.0.0.1")
+        if local:
+            own_group = os.getpgid(0)
+            for target, kill in ((w.pgid, os.killpg), (w.webots_pid, os.kill)):
+                if not target or (kill is os.killpg and target == own_group):
+                    continue
+                try:
+                    kill(target, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            for _ in range(100):
+                if not self.pid_running(w.webots_pid):
+                    return True, "kill"
+                await asyncio.sleep(0.05)
+            return False, "kill unconfirmed"
+        pid, pg = int(w.webots_pid), int(w.pgid or 0)
+        script = (f"[ {pg} -gt 1 ] && kill -KILL -- -{pg} 2>/dev/null; kill -KILL {pid} 2>/dev/null; "
+                  f"for i in $(seq 50); do s=$(ps -o stat= -p {pid}); "
+                  f"case \"$s\" in ''|Z*) exit 0;; esac; sleep 0.1; done; exit 1")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", w.host, script,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            rc = await asyncio.wait_for(proc.wait(), 15.0)
+        except (OSError, asyncio.TimeoutError):
+            return False, "ssh failed"
+        return rc == 0, "ssh kill" if rc == 0 else f"ssh kill rc={rc}"
+
+    def send_leases(self):
+        for w in self.live():
+            w.send({"type": "lease", "fence": bool(self.args.fence), "dead_s": self.args.dead_s,
+                    "busy_dead_s": self.args.busy_dead_s, "margin_s": 0.5})
 
     # ----- protocol
     async def handle(self, reader, writer):
@@ -489,13 +609,23 @@ class Coordinator:
                     writer.write((json.dumps({"type": "owners", "owners": self.owner}) + "\n").encode())
                     continue
                 if t == "hello":
+                    old = self.workers.get(msg["worker"])
+                    if old is not None and not old.alive and self.args.fence:
+                        # Declared dead: its bodies may already live elsewhere.
+                        writer.write((json.dumps({"type": "fenced"}) + "\n").encode())
+                        self.event(ev="rehello_refused", worker=msg["worker"])
+                        continue
                     w = Worker(msg["worker"], writer)
+                    w.webots_pid = msg.get("webots_pid")
+                    w.pgid = msg.get("pgid")
                     w.basic_ms = int(msg.get("basic_ms", 8))
                     w.host = msg.get("host", "?")
                     self.workers[w.wid] = w
                     mine = [n for n, o in self.owner.items() if o == w.wid]
                     w.send({"type": "own", "names": mine})
-                    self.event(ev="hello", worker=w.wid, host=w.host, basic_ms=w.basic_ms, owns=mine)
+                    self.event(ev="hello", worker=w.wid, host=w.host, basic_ms=w.basic_ms, owns=mine,
+                               webots_pid=w.webots_pid, pgid=w.pgid, slurm_job=msg.get("slurm_job"))
+                    self.send_leases()
                     if self.args.watch:
                         w.send({"type": "watch_contacts", "names": self.args.watch.split(",")})
                     self.push_gates()
@@ -504,6 +634,21 @@ class Coordinator:
                     continue
                 w.seen = time.monotonic()
                 if t == "state":
+                    # Physics after death: a worker declared dead that still
+                    # steps runs bodies that may exist elsewhere too.
+                    names = set(msg["ents"])
+                    if not w.alive:
+                        self.event(ev="zombie_state", worker=w.wid, t_ms=msg["t_ms"],
+                                   ents=sorted(names))
+                    # Before it applies its start-up ownership a worker still
+                    # holds every entity of the world file.
+                    dup = sorted(n for n in names
+                                 if msg.get("own_applied", True)
+                                 and self.owner.get(n) not in (None, w.wid) and n not in self.migrating)
+                    if dup:
+                        self.event(ev="duplicate_body", worker=w.wid, t_ms=msg["t_ms"], names=dup,
+                                   owners={n: self.owner.get(n) for n in dup})
+                    w.last_ents = names
                     w.reported = True
                     w.t_ms = msg["t_ms"]
                     w.pace = msg.get("pace", 0.0)
@@ -524,6 +669,16 @@ class Coordinator:
                     if not w.busy:
                         w.catching_up = True
                     self.push_gates()
+                elif t == "fencing":
+                    self.event(ev="fencing_self", worker=w.wid, why=msg.get("why"))
+                    if w.alive:
+                        w.alive = False
+                        self.event(ev="worker_dead", worker=w.wid, last_t_ms=w.t_ms, reason="self-fencing")
+                    self.start_fence(w, "self-fencing", self_wait_s=130.0 if msg.get("gdb") else 5.0)
+                elif t == "ctl_exit":
+                    self.event(ev="ctl_exit", worker=w.wid, name=msg.get("name"),
+                               acked=msg.get("acked"), steps=msg.get("steps"),
+                               ms=round(msg.get("ms", 0.0), 1))
                 elif t == "exported":
                     self.on_exported(w, msg)
                 elif t == "adopted":
@@ -540,9 +695,10 @@ class Coordinator:
         except (ConnectionError, json.JSONDecodeError) as e:
             self.event(ev="link_error", worker=w.wid if w else None, err=str(e))
         finally:
-            if w is not None and self.workers.get(w.wid) is w:
+            if w is not None and self.workers.get(w.wid) is w and w.alive:
                 w.alive = False
                 self.event(ev="worker_disconnected", worker=w.wid, last_t_ms=w.t_ms)
+                self.start_fence(w, "disconnected")
 
     async def control_loop(self):
         last_ghost = last_cp = last_report = 0.0
@@ -550,6 +706,8 @@ class Coordinator:
         drives_sent = set()
         seek_sent, last_seek = {}, 0.0
         last_prebuild = 0.0
+        last_lease = 0.0
+        patrol_dir = {}
         while True:
             await asyncio.sleep(0.02)
             now = time.monotonic()
@@ -557,6 +715,9 @@ class Coordinator:
             self.progress_migrations()
             self.push_gates()
             self.track_world_hold()
+            if now - last_lease >= 0.5:
+                last_lease = now
+                self.send_leases()
             if now - last_prebuild >= 0.25:
                 last_prebuild = now
                 self.schedule_prebuilds(now)
@@ -590,6 +751,30 @@ class Coordinator:
                 v = None if active is None else [windows[active][2], windows[active][3]]
                 owner.send({"type": "drive", "name": name, "v": v})
                 self.event(ev="drive", name=name, worker=owner.wid, active=active is not None, v=v)
+            # Patrols (test only): name -> [start_s, stop_s, axis, lo, hi, speed]:
+            # move along x (axis 0) or y (1) between lo and hi, turning at
+            # each end, so a body crosses a cell boundary again and again.
+            for name, (start, stop, axis, lo, hi, speed) in self.cfg.get("patrols", {}).items():
+                owner = self.workers.get(self.owner.get(name))
+                if owner is None or name in self.migrating or name not in self.pos:
+                    continue
+                el = now - self.t0
+                d = patrol_dir.get(name, 1.0)
+                if start <= el < stop:
+                    p = self.pos[name][int(axis)]
+                    if p <= lo:
+                        d = 1.0
+                    elif p >= hi:
+                        d = -1.0
+                    patrol_dir[name] = d
+                    v = [0.0, 0.0]
+                    v[int(axis)] = d * speed
+                else:
+                    v = None
+                if seek_sent.get(name) != (owner.wid, v):
+                    seek_sent[name] = (owner.wid, v)
+                    owner.send({"type": "drive", "name": name, "v": v})
+                    self.event(ev="patrol", name=name, worker=owner.wid, v=v)
             # Seek drives (test only): name -> (start_s, stop_s, target, speed).
             # Re-aimed at the target's current position every 0.5 s, so two
             # robots on different workers are brought together.
@@ -656,6 +841,15 @@ async def main():
     # followed by a worker hang in hb5 (R2025a), like ghost removal before.
     ap.add_argument("--replica-ttl-s", type=float, default=0.0,
                     help="drop replicas unused for this long (0: keep them)")
+    # A swap teleports the body (into the garage on the source, out of it on
+    # the destination). For the 240-joint worm that left ODE's LCP solver
+    # stuck in the next step in 3 of 15 swaps (gdb: dLCP::solve1 in
+    # dWorldStep); export and import never did.
+    ap.add_argument("--import-handoff", default="CELEGANS",
+                    help="regex of bodies handed over by export/import, not by swap ('' for none)")
+    ap.add_argument("--fence", action=argparse.BooleanOptionalAction, default=True,
+                    help="stop a dead worker's Webots (kill, or its lease) before re-creating "
+                         "its bodies; --no-fence is for control trials only")
     ap.add_argument("--max-lag-ms", type=float, default=500.0,
                     help="sim-time lag after which a catching-up worker rejoins the window")
     args = ap.parse_args()

@@ -12,9 +12,30 @@ B=dphys-test-nao
 mkdir -p "$E/run" "$E/runtime" "$E/logs"
 # The test network: the NAO Webots config with the shared-world NAO contract
 # (32 sensory channels, 16 outputs).
+# DPHYS_TEST_REFLEX=1 wires the untrained test brain as a reflex arc: the
+# sensory channels feed one hidden layer that is also the output layer's
+# source (p_in = p_out = 0.5). On its own this did not make output cells
+# spike (hidden cells fire, the hidden->output weights are too weak).
+# DPHYS_TEST_TONIC=<current> adds a tonic input current to every cell type
+# (and the global AARNN parameters), so the brain emits real output spikes
+# that the NAO's motor decoder turns into motion: a test pacemaker for the
+# motor path, not a model. DPHYS_TEST_NO_GROWTH=1 turns neurogenesis and
+# layer splitting off: with them on, the tonic brain grew and split its
+# layers, the output source moved from layer 1 to layer 3, and the web UI
+# then found no worker owning the output stage (HTTP 503 on /activity).
+# Use a fresh DPHYS_ENGINE_DIR when changing any of these, so no earlier
+# brain state is reused.
 if [ ! -s "$E/nao_test_config.json" ]; then
-  python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); c.update(num_sensory_neurons=32, num_output_neurons=16); json.dump(c, open(sys.argv[2], "w"), indent=1)' \
-    "${AARNN_NAO_CONFIG:?set AARNN_NAO_CONFIG to aarnn_rust/webots_world/configs/config_nao_webots.json}" "$E/nao_test_config.json"
+  python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); c.update(num_sensory_neurons=32, num_output_neurons=16)
+if sys.argv[3] == "1": c.update(num_hidden_layers=2, sensory_target_layer=1, output_source_layer=1, p_in=0.5, p_out=0.5)
+tonic = float(sys.argv[4] or 0)
+if tonic:
+    c.setdefault("aarnn_bio", {})["tonic_current"] = tonic
+    for t in c.get("neuron_types", []): t.setdefault("bio_params", {})["tonic_current"] = tonic
+if sys.argv[5] == "1": c.update(growth_enabled=False, morpho_growth_enabled=False, layer_split_threshold=1000000000)
+json.dump(c, open(sys.argv[2], "w"), indent=1)' \
+    "${AARNN_NAO_CONFIG:?set AARNN_NAO_CONFIG to aarnn_rust/webots_world/configs/config_nao_webots.json}" \
+    "$E/nao_test_config.json" "${DPHYS_TEST_REFLEX:-0}" "${DPHYS_TEST_TONIC:-0}" "${DPHYS_TEST_NO_GROWTH:-0}"
 fi
 cd "$E/run"
 # Beacons go only to an unused loopback port; the node never listens for them.
