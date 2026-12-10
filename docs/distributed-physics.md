@@ -60,6 +60,9 @@ short:
   lease runs out) before its bodies are recreated, so no body runs twice;
 - four workers on two hosts ran at 0.75x real time with the fleet
   assumptions (a) and (d), no slower than four workers on one host;
+- Webots R2025a now builds and runs on the aarch64 qc pool, with two
+  build-system patches. Four workers there ran at 0.65x, on one qc node
+  or across two, against 0.68x on sm01;
 - a real `nm_api_robot_controller` on a NAO restarts on its new owner after
   a handoff and keeps feeding the same AARNN network (tested against a
   private engine), and the ecology supervisor acts only on the bodies its
@@ -553,10 +556,11 @@ Apache-2.0 licence and attribution. They are listed in order of value.
 3. **Viewer pause.** Make `w3d` without `;broadcast` stop pausing the
    simulation in `--batch` streaming, or add a flag for this. The merger
    already avoids it.
-4. **aarch64 Linux build.** `dependencies/Makefile.linux` downloads x86-only
-   prebuilt Qt, OIS, assimp and pico. On aarch64 the build has to use the
-   distribution's Qt 6 and locally built OIS and pico. See the aarch64
-   section below.
+4. **aarch64 Linux build (done, two patches).** `dependencies/Makefile.linux`
+   downloads x86-only prebuilt Qt, OIS, assimp and pico. On other
+   architectures, the two patches in `scripts/dphys/aarch64/patches/` use
+   the distribution's packages instead. No source change is needed. See
+   the aarch64 section below.
 5. **Thread count from the command line.** The
    `General/numberOfThreads` preference is only reachable through the
    preferences file. It is not needed by this design.
@@ -645,7 +649,7 @@ The projections still need measuring on the production CPUs.
 | `webots_world/controllers/nm_ecology_supervisor/dphys_view.hpp` | The ecology supervisor's view of the ownership file |
 | `scripts/dphys/controller_trial.sh` | A trial with the real NAO controller, against the private test engine, and the ecology supervisor |
 | `scripts/dphys/test_engine/` | Private AARNN engine for controller tests: orchestrator, node and web UI on 127.0.0.1, a test session stand-in, and the UDP 50050 guard |
-| `scripts/dphys/aarch64/slurm_job.sh` | Low-priority aarch64 build job that yields to `mn-*` experiments |
+| `scripts/dphys/aarch64/` | aarch64 Webots: Webots patches, build and runtime images, the low-priority Slurm build job (yields to `mn-*` experiments), smoke tests; see its `README.md` |
 
 How to run, on a host with Webots:
 
@@ -1178,9 +1182,11 @@ it detected falls and righted the robot where it lay, as before.
 
 #### Pace across hosts
 
-The qc pool could not be used for this: the proof agent's `mn-*` timing
-runs held qc00 and qc04 for the whole window, and there is no aarch64
-Webots yet (see [aarch64](#aarch64-qc00-qc05)). The second host was
+The qc pool could not be used for these runs: the proof agent's `mn-*`
+timing runs held qc00 and qc04 for the whole window, and there was no
+aarch64 Webots yet. The qc-pool runs came later; see
+[Pace on the aarch64 qc pool](#pace-on-the-aarch64-qc-pool-10-december).
+The second host was
 therefore the x86 laptop `cortex`, with one worker capped at 8 GB
 (`systemd-run --user --scope -p MemoryMax=8G`), on the same LAN as sm01.
 
@@ -1220,6 +1226,53 @@ What this shows:
   worker within 70 ms of the disconnect. That is an end-of-run artefact,
   but it is also an unplanned cross-host recovery of 15 bodies.
 
+#### Pace on the aarch64 qc pool (10 December)
+
+These runs repeat the trials above on the qc pool, once the aarch64 build
+passed (see [aarch64](#aarch64-qc00-qc05)). The setup was the same, with
+the following differences:
+- **Code and commands.** The trial copy (`S_ad`) was copied from sm01 and
+  run with the commands of `pace_ad.sh`; only the run names changed.
+- **Container.** Everything ran inside the runtime image
+  `localhost/webots-aarch64:r2025a`, with `--network host`.
+- **Hosts.** The single-host runs used qc05, with Slurm `-c 12 --mem=14G
+  --nice` and the container capped at 12 CPUs and 14 GB. In the cross-host
+  run, worker w3 (one fly) ran on qc00, with 2 CPUs and 4 GB.
+- **Other load.** qc05 also ran its usual llama-server (about 3 cores busy)
+  and the AARNN web UI. No `mn-*` job ran on qc05 or qc00 during the runs.
+
+The pace is the mean ± sd of the 5 s reports with all workers present,
+skipping the first three (`scripts/dphys/aarch64/pace/pace_stats.py`). The
+same script gives 0.338, 0.463, 0.683 and 0.752 on the sm01 runs above,
+within 0.005 of the table. The runs used the scripts in
+`scripts/dphys/aarch64/pace/`.
+
+| Run | Workers | aarch64 world pace (mean ± sd, n) | x86, same script | aarch64 / x86 |
+|---|---|---|---|---|
+| `q1ad` | 1 on qc05 | 0.297 ± 0.012 (16) | `s1ad` 0.338 ± 0.024 (18) | 0.88 |
+| `q3ad` | 3 on qc05 | 0.424 ± 0.020 (16) | `s3ad` 0.463 ± 0.016 (18) | 0.92 |
+| `q4ad` | 4 on qc05 | 0.646 ± 0.025 (15) | `s4ad` 0.683 ± 0.028 (17) | 0.95 |
+| `qx4ad` | 3 on qc05 + 1 on qc00 | 0.646 ± 0.019 (13, after w3 caught up) | `x4ad` 0.752 ± 0.030 (21) | 0.86 |
+
+What this shows:
+- **A Falkor core is close to an sm01 core.** With one worker, a qc05 core
+  runs the fleet at 0.88x the pace of an sm01 core (Xeon E5-2620 v4). With
+  four workers the ratio is 0.95x, where one fly or the NAO group is the
+  bound.
+- **Crossing qc hosts costs nothing.** `qx4ad` ran at the pace of `q4ad`
+  (0.646). Unlike `x4ad`, moving one worker off the host gave no gain: four
+  workers did not contend on qc05.
+- **A late worker joins cleanly on aarch64 too.** w3 joined 34 s after the
+  others: its Slurm start plus about 30 s of world load. The other workers
+  held in the clock window while w3 caught up at 1.1-1.2x. The world was at
+  the common pace about 30 s after w3 joined.
+- **World load is slower.** The first worker reported 27-30 s after start,
+  against 18-21 s on sm01.
+- **No failures.** In the measured windows there was no dead worker, no
+  recovery and no aborted migration. At the end of `qx4ad`, the qc05
+  workers stopped first and the coordinator recovered their 15 bodies on
+  the qc00 worker. This is the same end-of-run artefact as in `x4ad`.
+
 ### What works and what does not
 
 **Works (measured):**
@@ -1252,6 +1305,11 @@ What this shows:
   [Fencing dead workers](#fencing-dead-workers).
 - **Pace across hosts.** Four workers over two hosts ran as fast as four on
   one host (0.752x against 0.686x with (a) and (d)).
+- **The aarch64 qc pool.** Webots R2025a builds for aarch64 with two
+  build-system patches and runs the prototype unchanged. Four workers ran
+  at 0.646x on one qc node and at 0.646x over two (qc05 and qc00). A
+  Falkor core gives 0.88-0.95x the pace of an sm01 core; see
+  [Pace on the aarch64 qc pool](#pace-on-the-aarch64-qc-pool-10-december).
 
 **Does not work yet, or is untested:**
 - **The worm cannot be teleported.** Parking or swapping the worm hung ODE's
@@ -1272,11 +1330,11 @@ What this shows:
   body.
 - **Bound by the heaviest island.** No layout beats it. Cheaper bodies, (a)
   above, are the remedy.
-- **No aarch64 Webots yet.** The qc pool is not usable until the aarch64
-  build passes.
-- **Pace across hosts was measured on one extra x86 host only** (the
-  laptop, one capped worker), not on the qc pool; see
-  [Pace across hosts](#pace-across-hosts).
+- **Only qc00 and qc05 can run the aarch64 worker image today.** qc02 and
+  qc03 have neither podman nor a k3s agent, and packages are not installed
+  on the hosts. Cross-host pace was measured on two hosts at a time only:
+  sm01 with the laptop, and qc05 with qc00. Hand-overs, contact and fencing
+  were not re-run on aarch64.
 - **Ghost-removal crash.** It is worked around by parking ghosts, but not
   fixed in Webots.
 
@@ -1284,44 +1342,98 @@ What this shows:
 ### aarch64 (qc00-qc05)
 
 Cyberbotics publishes no Linux aarch64 build of Webots.
-`scripts/dphys/aarch64/` builds the `R2025a` tag in a rootless podman
-container (Ubuntu 24.04). It uses the distribution's Qt 6.4, OIS 1.5 and a
-locally built SVOX pico in place of the x86 prebuilt dependencies.
+`scripts/dphys/aarch64/` builds the `R2025a` tag from source in a rootless
+podman container (Ubuntu 24.04) and packages it. Its `README.md` has the
+commands.
 
-Results on qc00, 9 December:
+**Approach.** The build uses two build-system patches
+(`scripts/dphys/aarch64/patches/`) and no source change:
+1. A new `scripts/install/linux_system_dependencies.sh` lays out the Ubuntu
+   packages where the Webots makefiles expect them, in the upstream layout
+   (`include/qt/<Module>/<Module>`, `bin/qt/moc`, `include/libOIS/OIS`,
+   and so on). It copies the SVOX pico headers with `this` renamed, which
+   C++ rejects. It also points `lib/webots/qt/plugins` at the system Qt,
+   because `bin/qt.conf` moves the Qt prefix there.
+2. `dependencies/Makefile.linux` runs that script, instead of downloading
+   the x86_64 archives, on any other architecture.
 
-| Part | Result |
+Everything else comes from Ubuntu 24.04: Qt 6.4.2 (upstream bundles
+6.5.3), OIS 1.3 (1.4), SVOX pico, assimp 5.3 (5.2.3) and OpenAL. The clone
+includes the `glm` and `stb` submodules.
+
+This replaces the first attempt, on qc00 on 9-10 December (jobs
+5040-5111). That attempt used:
+- locally built OIS 1.5 and pico;
+- edits to `src/webots/Makefile` (the Qt include root);
+- `stb` from `libstb-dev`.
+
+It reached a running Webots, but `resources/` did not build. It also
+yielded to the `mn-*` experiments as designed: job 5040 resubmitted itself
+as 5064 behind `mn-orch` (5062) and `mn-w1` (5063). The new
+`slurm_job.sh` keeps that yield.
+
+**Results** (qc05, 9-10 December):
+
+| Item | Result |
 |---|---|
-| ODE, including Webots' `ode_MT` | Builds |
-| glad | Builds |
-| wren (renderer) | Builds, once `libglm-dev` is installed |
-| Webots core | Builds and links (`bin/webots-bin`, ELF aarch64), 10 December, once the Qt include root is added and `stb` comes from `libstb-dev` (the `src/stb` submodule is not in a shallow clone) |
-| Controller libraries (C, C++, Python) | Build, once `src/stb` is filled from `libstb-dev` as well |
-| `resources/` Qt tools (motion editor, robot windows) | Fail on Qt include paths; not needed by headless workers |
-| Run a world | Works: the stock `projects/languages/python/worlds/example.wbt` ran headless in fast mode for 45 s (Xvfb, llvmpipe), and its Python `driver` and `slave` controllers started and printed, once `lib/webots/qt/plugins` points at the distribution's Qt plugins |
-| The distributed-physics world, pace, W3D | Not run yet |
+| Build | Passes. A clean rebuild from the tag (Slurm job 5261, 14 cores, 12 GB) takes 6 min: 2 min to clone, 3 min 20 s to compile and 55 s to package. It builds the core, ODE, glad, wren, `libController`, `libCppController`, the Python API, `webots-controller`, `resources/` (robot windows, `qt_utils`, physics plugin, translations) and `projects/default` |
+| Tarball | `qc05:~/webots-aarch64/webots-R2025a-aarch64.tar.xz`, 762 MB, sha256 `d396b454…58558`. It extracts to `webots/`, to be installed as `/usr/local/webots`. The runtime image `localhost/webots-aarch64:r2025a` (1.6 GB) is built from it |
+| Headless run | Passes. A world with one NAO on a RectangleArena runs under `xvfb-run` with Mesa llvmpipe, `--batch --no-rendering --mode=fast --minimize`. It loads, steps and prints sim time. All tests ran from the tarball, in the runtime image |
+| C controllers | Pass, compiled against the aarch64 `libController`. A normal controller (NAO, supervisor) runs 250 steps and quits the simulation. An `<extern>` controller attaches with `webots-controller --protocol=tcp --ip-address=127.0.0.1 --port=1234 --robot-name=NAO` to Webots started with `--port=1234 --stream=w3d`, runs 250 steps and exits cleanly |
+| W3D stream | Passes. A WebSocket client sends `w3d` and receives `world:…`, then `model:<?xml…` (268 kB of X3D) |
+| Distributed physics | Passes. The prototype (Python agents, coordinator, `nm_dphys_load`) runs unchanged; see [Pace on the aarch64 qc pool](#pace-on-the-aarch64-qc-pool-10-december) |
 
-The build was stopped when timing-sensitive experiments started on qc00 and
-qc04. `scripts/dphys/aarch64/slurm_job.sh` resumes it as a low-priority
-Slurm job (`--nice=10000`, `--begin=02:00`, after the running `mn-*` jobs).
-The job carries its own `build.sh` and `Containerfile`. If any `mn-*` job
-is running when it starts, it resubmits itself behind those jobs and exits
-without load.
+**Per-core speed, NAO world.** One NAO on a RectangleArena, 8 ms basic
+step, 60 s of sim time in `--mode=fast`. The same world file and command
+ran on both hosts, with 2 CPUs, 4 GB and `nice -n 10` under Slurm. The
+speed factor is 60 s over the wall time from the first controller step
+(`test/controllers/timer`). The resting NAO (`nao_fast`) has controller
+`<none>`. After about 1 s, Webots' auto-disable puts it to sleep, so that
+world mostly measures per-step overhead. In `nao_active`, a C controller
+moves the head and arms every 32 ms, which keeps the NAO's island awake:
 
-That is what happened at 02:00 UTC on 10 December. Job 5040 started, found
-`mn-orch` (5062) and `mn-w1` (5063) running on qc00, resubmitted itself as
-job 5064 to run after them, and exited. The build ran in the gaps between
-`mn-*` runs (the yield is per node, so `mn-*` work on qc04 does not stop it
-on qc00) and reached a running Webots on 10 December (jobs 5104, 5109 and
-the smoke job 5111).
+| World | qc05, Falkor, aarch64 | sm01, Xeon E5-2620 v4, x86 (stock R2025a) | aarch64 / x86 |
+|---|---|---|---|
+| `nao_fast`, resting NAO | 44.0, 43.9, 44.7x; 35.5x from the tarball image | 51.9, 50.3, 52.0x | 0.86 |
+| `nao_active`, waving NAO | 2.16, 2.22, 2.23x; 2.22x from the tarball image | 2.15, 2.15x (a third run lost its last line: 2.16x at 30 s) | 1.02 |
 
-The remaining risks:
-- further Qt 6.4 versus 6.5 API differences in the core;
-- the 64k-page kernels on the qc nodes;
-- llvmpipe start-up cost, although workers never render.
+With a NAO that is moving, a Falkor core matches an sm01 core. On the
+fleet world it gives 0.88-0.95x. On both hosts the NAO ended at the same
+position to five decimals (z 0.33357 m).
 
-The design does not depend on aarch64. It adds the qc pool when the build
-passes.
+**64k pages and llvmpipe.**
+- **64k pages.** No problem was seen. Webots, Qt 6.4, Mesa llvmpipe, ODE
+  and the Python and C controllers ran in every test.
+- **llvmpipe.** Webots warns that the GPU is Mesa and below its
+  requirements, and turns off shadows, anti-aliasing and ambient
+  occlusion. Workers do not render, so this costs only start-up.
+- **Start-up is slower.** The 60 s NAO run took 12.6-14.3 s in total on
+  qc05, against 5.9-9.8 s on sm01; this includes Xvfb and the world load.
+  The fleet world took 27-30 s to its first report, against 18-21 s on
+  sm01. Mounting a cache directory at `~/.cache` keeps Mesa's shader
+  cache between runs.
+
+**Runtime caveats.**
+- **Hosts.** The qc hosts lack the runtime packages (Qt 6, Xvfb, Mesa),
+  and packages are not installed on the hosts, so the tarball runs in the
+  runtime image. Only qc00 and qc05 have podman (qc05 also has a k3s
+  agent). qc02 and qc03 have neither.
+- **System paths.** The tarball keeps links to system paths
+  (`lib/webots/qt/plugins`, `resources/pico/lang`, `lib/webots/libpico.so`
+  and `include/qt`). It needs the Ubuntu 24.04 packages listed in
+  `Containerfile.runtime`.
+- **Internet.** Worlds that name R2025a PROTOs by their
+  `raw.githubusercontent.com/cyberbotics/webots/R2025a` URL load them from
+  the local `projects/` tree, which the tarball includes. The trials
+  downloaded nothing.
+- **Image build.** Podman's `ADD` decompresses the xz tarball on one
+  thread, which took over 10 minutes. `Containerfile.runtime` extracts it
+  with `xz -T4` instead.
+- **Harmless warnings.** There is no sound device in the container
+  ("Cannot initialize the sound engine"), and Webots warns when it runs as
+  the container's root user.
+
+The qc pool can now host physics workers, on nodes that can run the image.
 
 ## Production rollout plan
 
@@ -1398,22 +1510,25 @@ the balancer can use it.
 
 - **Inventory.** Add a group `webots_physics_workers`. The coordinator and
   merger run on the world host (sm00), next to today's service.
-- **Workers.** All bodies are x86-only until the aarch64 build passes:
+- **Workers.** All bodies run on x86 until the aarch64 image is deployed:
   - while the fleet is held back, worker 0 runs on sm00 (scenery, the world
     supervisor and the shared NAO);
   - with today's costs, the six-robot fleet needs 3-4 workers: each fly
     alone, and the NAOs (together or apart) with the worm and fish;
   - sm01 hosts workers 1-3, each pinned to one core and kept off the Gail
     trainer's cores, at a Slurm priority below `gailtrain`.
-- **aarch64.** Once the aarch64 build passes item 2 of the aarch64 section,
-  the worker image runs on qc00-qc05 (46 cores each), the large pool:
-  - publish it as a GHCR image, built by CI, from the fork branch with the
-    build patches;
+- **aarch64.** The aarch64 build passes (the aarch64 section). The
+  worker image can run on qc00-qc05 (46 cores each), the large pool:
+  - publish it as a GHCR image, built by CI from the fork branch with the
+    two build patches (`scripts/dphys/aarch64/Containerfile.runtime` with
+    the tarball from `build.sh`);
+  - give qc02 and qc03 a container runtime (podman or a k3s agent) through
+    swarmhpc first. Today only qc00 and qc05 can run the image;
   - run one worker per body there, and keep sm00 for the world host and the
     merger.
 
-  Falkor's single-core speed sets each body's pace there. Measure it first
-  (the aarch64 section).
+  A Falkor core runs a moving NAO at the pace of an sm01 core, and the
+  fleet at 0.88-0.95x, so per-body pace on the qc pool is close to sm01.
 - **Network.** Coordinator port (47391) and W3D worker ports are allowed
   only on the cluster LAN, through the same firewall pattern as the stream.
 
