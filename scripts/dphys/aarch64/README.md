@@ -60,3 +60,22 @@ The patches are Webots changes (Apache-2.0) and could go to a neuralmimicry
 fork of `cyberbotics/webots` on a feature branch.
 
 Results: see the aarch64 section of `docs/distributed-physics.md`.
+
+## Pace trials on the qc pool
+
+`pace/` repeats the Step 3 pace trials (`s1ad`, `s3ad`, `s4ad`, `x4ad`) in
+the runtime image, with `--network host`. Set up `~/dphys-qc` on each node
+first. It holds `S_ad`, the sm01 trial copy with fleet assumption (a), and
+the `pace/` scripts. The container mounts `~/dphys-qc` at `/d`, and
+`~/dphys-qc/cache` at `/root/.cache`.
+
+```sh
+srun -w qc05 --nice=100 -c 12 --mem=14G nice -n 10 podman run --rm --network host --memory=14g --cpus=12 \
+  -v ~/dphys-qc:/d -v ~/dphys-qc/cache:/root/.cache localhost/webots-aarch64:r2025a /d/pace_qc.sh q1ad q3ad q4ad
+# qx4ad: start it on qc05 (same command, run qx4ad), then w3 on qc00 once runs/qx4ad/READY exists:
+srun -w qc00 --nice=100 -c 2 --mem=4G nice -n 10 ~/dphys-qc/remote_w3_qc00.sh 192.168.1.65 175
+python3 pace_stats.py 3 runs/q*/events.jsonl
+```
+
+`remote_w3_qc00.sh` does not start while an `mn-*` job is running on its
+node, and it stops the worker if one starts.
