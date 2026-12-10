@@ -35,6 +35,9 @@ LAYOUTS = {
     "2b": {"orchard_n": "w0", "centre": "w0", "stream": "w0", "room_e": "w0",
            "orchard_s": "w1", "room_w": "w1"},
     # Cross-host: the west half of the NAO pen on a second host.
+    # Handoff bench: the worm, NAO 0, a fly and a ball each cross a boundary.
+    "hb": {"room_e": "w0", "centre": "w0", "orchard_n": "w0", "stream": "w0",
+           "room_w": "w1", "orchard_s": "w1"},
     "xh": {"room_e": "w0", "centre": "w0", "stream": "w0", "orchard_n": "w0", "orchard_s": "w0",
            "room_w": "w1"},
     3: {"room_e": "w0", "room_w": "w0", "centre": "w0", "stream": "w0",
@@ -86,7 +89,7 @@ def main():
     drives = {}
     for d in args.drive:
         name, a, b, vx, vy = d.split(":")
-        drives[name] = [float(a), float(b), float(vx), float(vy)]
+        drives.setdefault(name, []).append([float(a), float(b), float(vx), float(vy)])
     seeks = {}
     for d in args.seek:
         name, a, b, target, speed = d.split(":")

@@ -5,13 +5,25 @@
 # Start one headless Webots physics worker with the distributed-physics agent.
 # usage: launch_worker.sh WORKER_ID W3D_PORT WORLD_FILE MODE
 # Env: NM_DPHYS_COORD=host:port, WEBOTS_HOME, NM_DPHYS_PROP_DEFS (defaults
-# to the NAO play-area props), NM_DPHYS_TRACE_DIR (per-worker flushed trace).
+# to the NAO play-area props), NM_DPHYS_TRACE_DIR (per-worker flushed trace),
+# NM_DPHYS_STATE_DIR (per-worker ownership file read by the ecology supervisor),
+# NM_DPHYS_WORLD_HOST_WORKER (the worker that runs world-wide props, default
+# w0), NM_DPHYS_FLEET_CONFIG (fleet.json for nm_api_robot_controller).
 set -eu
 wid=$1 wport=$2 world=$3 mode=$4
 here="$(cd "$(dirname "$0")" && pwd)"
 worlds="$(cd "$here/../../webots_world/worlds" && pwd)"
 export NM_DPHYS_WORKER="$wid"
 if [ -n "${NM_DPHYS_TRACE_DIR:-}" ]; then export NM_DPHYS_TRACE="$NM_DPHYS_TRACE_DIR/$wid.trace"; fi
+if [ -n "${NM_DPHYS_STATE_DIR:-}" ]; then
+  mkdir -p "$NM_DPHYS_STATE_DIR"
+  export NM_DPHYS_OWNERSHIP_FILE="$NM_DPHYS_STATE_DIR/$wid.ownership.json"
+  configs="$(cd "$here/../../webots_world/configs" && pwd)"
+  export NM_WEBOTS_CAPABILITIES_FILE="${NM_WEBOTS_CAPABILITIES_FILE:-$configs/robot_capabilities.json}"
+  export NM_WEBOTS_PLAY_AREA_FILE="${NM_WEBOTS_PLAY_AREA_FILE:-$configs/nao_play_area.json}"
+fi
+if [ "$wid" = "${NM_DPHYS_WORLD_HOST_WORKER:-w0}" ]; then export NM_DPHYS_WORLD_HOST=1; else export NM_DPHYS_WORLD_HOST=0; fi
+if [ -n "${NM_DPHYS_FLEET_CONFIG:-}" ]; then export NM_WEBOTS_FLEET_CONFIG="$NM_DPHYS_FLEET_CONFIG"; fi
 export NM_DPHYS_PROP_DEFS="${NM_DPHYS_PROP_DEFS:-NM_PLAY_BALL_RED,NM_PLAY_BALL_YELLOW,NM_PLAY_BALL_BLUE,NM_PLAY_BLOCK_WHITE,NM_PLAY_BLOCK_TALL,NM_PLAY_CRATE,NM_PLAY_SKITTLE,NM_PLAY_ROLLER,NM_PLAY_GATE,NM_PLAY_NPC}"
 webots_home="${WEBOTS_HOME:-/usr/local/webots}"
 exec xvfb-run -a -s '-screen 0 640x480x24 +extension GLX +render -noreset' \

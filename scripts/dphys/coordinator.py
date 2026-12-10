@@ -71,6 +71,10 @@ class Worker:
         self.alive = True
         self.hold_ms = None
         self.ents = {}
+        self.busy = False  # inside a blocking scene change (import, controller start)
+        self.reported = False  # has sent a state message since hello
+        self.catching_up = False  # paused for a scene change, now running free
+        self.gate_sent = None
 
     def send(self, msg):
         if not self.alive:
@@ -95,6 +99,20 @@ class Coordinator:
         self.t0 = time.monotonic()
         self.contacts = {}
         self.cell_of = {}
+        # World hold: time during which every live worker is blocked at once.
+        self.hold_cur_ms = 0.0
+        self.hold_max_ms = 0.0
+        self.hold_total_ms = 0.0
+        self.hold_count = 0
+        self.hold_busy = set()
+        self.hold_prev_blocked = False
+        self.last_hold_check = None
+        # Pre-built replicas on each worker, as the workers report them.
+        self.replicas = {}  # wid -> set of names
+        self.prebuild_inflight = {}  # wid -> (name, wall)
+        self.replica_needed = {}  # (wid, name) -> last wall time it was a likely owner
+        self.yaw = {}
+        self.observers = []
 
     # ----- logging
     def event(self, **kw):
@@ -171,12 +189,131 @@ class Coordinator:
     def load(self, wid):
         return sum(1 for o in self.owner.values() if o == wid)
 
+    # ----- pre-built replicas
+    def likely_owners(self, name):
+        """Workers other than the owner that may own this body soon."""
+        p = self.pos.get(name)
+        own = self.owner.get(name)
+        if p is None or own is None:
+            return set()
+        out = set()
+        band = self.args.prebuild_band_m
+        v = self.vel.get(name) or [0.0, 0.0, 0.0]
+        moving = math.hypot(v[0], v[1]) > 0.02
+        for c in self.cfg["cells"]:
+            w = self.cfg["cell_worker"].get(c["name"])
+            if w is None or w == own or not moving:
+                continue
+            # Nearest point of the cell; count it only when heading towards it.
+            nx = min(max(p[0], c["x"][0]), c["x"][1])
+            ny = min(max(p[1], c["y"][0]), c["y"][1])
+            dx, dy = nx - p[0], ny - p[1]
+            if math.hypot(dx, dy) <= band and dx * v[0] + dy * v[1] > 0.0:
+                out.add(w)
+        v = self.vel.get(name)
+        if v is not None:
+            q = [p[0] + v[0] * self.args.prebuild_horizon_s, p[1] + v[1] * self.args.prebuild_horizon_s]
+            w = self.cfg["cell_worker"].get(self.cell(q))
+            if w is not None and w != own:
+                out.add(w)
+        for other, q in self.pos.items():
+            o = self.owner.get(other)
+            if other == name or o is None or o == own:
+                continue
+            if math.hypot(p[0] - q[0], p[1] - q[1]) < pair_radius(name, other) * 1.6:
+                out.add(o)
+        live_ids = {w.wid for w in self.live()}
+        return out & live_ids
+
+    def schedule_prebuilds(self, now):
+        if self.args.handoff != "swap":
+            return
+        for wid, (name, since) in list(self.prebuild_inflight.items()):
+            if now - since > 60.0:
+                self.prebuild_inflight.pop(wid)
+        wanted = []
+        for name in list(self.owner):
+            if name in self.migrating:
+                continue
+            for wid in self.likely_owners(name):
+                self.replica_needed[(wid, name)] = now
+                if name not in self.replicas.get(wid, set()):
+                    wanted.append((wid, name))
+        for wid, name in wanted:
+            w = self.workers.get(wid)
+            cp = self.checkpoints.get(name)
+            if w is None or not w.alive or cp is None or wid in self.prebuild_inflight:
+                continue
+            # A prebuild blocks its worker for up to ~2 s. Never start one
+            # while every other worker is busy or migrating, or the whole
+            # world stops; one prebuild at a time keeps a worker free.
+            others = [o for o in self.live() if o.wid != wid]
+            if self.prebuild_inflight or not others or all(o.busy for o in others) or self.migrating:
+                continue
+            self.prebuild_inflight[wid] = (name, now)
+            w.send({"type": "prebuild", "name": name, "wbt": cp[1]})
+            self.event(ev="prebuild_start", name=name, worker=wid, checkpoint_t_ms=cp[0])
+        # Replicas nobody is likely to need any more are dropped.
+        for wid, names in self.replicas.items():
+            for name in names:
+                last = self.replica_needed.get((wid, name), now)
+                self.replica_needed.setdefault((wid, name), now)
+                if (self.args.replica_ttl_s > 0 and now - last > self.args.replica_ttl_s
+                        and self.owner.get(name) != wid):
+                    w = self.workers.get(wid)
+                    if w is not None and w.alive:
+                        w.send({"type": "drop_replica", "name": name})
+                        self.replica_needed[(wid, name)] = now
+                        self.event(ev="drop_replica", name=name, worker=wid)
+
+    def broadcast_world(self):
+        msg = {"type": "world", "owners": self.owner, "migrating": sorted(self.migrating),
+               "pos": {n: [round(c, 4) for c in p] for n, p in self.pos.items()},
+               "yaw": {n: round(y, 4) for n, y in self.yaw.items()}}
+        for w in self.live():
+            w.send(msg)
+        line = (json.dumps({"type": "owners", "owners": self.owner}, separators=(",", ":")) + "\n").encode()
+        for ob in list(self.observers):
+            try:
+                ob.write(line)
+            except Exception:
+                self.observers.remove(ob)
+
     # ----- clock
-    def window_gate(self):
+    def window_base(self):
+        """Lowest clock among workers inside the window.
+
+        A worker inside a blocking scene change is left out, so the rest of
+        the world keeps stepping. Afterwards it runs free until it is back
+        within one window; past --max-lag-ms it rejoins and the world waits.
+        """
         live = self.live()
         if not live:
             return None
-        return min(w.t_ms for w in live) + self.args.window_ms
+        exempt = self.args.handoff != "hold"
+
+        def base_of():
+            parts = [w for w in live if not (exempt and (w.busy or w.catching_up))]
+            return min(w.t_ms for w in (parts or live))
+
+        base = base_of()
+        changed = False
+        for w in live:
+            if w.catching_up and not w.busy:
+                lag = base - w.t_ms
+                if lag <= self.args.window_ms:
+                    w.catching_up = False
+                    changed = True
+                    self.event(ev="caught_up", worker=w.wid, t_ms=w.t_ms)
+                elif lag > self.args.max_lag_ms:
+                    w.catching_up = False
+                    changed = True
+                    self.event(ev="lag_cap", worker=w.wid, lag_ms=round(lag, 1))
+        return base_of() if changed else base
+
+    def window_gate(self):
+        base = self.window_base()
+        return None if base is None else base + self.args.window_ms
 
     def push_gates(self):
         g = self.window_gate()
@@ -184,22 +321,67 @@ class Coordinator:
             return
         for w in self.live():
             gate = g if w.hold_ms is None else min(g, w.hold_ms)
-            w.send({"type": "gate", "t_ms": gate})
+            if gate != w.gate_sent:
+                w.gate_sent = gate
+                w.send({"type": "gate", "t_ms": gate})
+
+    def track_world_hold(self):
+        """Accumulate intervals in which every live worker is blocked."""
+        now = time.monotonic()
+        dt = 0.0 if self.last_hold_check is None else (now - self.last_hold_check) * 1000.0
+        self.last_hold_check = now
+        live = self.live()
+        # The interval since the last check counts if the world was blocked
+        # at the last check: a hold usually ends with the very message (busy
+        # off, a state past the gate) that is being handled now.
+        if self.hold_prev_blocked:
+            self.hold_cur_ms += dt
+            for m in self.migrating.values():
+                m["world_hold_ms"] = m.get("world_hold_ms", 0.0) + dt
+        blocked = bool(live) and all(
+            w.busy or (w.gate_sent is not None and w.t_ms >= w.gate_sent) for w in live)
+        self.hold_prev_blocked = blocked
+        if blocked:
+            self.hold_busy |= {w.wid for w in live if w.busy}
+        elif self.hold_cur_ms > 0.0:
+            ms = self.hold_cur_ms
+            self.hold_total_ms += ms
+            self.hold_max_ms = max(self.hold_max_ms, ms)
+            self.hold_count += 1
+            if ms > self.args.window_ms:
+                self.event(ev="world_hold", ms=round(ms, 1), busy=sorted(self.hold_busy),
+                           migrating=sorted(self.migrating))
+            self.hold_cur_ms = 0.0
+            self.hold_busy = set()
 
     # ----- migrations
     def start_migration(self, name, src, dst, reason):
         ws, wd = self.workers.get(src), self.workers.get(dst)
         if not ws or not wd or not ws.alive or not wd.alive:
             return
-        lcm = ws.basic_ms * wd.basic_ms // math.gcd(ws.basic_ms, wd.basic_ms)
-        step = max(lcm, 32)
-        T = math.ceil((max(ws.t_ms, wd.t_ms) + step) / step) * step
-        ws.hold_ms = T
-        wd.hold_ms = T
-        self.migrating[name] = {"src": src, "dst": dst, "T": T, "phase": "hold",
+        if self.args.handoff == "hold":
+            # Original protocol: hold both workers at a common time T.
+            lcm = ws.basic_ms * wd.basic_ms // math.gcd(ws.basic_ms, wd.basic_ms)
+            step = max(lcm, 32)
+            T = math.ceil((max(ws.t_ms, wd.t_ms) + step) / step) * step
+            ws.hold_ms = T
+            wd.hold_ms = T
+            phase = "hold"
+        else:
+            # Asynchronous: the source exports at its own time and keeps
+            # stepping; the destination imports at its own time, which is
+            # within one window of the source's. With a replica already
+            # built on the destination, the handoff is a state swap.
+            T, phase = None, "export"
+        self.migrating[name] = {"src": src, "dst": dst, "T": T, "phase": phase,
                                 "wall0": time.monotonic(), "reason": reason,
-                                "pos0": self.pos.get(name)}
-        self.event(ev="migrate_start", name=name, src=src, dst=dst, T_ms=T, reason=reason)
+                                "pos0": self.pos.get(name), "world_hold_ms": 0.0}
+        self.event(ev="migrate_start", name=name, src=src, dst=dst, T_ms=T, reason=reason,
+                   mode=self.args.handoff)
+        if phase == "export":
+            swap = self.args.handoff == "swap" and name in self.replicas.get(dst, set())
+            self.migrating[name]["swap"] = swap
+            ws.send({"type": "release", "name": name, "tag": "async", "mode": "swap" if swap else "export"})
         self.push_gates()
 
     def progress_migrations(self):
@@ -219,36 +401,64 @@ class Coordinator:
     def on_exported(self, w, msg):
         name = msg["name"]
         m = self.migrating.get(name)
+        if m and "state" in msg:
+            m["export_ms"] = msg.get("export_ms")
+            m["phase"] = "swap"
+            m["pos_export"] = msg.get("pos")
+            m["vel_export"] = msg.get("vel")
+            m["t_export"] = msg.get("t_ms")
+            self.workers[m["dst"]].send({"type": "swap_in", "name": name, "state": msg["state"],
+                                         "tag": "swap"})
+            return
         if not m or "wbt" not in msg:
             self.event(ev="export_error", name=name, err=msg.get("error"))
             return
         m["export_ms"] = msg.get("export_ms")
         m["phase"] = "import"
         m["pos_export"] = msg.get("pos")
+        m["t_export"] = msg.get("t_ms")
         m["vel_export"] = msg.get("vel")
         self.checkpoints[name] = (msg["t_ms"], msg["wbt"])
         self.workers[m["dst"]].send({"type": "adopt", "name": name, "wbt": msg["wbt"], "tag": m["T"]})
 
     def on_adopted(self, w, msg):
         name = msg["name"]
+        if msg.get("error"):
+            # No replica after all: fall back to the last checkpoint.
+            cp = self.checkpoints.get(name)
+            self.event(ev="swap_fallback", name=name, worker=w.wid, err=msg["error"])
+            if cp is not None:
+                w.send({"type": "adopt", "name": name, "wbt": cp[1], "tag": "fallback"})
+            return
         m = self.migrating.pop(name, None)
         self.owner[name] = w.wid
         if m:
             self.workers[m["src"]].hold_ms = None
             w.hold_ms = None
             self.event(ev="migrate_done", name=name, src=m["src"], dst=w.wid, T_ms=m["T"],
-                       reason=m["reason"], wall_ms=round((time.monotonic() - m["wall0"]) * 1000, 1),
+                       reason=m["reason"], mode=self.args.handoff,
+                       wall_ms=round((time.monotonic() - m["wall0"]) * 1000, 1),
+                       world_hold_ms=round(m.get("world_hold_ms", 0.0), 1),
+                       handoff=msg.get("mode", "import"),
+                       dst_busy_ms=round(msg.get("busy_ms") or 0, 1),
+                       t_export_ms=m.get("t_export"), t_adopt_ms=msg.get("t_ms"),
                        export_ms=round(m.get("export_ms") or 0, 2),
                        import_ms=round(msg.get("import_ms") or 0, 2),
                        pos_export=m.get("pos_export"), pos_adopt=msg.get("pos"),
                        vel_export=m.get("vel_export"))
         self.push_gates()
+        self.broadcast_world()
 
     # ----- failure handling
     def reap(self):
         now = time.monotonic()
         for w in list(self.workers.values()):
-            if w.alive and now - w.seen > self.args.dead_s:
+            # A busy worker, or one still starting (ghost imports, first
+            # controller starts), is blocked inside Webots and cannot report;
+            # it gets the longer limit. Declaring a live worker dead would
+            # re-adopt its bodies elsewhere while it still runs them.
+            limit = self.args.dead_s if (w.reported and not w.busy) else self.args.busy_dead_s
+            if w.alive and now - w.seen > limit:
                 w.alive = False
                 self.event(ev="worker_dead", worker=w.wid, last_t_ms=w.t_ms)
         dead = {w.wid for w in self.workers.values() if not w.alive}
@@ -274,6 +484,10 @@ class Coordinator:
                     break
                 msg = json.loads(line)
                 t = msg.get("type")
+                if t == "observe":
+                    self.observers.append(writer)
+                    writer.write((json.dumps({"type": "owners", "owners": self.owner}) + "\n").encode())
+                    continue
                 if t == "hello":
                     w = Worker(msg["worker"], writer)
                     w.basic_ms = int(msg.get("basic_ms", 8))
@@ -290,20 +504,36 @@ class Coordinator:
                     continue
                 w.seen = time.monotonic()
                 if t == "state":
+                    w.reported = True
                     w.t_ms = msg["t_ms"]
                     w.pace = msg.get("pace", 0.0)
                     for name, e in msg["ents"].items():
                         if self.owner.get(name) == w.wid:
                             self.pos[name] = e["p"]
                             self.vel[name] = e["v"]
+                            if "yaw" in e:
+                                self.yaw[name] = e["yaw"]
+                    if "replicas" in msg:
+                        self.replicas[w.wid] = set(msg["replicas"])
                     self.push_gates()
                     for name, c in (msg.get("contacts") or {}).items():
                         if c:
                             self.event(ev="contact", worker=w.wid, name=name, t_ms=w.t_ms, contacts=c)
+                elif t == "busy":
+                    w.busy = bool(msg.get("on"))
+                    if not w.busy:
+                        w.catching_up = True
+                    self.push_gates()
                 elif t == "exported":
                     self.on_exported(w, msg)
                 elif t == "adopted":
                     self.on_adopted(w, msg)
+                elif t == "prebuilt":
+                    self.prebuild_inflight.pop(w.wid, None)
+                    self.replicas.setdefault(w.wid, set()).add(msg["name"])
+                    self.event(ev="prebuild_done", name=msg["name"], worker=w.wid,
+                               import_ms=round(msg.get("import_ms", 0.0), 1),
+                               busy_ms=round(msg.get("busy_ms", 0.0), 1))
                 elif t == "checkpoint":
                     for name, wbt in msg["states"].items():
                         self.checkpoints[name] = (msg["t_ms"], wbt)
@@ -319,12 +549,18 @@ class Coordinator:
         last_min_t, last_min_wall = None, None
         drives_sent = set()
         seek_sent, last_seek = {}, 0.0
+        last_prebuild = 0.0
         while True:
             await asyncio.sleep(0.02)
             now = time.monotonic()
             self.reap()
             self.progress_migrations()
             self.push_gates()
+            self.track_world_hold()
+            if now - last_prebuild >= 0.25:
+                last_prebuild = now
+                self.schedule_prebuilds(now)
+                self.broadcast_world()
             if not self.migrating:
                 for name, target in self.desired_owners().items():
                     if target != self.owner.get(name) and name not in self.migrating:
@@ -340,16 +576,20 @@ class Coordinator:
                 last_cp = now
                 for w in self.live():
                     w.send({"type": "checkpoint"})
-            # Scenario drives (test only): name -> (start_s, stop_s, vx, vy)
-            for name, (start, stop, vx, vy) in self.cfg.get("drives", {}).items():
+            # Scenario drives (test only): name -> [[start_s, stop_s, vx, vy], ...]
+            for name, windows in self.cfg.get("drives", {}).items():
+                if windows and not isinstance(windows[0], list):
+                    windows = [windows]
                 el = now - self.t0
                 owner = self.workers.get(self.owner.get(name))
-                key = (name, self.owner.get(name), start <= el < stop)
-                if key in drives_sent or owner is None:
+                active = next((i for i, (a, b, _x, _y) in enumerate(windows) if a <= el < b), None)
+                key = (name, self.owner.get(name), active)
+                if key in drives_sent or owner is None or name in self.migrating:
                     continue
                 drives_sent.add(key)
-                owner.send({"type": "drive", "name": name, "v": [vx, vy] if start <= el < stop else None})
-                self.event(ev="drive", name=name, worker=owner.wid, active=start <= el < stop)
+                v = None if active is None else [windows[active][2], windows[active][3]]
+                owner.send({"type": "drive", "name": name, "v": v})
+                self.event(ev="drive", name=name, worker=owner.wid, active=active is not None, v=v)
             # Seek drives (test only): name -> (start_s, stop_s, target, speed).
             # Re-aimed at the target's current position every 0.5 s, so two
             # robots on different workers are brought together.
@@ -385,7 +625,12 @@ class Coordinator:
                                                 "owns": sorted(n for n, o in self.owner.items() if o == w.wid)}
                                         for w in self.workers.values() if w.alive},
                                pos={n: [round(c, 3) for c in p] for n, p in self.pos.items()
-                                    if not n.startswith("NM_PLAY_")})
+                                    if not n.startswith("NM_PLAY_")},
+                               world_hold={"max_ms": round(self.hold_max_ms, 1),
+                                           "total_ms": round(self.hold_total_ms, 1),
+                                           "count": self.hold_count},
+                               lagging={w.wid: round(min_t - w.t_ms, 1) for w in live
+                                        if w.busy or w.catching_up})
 
 
 async def main():
@@ -394,11 +639,25 @@ async def main():
     ap.add_argument("--listen", default="0.0.0.0:47391")
     ap.add_argument("--window-ms", type=float, default=64.0)
     ap.add_argument("--dead-s", type=float, default=3.0)
+    ap.add_argument("--busy-dead-s", type=float, default=30.0,
+                    help="silence limit for a busy or still-starting worker")
     ap.add_argument("--ghost-s", type=float, default=0.064)
     ap.add_argument("--checkpoint-s", type=float, default=1.0)
     ap.add_argument("--report-s", type=float, default=5.0)
     ap.add_argument("--events", default="")
     ap.add_argument("--watch", default="", help="robots whose contacts the owner reports")
+    ap.add_argument("--handoff", choices=("swap", "async", "hold"), default="swap",
+                    help="swap: pre-build replicas on likely next owners and hand over by state; "
+                         "async: no holds, import on handoff, a worker in a scene change leaves "
+                         "the window; hold: hold both workers at a common time (original protocol)")
+    ap.add_argument("--prebuild-band-m", type=float, default=0.75)
+    ap.add_argument("--prebuild-horizon-s", type=float, default=3.0)
+    # Replicas are kept by default: removing a runtime-imported robot was
+    # followed by a worker hang in hb5 (R2025a), like ghost removal before.
+    ap.add_argument("--replica-ttl-s", type=float, default=0.0,
+                    help="drop replicas unused for this long (0: keep them)")
+    ap.add_argument("--max-lag-ms", type=float, default=500.0,
+                    help="sim-time lag after which a catching-up worker rejoins the window")
     args = ap.parse_args()
     with open(args.config) as f:
         cfg = json.load(f)
