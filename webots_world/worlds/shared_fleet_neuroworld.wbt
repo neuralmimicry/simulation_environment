@@ -18,9 +18,12 @@ EXTERNPROTO "../protos/NmNaoPlayArea.proto"
 WorldInfo {
   # Habitat geometry uses X/Y as the ground plane and Z as vertical.
   coordinateSystem "ENU"
-  # A fly occupies the scene, so use the collision step needed by its small
-  # articulated body even when other fleet slots are temporarily unbound.
-  basicTimeStep 8
+  # Pace prototype (feat/webots-fleet-pace): 16 ms. The fly forced 8 ms; with
+  # its 48 output channels massless it held at 16 ms in local runs, as did the
+  # NAOs, worm and fish. Not yet checked at 16 ms: NAO stand-up and walking
+  # primitives, NAO-NAO pushing, fly landing and walking contacts. See
+  # docs/webots-fleet-pace.md.
+  basicTimeStep 16
   gravity 9.81
   contactProperties [
     ContactProperties {
