@@ -4,6 +4,8 @@
 // Licensed under the MIT License. See LICENSE in the project root.
 #include <webots/Camera.hpp>
 #include <webots/Device.hpp>
+#include <webots/DistanceSensor.hpp>
+#include <webots/LightSensor.hpp>
 #include <webots/Node.hpp>
 #include <webots/Supervisor.hpp>
 #include <device_mapper.hpp>
@@ -790,6 +792,33 @@ int main() {
       if (cameras > 0)
         std::cout << "[nm_api_robot] camera sampling robot=" << robot_name
                   << " cameras=" << cameras << " period_ms=" << camera_period << std::endl;
+    }
+    // Distance and light sensors cast rays through the physics scene on every
+    // sample. The brain reads one frame per inference interval (250 ms for the
+    // fleet), so NM_WEBOTS_RANGE_SENSOR_PERIOD_MS may sample them less often.
+    // The channels and their count are unchanged; values are at most one
+    // period old when a frame is built. Touch and proprioceptive sensors stay
+    // at the physics step so brief contacts are not missed.
+    const int range_period = nm_webots::camera_sample_period_ms(
+        timestep,
+        nm_webots::parse_camera_period_ms(std::getenv("NM_WEBOTS_RANGE_SENSOR_PERIOD_MS")));
+    if (range_period > timestep) {
+      int ranged = 0;
+      for (int i = 0; i < robot.getNumberOfDevices(); ++i) {
+        webots::Device *device = robot.getDeviceByIndex(i);
+        if (!device)
+          continue;
+        if (device->getNodeType() == webots::Node::DISTANCE_SENSOR) {
+          static_cast<webots::DistanceSensor *>(device)->enable(range_period);
+          ++ranged;
+        } else if (device->getNodeType() == webots::Node::LIGHT_SENSOR) {
+          static_cast<webots::LightSensor *>(device)->enable(range_period);
+          ++ranged;
+        }
+      }
+      if (ranged > 0)
+        std::cout << "[nm_api_robot] range sensor sampling robot=" << robot_name
+                  << " sensors=" << ranged << " period_ms=" << range_period << std::endl;
     }
   }
 
