@@ -1912,6 +1912,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_0_DROS_O_000_720575941552142727 Solid {
         name "SEGMENT_0_DROS_O_000_720575941552142727"
         translation -0.00300 0.00250 0.00000
@@ -1928,13 +1930,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_1_DROS_O_001_720575941527162905 HingeJoint {
@@ -1950,6 +1945,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_1_DROS_O_001_720575941527162905 Solid {
         name "SEGMENT_1_DROS_O_001_720575941527162905"
         translation -0.00300 0.00232 0.00088
@@ -1966,13 +1963,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_2_DROS_O_002_720575941447863316 HingeJoint {
@@ -1988,6 +1978,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_2_DROS_O_002_720575941447863316 Solid {
         name "SEGMENT_2_DROS_O_002_720575941447863316"
         translation -0.00300 0.00183 0.00163
@@ -2004,13 +1996,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_3_DROS_O_003_720575941486612034 HingeJoint {
@@ -2026,6 +2011,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_3_DROS_O_003_720575941486612034 Solid {
         name "SEGMENT_3_DROS_O_003_720575941486612034"
         translation -0.00300 0.00108 0.00212
@@ -2042,13 +2029,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_4_DROS_O_004_720575941633206944 HingeJoint {
@@ -2064,6 +2044,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_4_DROS_O_004_720575941633206944 Solid {
         name "SEGMENT_4_DROS_O_004_720575941633206944"
         translation -0.00300 0.00020 0.00230
@@ -2080,13 +2062,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_5_DROS_O_005_720575941493231536 HingeJoint {
@@ -2102,6 +2077,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_5_DROS_O_005_720575941493231536 Solid {
         name "SEGMENT_5_DROS_O_005_720575941493231536"
         translation -0.00300 -0.00068 0.00212
@@ -2118,13 +2095,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_6_DROS_O_006_720575941579876085 HingeJoint {
@@ -2140,6 +2110,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_6_DROS_O_006_720575941579876085 Solid {
         name "SEGMENT_6_DROS_O_006_720575941579876085"
         translation -0.00300 -0.00143 0.00163
@@ -2156,13 +2128,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_7_DROS_O_007_720575941643100754 HingeJoint {
@@ -2178,6 +2143,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_7_DROS_O_007_720575941643100754 Solid {
         name "SEGMENT_7_DROS_O_007_720575941643100754"
         translation -0.00300 -0.00192 0.00088
@@ -2194,13 +2161,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_8_DROS_O_008_720575941657879576 HingeJoint {
@@ -2216,6 +2176,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_8_DROS_O_008_720575941657879576 Solid {
         name "SEGMENT_8_DROS_O_008_720575941657879576"
         translation -0.00300 -0.00210 0.00000
@@ -2232,13 +2194,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_9_DROS_O_009_720575941533704067 HingeJoint {
@@ -2254,6 +2209,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_9_DROS_O_009_720575941533704067 Solid {
         name "SEGMENT_9_DROS_O_009_720575941533704067"
         translation -0.00300 -0.00192 -0.00088
@@ -2270,13 +2227,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_10_DROS_O_010_720575941441623899 HingeJoint {
@@ -2292,6 +2242,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_10_DROS_O_010_720575941441623899 Solid {
         name "SEGMENT_10_DROS_O_010_720575941441623899"
         translation -0.00300 -0.00143 -0.00163
@@ -2308,13 +2260,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_11_DROS_O_011_720575941456897005 HingeJoint {
@@ -2330,6 +2275,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_11_DROS_O_011_720575941456897005 Solid {
         name "SEGMENT_11_DROS_O_011_720575941456897005"
         translation -0.00300 -0.00068 -0.00212
@@ -2346,13 +2293,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_12_DROS_O_012_720575941488287797 HingeJoint {
@@ -2368,6 +2308,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_12_DROS_O_012_720575941488287797 Solid {
         name "SEGMENT_12_DROS_O_012_720575941488287797"
         translation -0.00300 0.00020 -0.00230
@@ -2384,13 +2326,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_13_DROS_O_013_720575941720479034 HingeJoint {
@@ -2406,6 +2341,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_13_DROS_O_013_720575941720479034 Solid {
         name "SEGMENT_13_DROS_O_013_720575941720479034"
         translation -0.00300 0.00108 -0.00212
@@ -2422,13 +2359,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_14_DROS_O_014_720575941470212471 HingeJoint {
@@ -2444,6 +2374,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_14_DROS_O_014_720575941470212471 Solid {
         name "SEGMENT_14_DROS_O_014_720575941470212471"
         translation -0.00300 0.00183 -0.00163
@@ -2460,13 +2392,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_15_DROS_O_015_720575941471839296 HingeJoint {
@@ -2482,6 +2407,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_15_DROS_O_015_720575941471839296 Solid {
         name "SEGMENT_15_DROS_O_015_720575941471839296"
         translation -0.00300 0.00232 -0.00088
@@ -2498,13 +2425,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_16_DROS_O_016_720575941519464046 HingeJoint {
@@ -2520,6 +2440,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_16_DROS_O_016_720575941519464046 Solid {
         name "SEGMENT_16_DROS_O_016_720575941519464046"
         translation -0.00080 0.00350 0.00000
@@ -2536,13 +2458,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_17_DROS_O_017_720575941611791590 HingeJoint {
@@ -2558,6 +2473,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_17_DROS_O_017_720575941611791590 Solid {
         name "SEGMENT_17_DROS_O_017_720575941611791590"
         translation -0.00080 0.00325 0.00126
@@ -2574,13 +2491,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_18_DROS_O_018_720575941618366079 HingeJoint {
@@ -2596,6 +2506,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_18_DROS_O_018_720575941618366079 Solid {
         name "SEGMENT_18_DROS_O_018_720575941618366079"
         translation -0.00080 0.00253 0.00233
@@ -2612,13 +2524,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_19_DROS_O_019_720575941510475536 HingeJoint {
@@ -2634,6 +2539,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_19_DROS_O_019_720575941510475536 Solid {
         name "SEGMENT_19_DROS_O_019_720575941510475536"
         translation -0.00080 0.00146 0.00305
@@ -2650,13 +2557,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_20_DROS_O_020_720575941508453761 HingeJoint {
@@ -2672,6 +2572,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_20_DROS_O_020_720575941508453761 Solid {
         name "SEGMENT_20_DROS_O_020_720575941508453761"
         translation -0.00080 0.00020 0.00330
@@ -2688,13 +2590,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_21_DROS_O_021_720575941568553330 HingeJoint {
@@ -2710,6 +2605,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_21_DROS_O_021_720575941568553330 Solid {
         name "SEGMENT_21_DROS_O_021_720575941568553330"
         translation -0.00080 -0.00106 0.00305
@@ -2726,13 +2623,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_22_DROS_O_022_720575941519463278 HingeJoint {
@@ -2748,6 +2638,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_22_DROS_O_022_720575941519463278 Solid {
         name "SEGMENT_22_DROS_O_022_720575941519463278"
         translation -0.00080 -0.00213 0.00233
@@ -2764,13 +2656,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_23_DROS_O_023_720575941475745898 HingeJoint {
@@ -2786,6 +2671,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_23_DROS_O_023_720575941475745898 Solid {
         name "SEGMENT_23_DROS_O_023_720575941475745898"
         translation -0.00080 -0.00285 0.00126
@@ -2802,13 +2689,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_24_DROS_O_024_720575941652633585 HingeJoint {
@@ -2824,6 +2704,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_24_DROS_O_024_720575941652633585 Solid {
         name "SEGMENT_24_DROS_O_024_720575941652633585"
         translation -0.00080 -0.00310 0.00000
@@ -2840,13 +2722,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_25_DROS_O_025_720575941471955264 HingeJoint {
@@ -2862,6 +2737,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_25_DROS_O_025_720575941471955264 Solid {
         name "SEGMENT_25_DROS_O_025_720575941471955264"
         translation -0.00080 -0.00285 -0.00126
@@ -2878,13 +2755,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_26_DROS_O_026_720575941655597785 HingeJoint {
@@ -2900,6 +2770,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_26_DROS_O_026_720575941655597785 Solid {
         name "SEGMENT_26_DROS_O_026_720575941655597785"
         translation -0.00080 -0.00213 -0.00233
@@ -2916,13 +2788,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_27_DROS_O_027_720575941440280767 HingeJoint {
@@ -2938,6 +2803,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_27_DROS_O_027_720575941440280767 Solid {
         name "SEGMENT_27_DROS_O_027_720575941440280767"
         translation -0.00080 -0.00106 -0.00305
@@ -2954,13 +2821,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_28_DROS_O_028_720575941572713886 HingeJoint {
@@ -2976,6 +2836,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_28_DROS_O_028_720575941572713886 Solid {
         name "SEGMENT_28_DROS_O_028_720575941572713886"
         translation -0.00080 0.00020 -0.00330
@@ -2992,13 +2854,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_29_DROS_O_029_720575941551991295 HingeJoint {
@@ -3014,6 +2869,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_29_DROS_O_029_720575941551991295 Solid {
         name "SEGMENT_29_DROS_O_029_720575941551991295"
         translation -0.00080 0.00146 -0.00305
@@ -3030,13 +2887,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_30_DROS_O_030_720575941593843589 HingeJoint {
@@ -3052,6 +2902,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_30_DROS_O_030_720575941593843589 Solid {
         name "SEGMENT_30_DROS_O_030_720575941593843589"
         translation -0.00080 0.00253 -0.00233
@@ -3068,13 +2920,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_31_DROS_O_031_720575941626500746 HingeJoint {
@@ -3090,6 +2935,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_31_DROS_O_031_720575941626500746 Solid {
         name "SEGMENT_31_DROS_O_031_720575941626500746"
         translation -0.00080 0.00325 -0.00126
@@ -3106,13 +2953,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_32_DROS_O_032_720575941570128498 HingeJoint {
@@ -3128,6 +2968,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_32_DROS_O_032_720575941570128498 Solid {
         name "SEGMENT_32_DROS_O_032_720575941570128498"
         translation 0.00140 0.00250 0.00000
@@ -3144,13 +2986,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_33_DROS_O_033_720575941569529458 HingeJoint {
@@ -3166,6 +3001,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_33_DROS_O_033_720575941569529458 Solid {
         name "SEGMENT_33_DROS_O_033_720575941569529458"
         translation 0.00140 0.00232 0.00088
@@ -3182,13 +3019,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_34_DROS_O_034_720575941595517735 HingeJoint {
@@ -3204,6 +3034,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_34_DROS_O_034_720575941595517735 Solid {
         name "SEGMENT_34_DROS_O_034_720575941595517735"
         translation 0.00140 0.00183 0.00163
@@ -3220,13 +3052,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_35_DROS_O_035_720575941491992807 HingeJoint {
@@ -3242,6 +3067,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_35_DROS_O_035_720575941491992807 Solid {
         name "SEGMENT_35_DROS_O_035_720575941491992807"
         translation 0.00140 0.00108 0.00212
@@ -3258,13 +3085,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_36_DROS_O_036_720575941547394081 HingeJoint {
@@ -3280,6 +3100,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_36_DROS_O_036_720575941547394081 Solid {
         name "SEGMENT_36_DROS_O_036_720575941547394081"
         translation 0.00140 0.00020 0.00230
@@ -3296,13 +3118,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_37_DROS_O_037_720575941531180261 HingeJoint {
@@ -3318,6 +3133,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_37_DROS_O_037_720575941531180261 Solid {
         name "SEGMENT_37_DROS_O_037_720575941531180261"
         translation 0.00140 -0.00068 0.00212
@@ -3334,13 +3151,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_38_DROS_O_038_720575941553670791 HingeJoint {
@@ -3356,6 +3166,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_38_DROS_O_038_720575941553670791 Solid {
         name "SEGMENT_38_DROS_O_038_720575941553670791"
         translation 0.00140 -0.00143 0.00163
@@ -3372,13 +3184,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_39_DROS_O_039_720575941478187841 HingeJoint {
@@ -3394,6 +3199,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_39_DROS_O_039_720575941478187841 Solid {
         name "SEGMENT_39_DROS_O_039_720575941478187841"
         translation 0.00140 -0.00192 0.00088
@@ -3410,13 +3217,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_40_DROS_O_040_720575941516874094 HingeJoint {
@@ -3432,6 +3232,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_40_DROS_O_040_720575941516874094 Solid {
         name "SEGMENT_40_DROS_O_040_720575941516874094"
         translation 0.00140 -0.00210 0.00000
@@ -3448,13 +3250,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_41_DROS_O_041_720575941455787245 HingeJoint {
@@ -3470,6 +3265,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_41_DROS_O_041_720575941455787245 Solid {
         name "SEGMENT_41_DROS_O_041_720575941455787245"
         translation 0.00140 -0.00192 -0.00088
@@ -3486,13 +3283,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_42_DROS_O_042_720575941593715569 HingeJoint {
@@ -3508,6 +3298,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_42_DROS_O_042_720575941593715569 Solid {
         name "SEGMENT_42_DROS_O_042_720575941593715569"
         translation 0.00140 -0.00143 -0.00163
@@ -3524,13 +3316,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_43_DROS_O_043_720575941553516167 HingeJoint {
@@ -3546,6 +3331,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_43_DROS_O_043_720575941553516167 Solid {
         name "SEGMENT_43_DROS_O_043_720575941553516167"
         translation 0.00140 -0.00068 -0.00212
@@ -3562,13 +3349,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_44_DROS_O_044_720575941595193558 HingeJoint {
@@ -3584,6 +3364,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_44_DROS_O_044_720575941595193558 Solid {
         name "SEGMENT_44_DROS_O_044_720575941595193558"
         translation 0.00140 0.00020 -0.00230
@@ -3600,13 +3382,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_45_DROS_O_045_720575941638407199 HingeJoint {
@@ -3622,6 +3397,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_45_DROS_O_045_720575941638407199 Solid {
         name "SEGMENT_45_DROS_O_045_720575941638407199"
         translation 0.00140 0.00108 -0.00212
@@ -3638,13 +3415,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_46_DROS_O_046_720575941558861839 HingeJoint {
@@ -3660,6 +3430,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_46_DROS_O_046_720575941558861839 Solid {
         name "SEGMENT_46_DROS_O_046_720575941558861839"
         translation 0.00140 0.00183 -0.00163
@@ -3676,13 +3448,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
     DEF JOINT_47_DROS_O_047_720575941525308582 HingeJoint {
@@ -3698,6 +3463,8 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
           maxPosition 1.6
         }
       ]
+      # Channel-only output joint, as on the worm: no collision body or mass,
+      # so the 48 descending-output channels no longer load the thorax.
       endPoint DEF SEGMENT_47_DROS_O_047_720575941525308582 Solid {
         name "SEGMENT_47_DROS_O_047_720575941525308582"
         translation 0.00140 0.00232 -0.00088
@@ -3714,13 +3481,6 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
             }
           }
         ]
-        boundingObject Sphere {
-          radius 0.0004
-        }
-        physics Physics {
-          density -1
-          mass 0.00010
-        }
       }
     }
 
@@ -3752,7 +3512,9 @@ Solid { name "nm_ommatidium_1_31" translation 0.009216 0.001038 -0.004117 rotati
     }
     physics Physics {
       density -1
-      mass 0.0018
+      # 1.8 g thorax plus the 4.8 g the 48 output channels used to carry as
+      # separate spheres, so the total mass and the hover lift are unchanged.
+      mass 0.0066
       damping Damping { linear 0.08 angular 0.12 }
     }
   }
