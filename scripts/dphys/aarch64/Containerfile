@@ -1,20 +1,21 @@
 # SPDX-FileCopyrightText: masterkiga
 # SPDX-License-Identifier: MIT
-# Build environment for Webots R2025a on linux/aarch64 (no upstream binaries exist).
+# Build environment for Webots R2025a on linux/aarch64 (Cyberbotics ships no aarch64 binaries).
+# Everything comes from Ubuntu 24.04 packages: Qt 6.4.2, OIS 1.3, SVOX pico, assimp 5.3, OpenAL.
+# The same image runs the smoke tests (Xvfb, Mesa llvmpipe).
 FROM docker.io/library/ubuntu:24.04
-ENV DEBIAN_FRONTEND=noninteractive
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      git make g++ gcc python3 pkg-config cmake wget ca-certificates xz-utils bzip2 file \
-      qt6-base-dev qt6-base-dev-tools qt6-websockets-dev qt6-declarative-dev libqt6opengl6-dev \
-      qt6-l10n-tools qt6-qpa-plugins libqt6svg6 \
-      libassimp-dev libopenal-dev libfreetype-dev libglu1-mesa-dev libgl-dev libegl-dev \
-      libglm-dev libstb-dev libzip-dev libssh-dev libreadline-dev libssl-dev libx11-dev libxrandr-dev libxi-dev \
-      xvfb xauth libgl1-mesa-dri libglx-mesa0 libxkbcommon-x11-0 libxcb-cursor0 lsb-release \
-      && rm -rf /var/lib/apt/lists/*
-# OIS 1.4 (Webots links libOIS 1.4; distro ships 1.3) and SVOX pico (Webots needs internal headers).
-RUN git clone --depth 1 -b v1.5.1 https://github.com/wgois/OIS.git /tmp/ois && \
-    cmake -S /tmp/ois -B /tmp/ois/b -DCMAKE_INSTALL_PREFIX=/usr/local -DOIS_BUILD_DEMOS=OFF -DOIS_BUILD_SHARED_LIBS=ON && \
-    make -C /tmp/ois/b -j8 install && rm -rf /tmp/ois
-RUN git clone --depth 1 https://github.com/naggety/picotts.git /tmp/pico && \
-    mkdir -p /usr/local/include/libpico && cp /tmp/pico/pico/lib/*.h /usr/local/include/libpico/ && \
-    gcc -shared -fPIC -O2 -w -o /usr/local/lib/libpico.so /tmp/pico/pico/lib/*.c && rm -rf /tmp/pico && ldconfig
+      build-essential git lsb-release cmake swig pkg-config file ca-certificates \
+      python3 python3-dev wget curl zip unzip pbzip2 xz-utils bzip2 patchelf \
+      libglu1-mesa-dev libgl-dev libegl-dev libglib2.0-dev libfreetype-dev libxml2-dev \
+      libboost-dev libssh-gcrypt-dev libzip-dev libreadline-dev libopenal-dev zlib1g-dev \
+      libassimp-dev libois-dev libttspico-dev \
+      qt6-base-dev qt6-base-dev-tools qt6-websockets-dev libqt6opengl6-dev \
+      qt6-declarative-dev qt6-l10n-tools qt6-tools-dev-tools libqt6svg6 \
+      qt6-qpa-plugins libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
+      libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 \
+      libxcb-xkb1 libxcb-xinput0 libfreeimage3 \
+      xvfb xauth x11-utils mesa-utils libgl1-mesa-dri libglx-mesa0 \
+      procps psmisc \
+ && rm -rf /var/lib/apt/lists/*
