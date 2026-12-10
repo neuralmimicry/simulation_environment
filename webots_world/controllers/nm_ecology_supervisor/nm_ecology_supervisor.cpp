@@ -9,6 +9,7 @@
 #include "habitat_policy.hpp"
 #include "play_area_runtime.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -295,6 +296,13 @@ int main() {
   struct TrackedRobot {
     Field *translation;
     Mobility mobility;
+    Node *node;
+    std::string name;
+    double contact_sum;
+    double contact_max;
+    double height_sum;
+    double height_min;
+    double speed_max;
   };
   std::vector<TrackedRobot> tracked_robots;
   Node *root = supervisor.getRoot();
@@ -310,7 +318,8 @@ int main() {
         continue;
       Field *translation = node->getField("translation");
       if (translation)
-        tracked_robots.push_back({translation, mobility->second});
+        tracked_robots.push_back(
+            {translation, mobility->second, node, mobility->first, 0.0, 0.0, 0.0, 1e9, 0.0});
     }
   }
 
@@ -325,8 +334,44 @@ int main() {
             << "ms; state=" << (state_path.empty() ? "disabled" : state_path)
             << "; prior_elapsed=" << elapsed_before_start << "s\n";
 
+  // Pace profiling (feat/webots-fleet-pace only). NM_PACE_PROFILE=1 samples
+  // each robot's contact-point count, root height and root speed once per
+  // simulated second and prints them with every pace line.
+  // NM_PACE_QUIT_AFTER_WALL_S quits Webots cleanly after that much wall time,
+  // so --log-performance writes its file.
+  const bool pace_profile = std::getenv("NM_PACE_PROFILE") != nullptr;
+  const char *quit_env = std::getenv("NM_PACE_QUIT_AFTER_WALL_S");
+  const double quit_after_wall = quit_env ? std::atof(quit_env) : 0.0;
+  const auto run_start_wall = std::chrono::steady_clock::now();
+  const int profile_every_steps = std::max(1, 1000 / std::max(1, step_ms));
+  long long step_count = 0;
+  int profile_samples = 0;
+
   while (supervisor.step(step_ms) != -1) {
     const double t = elapsed_before_start + supervisor.getTime();
+    ++step_count;
+    if (pace_profile && step_count % profile_every_steps == 0) {
+      ++profile_samples;
+      for (auto &robot : tracked_robots) {
+        const double count = robot.node->getNumberOfContactPoints(true);
+        robot.contact_sum += count;
+        robot.contact_max = std::max(robot.contact_max, count);
+        const double height = robot.node->getPosition()[2];
+        robot.height_sum += height;
+        robot.height_min = std::min(robot.height_min, height);
+        const double *velocity = robot.node->getVelocity();
+        robot.speed_max = std::max(
+            robot.speed_max,
+            std::sqrt(velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2]));
+      }
+    }
+    if (quit_after_wall > 0.0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - run_start_wall).count() >=
+            quit_after_wall) {
+      std::cout << "[nm_pace] quitting after wall_seconds=" << quit_after_wall
+                << " sim_seconds=" << supervisor.getTime() << " steps=" << step_count << std::endl;
+      supervisor.simulationQuit(0);
+    }
     // All robots and ecology use this one world clock. Real-time mode targets
     // wall-clock pacing; network inference never owns or advances a private clock.
     // A complete day-night cycle takes twelve world-clock minutes and a seasonal
@@ -369,6 +414,12 @@ int main() {
     if (!state_file.empty() && save_wall >= next_save) {
       save_snapshot(supervisor, state_file);
       save_world_clock(clock_file, t);
+      if (pace_profile)
+        std::cout << "[nm_pace] world save wall_ms="
+                  << std::chrono::duration<double, std::milli>(
+                         std::chrono::steady_clock::now() - save_wall)
+                         .count()
+                  << std::endl;
       const double wall_seconds =
           std::chrono::duration<double>(save_wall - last_save_wall).count();
       const double world_seconds = t - last_save_world;
@@ -376,6 +427,22 @@ int main() {
       std::cout << "[nm_ecology] world clock pace sim_seconds=" << world_seconds
                 << " wall_seconds=" << wall_seconds << " ratio=" << pace << "x"
                 << std::endl;
+      if (pace_profile && profile_samples > 0) {
+        for (auto &robot : tracked_robots) {
+          std::cout << "[nm_pace] contacts robot=" << robot.name
+                    << " mean=" << robot.contact_sum / profile_samples
+                    << " peak=" << robot.contact_max
+                    << " height_mean=" << robot.height_sum / profile_samples
+                    << " height_min=" << robot.height_min << " speed_max=" << robot.speed_max
+                    << std::endl;
+          robot.contact_sum = 0.0;
+          robot.contact_max = 0.0;
+          robot.height_sum = 0.0;
+          robot.height_min = 1e9;
+          robot.speed_max = 0.0;
+        }
+        profile_samples = 0;
+      }
       last_save_wall = save_wall;
       last_save_world = t;
       next_save = std::chrono::steady_clock::now() + std::chrono::seconds(30);

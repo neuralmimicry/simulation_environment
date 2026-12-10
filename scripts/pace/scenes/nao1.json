@@ -1,0 +1,83 @@
+{
+ "api_base": "http://127.0.0.1:18765/api",
+ "activity_addr": "",
+ "access_token_file": "@TOKEN_FILE@",
+ "input_spike_threshold": 0.5,
+ "inference_interval_ms": 100,
+ "output_hold_ms": 1500,
+ "nao_motions_dir": "/usr/local/webots/projects/robots/softbank/nao/motions",
+ "robots": {
+  "AARNN_NETWORK_CELEGANS_01": {
+   "network_id": "",
+   "node_id": "",
+   "robot_profile": "celegans",
+   "sensor_regex": "^celegans_s_.*$",
+   "actuator_regex": "^celegans_o_.*$",
+   "expected_sensory": 24,
+   "expected_outputs": 96,
+   "sensory_encoder": "auto",
+   "motor_decoder": "auto",
+   "inference_interval_ms": 250
+  },
+  "AARNN_NETWORK_NAO_0": {
+   "network_id": "",
+   "node_id": "",
+   "robot_profile": "nao",
+   "sensor_regex": "^nao_s_[0-9]{2}_.*$",
+   "actuator_regex": "^nao_o_[0-9]{2}_.*$",
+   "expected_sensory": 32,
+   "expected_outputs": 16,
+   "sensory_encoder": "nao_senses_v1",
+   "motor_decoder": "nao_descending_v1",
+   "inference_interval_ms": 250
+  },
+  "AARNN_NETWORK_SHARED_SNN": {
+   "network_id": "neuralmimicry-shared-snn",
+   "node_id": "",
+   "robot_profile": "nao",
+   "sensor_regex": "^nao_s_[0-9]{2}_.*$",
+   "actuator_regex": "^nao_o_[0-9]{2}_.*$",
+   "expected_sensory": 32,
+   "expected_outputs": 16,
+   "sensory_encoder": "nao_senses_v1",
+   "motor_decoder": "nao_descending_v1",
+   "inference_interval_ms": 0
+  },
+  "AARNN_SLOT_06": {
+   "network_id": "",
+   "node_id": "",
+   "robot_profile": "drosophila_banc",
+   "sensor_regex": "^dros_s_[0-9]{2}_.*$",
+   "actuator_regex": "^dros_o_[0-9]{3}_.*$",
+   "expected_sensory": 418,
+   "expected_outputs": 48,
+   "sensory_encoder": "auto",
+   "motor_decoder": "auto",
+   "inference_interval_ms": 250
+  },
+  "AARNN_SLOT_07": {
+   "network_id": "",
+   "node_id": "",
+   "robot_profile": "zebrafish",
+   "sensor_regex": "^zebrafish_s_.*$",
+   "actuator_regex": "^zebrafish_o_.*$",
+   "expected_sensory": 32,
+   "expected_outputs": 32,
+   "sensory_encoder": "auto",
+   "motor_decoder": "auto",
+   "inference_interval_ms": 250
+  },
+  "AARNN_SLOT_09": {
+   "network_id": "",
+   "node_id": "",
+   "robot_profile": "drosophila_fafb",
+   "sensor_regex": "^dros_s_[0-9]{2}_.*$",
+   "actuator_regex": "^dros_o_[0-9]{3}_.*$",
+   "expected_sensory": 418,
+   "expected_outputs": 48,
+   "sensory_encoder": "auto",
+   "motor_decoder": "auto",
+   "inference_interval_ms": 250
+  }
+ }
+}
