@@ -8,7 +8,9 @@
 # to the NAO play-area props), NM_DPHYS_TRACE_DIR (per-worker flushed trace),
 # NM_DPHYS_STATE_DIR (per-worker ownership file read by the ecology supervisor),
 # NM_DPHYS_WORLD_HOST_WORKER (the worker that runs world-wide props, default
-# w0), NM_DPHYS_FLEET_CONFIG (fleet.json for nm_api_robot_controller).
+# w0), NM_DPHYS_FLEET_CONFIG (fleet.json for nm_api_robot_controller),
+# NM_DPHYS_PTRACER_LIB (debug/ptracer_any.c, built) with NM_DPHYS_GDB (a gdb)
+# for a backtrace of a hung Webots before the agent fences it.
 set -eu
 wid=$1 wport=$2 world=$3 mode=$4
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -25,6 +27,16 @@ fi
 if [ "$wid" = "${NM_DPHYS_WORLD_HOST_WORKER:-w0}" ]; then export NM_DPHYS_WORLD_HOST=1; else export NM_DPHYS_WORLD_HOST=0; fi
 if [ -n "${NM_DPHYS_FLEET_CONFIG:-}" ]; then export NM_WEBOTS_FLEET_CONFIG="$NM_DPHYS_FLEET_CONFIG"; fi
 export NM_DPHYS_PROP_DEFS="${NM_DPHYS_PROP_DEFS:-NM_PLAY_BALL_RED,NM_PLAY_BALL_YELLOW,NM_PLAY_BALL_BLUE,NM_PLAY_BLOCK_WHITE,NM_PLAY_BLOCK_TALL,NM_PLAY_CRATE,NM_PLAY_SKITTLE,NM_PLAY_ROLLER,NM_PLAY_GATE,NM_PLAY_NPC}"
+# Clean controller exits before a handoff: the agent and the controllers
+# exchange request and acknowledgement files here (one directory per worker).
+if [ -n "${NM_DPHYS_STATE_DIR:-}" ]; then
+  export NM_DPHYS_CTL_DIR="${NM_DPHYS_CTL_DIR:-$NM_DPHYS_STATE_DIR/$wid.ctl}"
+else
+  export NM_DPHYS_CTL_DIR="${NM_DPHYS_CTL_DIR:-${TMPDIR:-/tmp}/nm_dphys_ctl_${wid}_$$}"
+fi
+mkdir -p "$NM_DPHYS_CTL_DIR"
+# Hang diagnosis (test runs): let the agent's debugger attach to Webots.
+if [ -n "${NM_DPHYS_PTRACER_LIB:-}" ]; then export LD_PRELOAD="$NM_DPHYS_PTRACER_LIB${LD_PRELOAD:+:$LD_PRELOAD}"; fi
 webots_home="${WEBOTS_HOME:-/usr/local/webots}"
 exec xvfb-run -a -s '-screen 0 640x480x24 +extension GLX +render -noreset' \
   "$webots_home/webots" --batch --stdout --stderr --mode="$mode" --no-rendering --minimize \

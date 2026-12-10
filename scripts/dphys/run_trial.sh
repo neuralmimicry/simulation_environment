@@ -24,8 +24,31 @@ for spec in "$@"; do
   pids+=($!)
 done
 echo "coordinator $cpid workers ${pids[*]}"
-# Optional failure test: KILL_AT=INDEX:SECONDS kills that worker (SIGKILL) mid-run.
-if [ -n "${KILL_AT:-}" ]; then
+# Optional failure tests:
+# KILL_AT=INDEX:SECONDS kills that worker (SIGKILL) mid-run.
+# STOP_AT=INDEX:SECONDS:webots|group:CONT_SECONDS freezes that worker with
+# SIGSTOP (only its Webots, as a hang inside Webots, or its whole process
+# group, as a frozen host), then resumes it with SIGCONT after CONT_SECONDS,
+# as a host that comes back would. Fencing must have stopped it by then.
+if [ -n "${STOP_AT:-}" ]; then
+  IFS=: read -r sidx sat swhat scont <<< "$STOP_AT"
+  sleep "$sat"
+  g=${pids[$sidx]} wb=""
+  wb=$(ps -o pid=,comm= -s "$g" | awk '$2=="webots-bin"{print $1}')
+  if [ "$swhat" = webots ]; then
+    echo "$(date +%s.%N) SIGSTOP webots-bin $wb (worker index $sidx)" | tee -a "$out/fault.log"
+    kill -STOP $wb
+  else
+    echo "$(date +%s.%N) SIGSTOP session $g, webots-bin $wb (worker index $sidx)" | tee -a "$out/fault.log"
+    kill -STOP -- "-$g"
+  fi
+  sleep "$scont"
+  echo "$(date +%s.%N) before SIGCONT: $(ps -o pid=,stat=,comm= -s "$g" | tr -s ' ' | tr '\n' ';')" | tee -a "$out/fault.log"
+  kill -CONT -- "-$g" 2>/dev/null; [ -n "$wb" ] && kill -CONT "$wb" 2>/dev/null
+  sleep 5
+  echo "$(date +%s.%N) 5 s after SIGCONT: $(ps -o pid=,stat=,comm= -s "$g" | tr -s ' ' | tr '\n' ';')" | tee -a "$out/fault.log"
+  sleep "$((dur - sat - scont - 5))"
+elif [ -n "${KILL_AT:-}" ]; then
   IFS=: read -r kidx kat <<< "$KILL_AT"
   sleep "$kat"; echo "killing worker index $kidx"; kill -KILL -- "-${pids[$kidx]}"
   sleep "$((dur - kat))"

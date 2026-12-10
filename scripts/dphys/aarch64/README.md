@@ -13,8 +13,10 @@ podman run --rm --network host -e JOBS=12 -v "$PWD":/w localhost/nm-webots-build
 Run it through Slurm with a memory cap (`sbatch -c 12 --mem=12G`). `build.sh`
 is incremental: the source tree stays on the host volume.
 
-Status (9 December 2026): ODE (with Webots' multi-threaded extension), glad
-and wren build; the Webots core build is past the Qt include-path fix and
-stopped at a missing `stb_image.h` (the `src/stb` submodule is not in a
-shallow clone; `build.sh` now uses libstb-dev). See
-`docs/distributed-physics.md`.
+Status (10 December 2026): ODE (with Webots' multi-threaded extension),
+glad, wren, the Webots core (`bin/webots-bin`) and the C, C++ and Python
+controller libraries build; `stb` comes from libstb-dev and Qt's plugins
+from the distribution. The stock Python sample world runs headless in fast
+mode with its controllers. The Qt tools under `resources/` do not build
+(not needed by headless workers); the distributed-physics world has not
+been run yet. See `docs/distributed-physics.md`.

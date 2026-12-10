@@ -54,8 +54,12 @@ short:
   rest of the world stepping: none of the 14 handoffs in bench `hb5_swap`
   held the world, against 0.1-2.6 s each under v1, at the cost of a
   temporary clock skew of up to 0.5 s and about 20 % pace for the replicas.
-  Webots sometimes hangs when the worm's controller is stopped for a
-  handoff (3 of 13 times); the cause is open;
+  Teleporting the many-jointed worm could hang ODE's LCP solver; the worm
+  is now handed over by export and import, 27 of 27 without a hang;
+- a worker declared dead is fenced (killed, or it kills itself when its
+  lease runs out) before its bodies are recreated, so no body runs twice;
+- four workers on two hosts ran at 0.75x real time with the fleet
+  assumptions (a) and (d), no slower than four workers on one host;
 - a real `nm_api_robot_controller` on a NAO restarts on its new owner after
   a handoff and keeps feeding the same AARNN network (tested against a
   private engine), and the ecology supervisor acts only on the bodies its
@@ -512,8 +516,9 @@ shared memory.
 
 | Failure | Effect | Handling |
 |---|---|---|
-| A worker dies or hangs | Its entities stop updating | The coordinator marks it dead after 3 s, drops it from the clock window, and re-adopts its entities on the least-loaded live workers from the last checkpoint (every 1 s) |
-| The coordinator dies | No handoffs, no gates | Workers release their gates after 2 s and run free; entities stay where they are; the merged view keeps streaming. On restart, workers reconnect and the coordinator rebuilds ownership from their reports |
+| A worker dies or hangs | Its entities stop updating | The coordinator marks it dead after 3 s and drops it from the clock window. It fences the worker first (SIGKILL of its process group and Webots, locally or over ssh, confirmed through `/proc`), then re-adopts its entities on the least-loaded live workers from the last checkpoint (every 1 s) |
+| A worker is cut off but keeps running (stall that resumes, partition) | Its bodies could exist twice | Lease: a worker that hears nothing from the coordinator for 2.5 s (29.5 s while busy) kills its own Webots and exits, before the coordinator's 3 s limit; the coordinator refuses its re-hello and logs any state it still sends (`zombie_state`, `duplicate_body`). See [Fencing dead workers](#fencing-dead-workers) |
+| The coordinator dies | No handoffs, no gates | With fencing on (the default), every worker's lease expires after 2.5 s and the workers stop, so no worker runs on without the coordinator's ownership (by design; not yet tested by killing a coordinator). systemd restarts the coordinator and the workers, which rebuild from the last checkpoints. With `--no-fence`, workers release their gates after 2 s and run free, and the coordinator rebuilds ownership from their reports on restart |
 | The merger dies | The viewer loses the stream | No effect on physics; systemd restarts it; viewers reconnect |
 | A handoff fails mid-way (export or import error, either worker dies) | The entity is in neither worker, or in one | Aborted handoffs release the holds; the exported string is kept as a checkpoint and re-adopted |
 | Split brain (two workers report the same entity) | The merger would show two | The merger keeps one owner per entity and logs it; the coordinator is the only writer of ownership |
@@ -956,10 +961,10 @@ What this shows:
   `activity_snapshot=available`, so the controller kept receiving
   activity from the brain. Step indices come from the shared world clock,
   so they rise across owners without a reset.
-- **Motor outputs were not exercised.** The 259-neuron test brain emitted
-  no output spikes in this run, so no `motor outputs applied` line could
-  appear on either owner. Output decoding after a handoff remains to be
-  shown with a brain that drives the NAO.
+- **Motor outputs were not exercised here.** The 259-neuron test brain
+  emitted no output spikes in this run, so no `motor outputs applied` line
+  could appear on either owner. Step 3 shows them with a driven test brain;
+  see [Motor output after a hand-over](#motor-output-after-a-hand-over).
 - **No double producer.** The robot's controller starts only on its owner,
   at start-up and after every handoff.
 - The NAO fell twice under the scripted drive; its controller reset it
@@ -988,6 +993,233 @@ Earlier runs found the problems fixed since:
   renamed it `AARNN_NETWORK_NAO_0(1)` and the controller found no binding.
   An adopt now removes the replica first.
 
+### Step 3 (10 December): worm hang, fencing, motor output, pace across hosts
+
+All runs were on sm01 through Slurm (plus one capped laptop worker for the
+cross-host pace run), two Webots R2025a workers unless stated, against the
+test world and nothing in production.
+
+#### Worm hand-over hang: cause and fix
+
+**Clean controller exit.** A body's controller is now stopped from inside
+before the hand-over changes anything:
+- the agent writes a token to `NM_DPHYS_CTL_DIR/<robot name>.exit`
+  (atomically). `launch_worker.sh` gives each worker its own directory;
+- the controller polls that file at the top of its loop, writes the token
+  back to `<robot name>.exit_ack` and returns from `main`. Both
+  `nm_api_robot_controller` (C++) and the load stand-in (`nm_dphys_load`)
+  do this;
+- the agent waits for the acknowledgement, steps once more and only then
+  parks, swaps or exports the body. Without an acknowledgement within
+  `NM_DPHYS_EXIT_TIMEOUT_S` (5 s) it falls back to setting the controller
+  field to `<none>`;
+- the first attempt used the robot's `customData` as the channel; the worm
+  PROTO keeps `customData` internal, so the request never arrived.
+
+In trial `wp3` all 7 worm releases were acknowledged, after 1-2 steps,
+208-460 ms of wall time.
+
+**The hang was not the controller stop.** With the clean exit in place the
+worm still hung a worker. The trials patrolled the worm across the
+`centre`/`orchard_s` boundary (two workers, swap hand-over, realtime):
+
+| Trial | Change under test | Worm hand-overs completed | Hangs |
+|---|---|---:|---:|
+| `wp` | clean exit | 0 | 1 (destination, swap into place) |
+| `wp2` | + state taken after the exit, velocities capped (5 m/s, 60 rad/s), non-finite joints skipped | 0 | 1 (source, parking) |
+| `wp3` | + park at the body's own height (no drop into the garage) | 6 | 1 (source, parking) |
+| `wp1` | control: one worker, same patrol, no hand-overs, 390 s | - | 0 |
+
+A backtrace of each hung Webots (gdb attached by the agent before it fenced
+itself, see below) shows the same main thread every time:
+
+```
+#0 _dSolveL1T            libode.so
+#1 dLCP::solve1           libode.so
+#2 dSolveLCP              libode.so
+#4 dxProcessIslands       libode.so
+#5 dWorldStep             libode.so
+#7 WbSimulationCluster::step()
+#8 WbSimulationWorld::step()
+```
+
+The step never returned: ODE's LCP solver was working on an island in the
+step after the worm was teleported (into the garage or out of it). The LCP
+is also where Webots spends most of its time, so a single sample is not a
+proof of an endless loop; what is certain is that the step did not finish
+within the 30 s busy limit and that only teleported worms did this. The
+worm PROTO is a long chain of small bodies with many joints; moving it as a
+rigid whole between steps evidently leaves it in a state the LCP cannot
+solve. Removing the node and importing it again (hold and async hand-over)
+never hung, 0 of 6.
+
+**Fix.** The worm is no longer swapped. The coordinator option
+`--import-handoff` (a regular expression, default `CELEGANS`) marks bodies
+that are always handed over by export and import, whatever the hand-over
+mode: the source stops the controller cleanly, exports and removes the
+node, and the destination imports it at the same sim time. No replica is
+pre-built for such a body. Other bodies keep the swap.
+
+Trial `wp4` repeated the `wp3` patrol for 520 s (two workers, swap mode for
+everything else, realtime, gdb armed):
+
+| | `wp4` |
+|---|---|
+| Worm hand-overs (export and import) | 27, from 56 s to 495 s of wall time |
+| Hangs, workers declared dead, aborted hand-overs | 0, 0, 0 |
+| Clean controller exits acknowledged | 27 of 27, each after 2 steps, at most 485 ms |
+| World holds | 0 |
+| Wall time per hand-over (median, max) | 3.6 s, 4.1 s; the import itself 1.9 s, 2.2 s |
+| Sim time the worm is absent (export to import) | 128-576 ms |
+| Position change across a hand-over | at most 0.7 mm |
+
+The cost of the fix is that the worm is out of the world for up to about
+half a second of sim time per hand-over (it resumes where it was exported)
+and that the destination is busy for about 2.3 s importing it, against a
+few milliseconds for a swap. With one hand-over every 16 s in this patrol
+that is acceptable; a worm that sat on a boundary would need wider
+hysteresis.
+
+#### Fencing dead workers
+
+A worker declared dead could keep running (a stalled process that resumes,
+a network partition) and then simulate the same bodies as their
+re-adopted copies. It is now stopped before any of its bodies are
+recreated, by two independent mechanisms:
+
+- **Lease (the worker fences itself).** The coordinator sends each worker
+  a lease every 0.5 s with the dead limits. The agent's watchdog thread
+  measures the time since the last coordinator message; when it exceeds
+  the limit minus a 0.5 s margin (2.5 s, or 29.5 s while the worker reports
+  itself busy importing), the agent tells the coordinator it is fencing,
+  optionally dumps a gdb backtrace of Webots (`NM_DPHYS_GDB`), SIGKILLs
+  its Webots process and exits. So a worker cut off from the coordinator
+  stops before the coordinator's 3 s dead limit.
+- **Kill (the coordinator fences it).** Before recovering a dead worker's
+  bodies the coordinator kills it: the worker's process group and Webots
+  PID (sent in its hello) locally, or over ssh on another host, then checks
+  `/proc` until the process is gone or a zombie. If it cannot confirm the
+  kill, it waits out the lease plus 1 s, by which time the worker has
+  fenced itself. When the worker said it is fencing itself (gdb can take
+  a while), the coordinator waits for that, up to 130 s.
+- A dead worker that reconnects is refused (`fenced`). Any state report
+  for a body from a worker that no longer owns it is logged as
+  `zombie_state`, and a body reported by two workers as `duplicate_body`.
+- `--no-fence` turns both off, for the control trial.
+
+Kill test: the whole session of worker w1 (Xvfb, Webots, controllers) was
+SIGSTOPped at 60 s and SIGCONTed 20 s later, with NAO 0, a fly, the rover,
+the gate and a toy on w1:
+
+| Trial | Declared dead | Fence | Recovery on w0 | After SIGCONT | `zombie_state` / `duplicate_body` |
+|---|---|---|---|---|---:|
+| `fk` (fencing on) | 2.8 s after the stop | SIGKILL, confirmed in 3.7 ms | 18 ms after the fence | nothing left to resume | 0 / 0 |
+| `fk_nofence` (control) | 2.8 s after the stop | none | at once | old w1 ran on for 50 s (sim 5.57 → 16.70 s) | 349 / 349 |
+| `fw` (fencing on, only `webots-bin` stopped) | 2.6 s, by the worker itself | lease expired after 2.6 s: gdb backtrace, then SIGKILL, confirmed in 807 ms | 1 ms after | nothing left to resume | 0 / 0 |
+
+In the control, NAO 0, the fly, the gate, the rover and a toy existed twice
+for 50 s, each simulated by both workers. With fencing on, no body ever
+existed twice. A worker whose link drops is fenced the same way (the
+`disconnected` fences at the end of every run).
+
+One risk remains: in `wp3` the second worker fenced itself after 3.7 s
+without a coordinator message while it was importing recovered bodies,
+which it did not report as busy. The busy flag must cover recovery imports
+as well, or the lease margin must grow with the work queued.
+
+#### Motor output after a hand-over
+
+Two things stood in the way after step 2, and both are fixed:
+
+- **NAO 0 never changed worker.** In `ctl6` and `ctl7` it crossed the
+  `room_w`/`room_e` boundary many times but stayed on w1: the toys and the
+  rover near it formed an interaction group with it, and a group stayed on
+  the worker that already held most of it, whatever cell it stood in. A
+  group now follows its robots: when every robot in the group stands inside
+  cells of one live worker (past the 0.25 m margin), the whole group moves
+  there; otherwise the majority rule applies as before.
+- **The test brain emitted no output spikes.** The untrained test network
+  fires in its hidden layers but not in its output layer, also when wired
+  as a reflex arc. `start_engine.sh` now has two test-only options:
+  `DPHYS_TEST_TONIC=<current>` adds a tonic current to every cell type (a
+  pacemaker that makes the network fire, output cells included), and
+  `DPHYS_TEST_NO_GROWTH=1` turns neurogenesis and layer splitting off. With
+  growth on (`ctl9`) the driven network grew, split its layers, its output
+  source moved from layer 1 to layer 3, and `/api/activity` then answered
+  503 "no available active worker owns output-source layer 3" for the rest
+  of the run. That is an `aarnn_rust` finding (the output stage is not
+  re-assigned after a layer split in distributed mode), not a physics one.
+
+Trials, two workers on sm01, realtime (about 0.13x because the worm trial
+ran on the same host), NAO 0 patrolling across the boundary from 75 s to
+320 s of wall time with the toys around it:
+
+| Trial | Brain | NAO 0 hand-overs (all in a group with toys) | Clean exits acknowledged | Output spikes reaching the motors |
+|---|---|---:|---|---|
+| `ctl8` | reflex wiring, growth on | 4 (w1 → w0 → w1 → w0 → w1) | 4 of 4, 175-254 ms | none: no output spikes |
+| `ctl9` | + tonic 12 | 4 | 4 of 4, 202-304 ms | none: output stage lost after a layer split (503) |
+| `ctl10` | + tonic 12, growth off | 3 (w1 → w0 → w1 → w0) | 3 of 3, 177-256 ms | yes, on every owner after every hand-over |
+
+In `ctl10`, after each of the four controller starts (w1 at start, then w0,
+w1 and w0 after the hand-overs), the controller:
+- connected again to the same network with the same 32/16 binding;
+- received output spikes from the brain in its first admitted frame and
+  on, up to 27 per frame (`output_spikes=16 mapped_actuators=16` in the
+  first frame on w1);
+- logged `motor outputs applied ... active_commands=16` with 2-3 joints
+  under brain command within a second of starting, and every 2 s after
+  that until the next hand-over (70 such lines on w0, 72 on w1).
+
+So decoded motor commands follow the NAO from worker to worker, and the
+first ones arrive within about a second of each hand-over. Joint angles
+were not logged, so the evidence for motion is the commanded motor set,
+not measured joint motion. The NAO's own body layer also ran on each owner:
+it detected falls and righted the robot where it lay, as before.
+
+#### Pace across hosts
+
+The qc pool could not be used for this: the proof agent's `mn-*` timing
+runs held qc00 and qc04 for the whole window, and there is no aarch64
+Webots yet (see [aarch64](#aarch64-qc00-qc05)). The second host was
+therefore the x86 laptop `cortex`, with one worker capped at 8 GB
+(`systemd-run --user --scope -p MemoryMax=8G`), on the same LAN as sm01.
+
+All runs used fleet assumptions (a) and (d): the fly PROTOs from the
+fleet-pace prototype (output channels without mass or collision; fly
+physics 17.7 → 1.3 ms per step) in a trial copy of the tree, and range
+sensors every 32 ms (`NM_DPHYS_LOAD_RANGE_MS=32`). Fast mode, the six-robot
+fleet plus ten props, the 8 ms step, no hand-overs during the measurement,
+world pace averaged over 5 s reports after a 35 s warm-up:
+
+| Run | Workers | Bodies per worker | World pace (mean ± sd, n) |
+|---|---|---|---|
+| `s1ad` | 1 on sm01 | 16 | 0.338 ± 0.023 (19) |
+| `s3ad` | 3 on sm01 | both NAOs, worm, fish and props / fly / fly | 0.465 ± 0.017 (19) |
+| `s4ad` | 4 on sm01 | shared NAO, worm, 7 props / NAO 0, fish, 3 props / fly / fly | 0.686 ± 0.034 (19) |
+| `x4ad` | 3 on sm01 + 1 on `cortex` | as `s4ad`, one fly on `cortex` | 0.752 ± 0.030 (21, after the remote worker caught up) |
+
+For comparison, without (a) and (d) the same fleet ran at 0.142x on one
+worker, 0.251x on two and 0.387x on three (see
+[Pace against the number of workers](#pace-against-the-number-of-workers-six-robot-fleet)).
+
+What this shows:
+- **Crossing hosts costs nothing measurable.** Moving one of four workers
+  to another host did not slow the world; it ran 10 % faster than four
+  workers on sm01 (0.752 against 0.686), presumably from less contention
+  on sm01. The clock window held: no worker was reported lagging after the
+  catch-up.
+- **A late worker joins cleanly.** The remote worker started 18 s after the
+  others. The world clock (the slowest worker) fell back to its time, it
+  ran at 2.1-2.2x to catch up, and the world was at the common pace 10-15 s
+  later.
+- **With (a) and (d), four workers reach 0.69-0.75x of real time.** Going
+  from three workers to four is the step that splits the two NAOs, and it
+  gives the largest gain (0.465 → 0.686).
+- At the end of `x4ad` the sm01 workers were stopped first; the
+  coordinator fenced them and recovered all their bodies on the remote
+  worker within 70 ms of the disconnect. That is an end-of-run artefact,
+  but it is also an unplanned cross-host recovery of 15 bodies.
+
 ### What works and what does not
 
 **Works (measured):**
@@ -1011,28 +1243,27 @@ Earlier runs found the problems fixed since:
   [Handoff protocols compared](#handoff-protocols-compared-10-december).
 - **Real controllers and the ecology.** See
   [Real controllers through handoffs](#real-controllers-through-handoffs).
+- **Clean controller exit.** Controllers stop on request before a
+  hand-over, acknowledged within 1-2 steps (27 of 27 worm exits, 8 of 8
+  NAO exits).
+- **Fencing.** A dead worker is killed or kills itself before its bodies
+  are recreated; in the kill test no body existed twice, against 349
+  duplicate reports without fencing. See
+  [Fencing dead workers](#fencing-dead-workers).
+- **Pace across hosts.** Four workers over two hosts ran as fast as four on
+  one host (0.752x against 0.686x with (a) and (d)).
 
 **Does not work yet, or is untested:**
-- **Webots sometimes hangs when the worm's controller is stopped.** A
-  worker stopped stepping for good four times:
-  - three times (`ctl`, `ctl3`, `hb6_swap`) in the step after the agent set
-    the worm's controller field to `<none>` to release it. `hb6_swap` ran
-    neither the ecology supervisor nor a NAO controller, so they are not
-    the cause. That is 3 of the 13 swap-mode worm releases in all runs.
-    None of the 6 worm releases in hold or async mode hung; those remove
-    the node rather than change its controller field. None of the other
-    78 swap-mode releases hung;
-  - once (`hb5_swap`) a few seconds after it removed a parked fly replica.
-
-  Each time, the coordinator declared the worker dead and recovered its
-  bodies on the other worker. The cause in Webots is not yet known.
-  Replicas are now kept rather than removed. Next steps:
-  - stop the controller from inside: the controller exits on a request
-    before the field changes;
-  - or attach a debugger to the next hung worker.
-
-  A worker declared dead but still running is not fenced, so its bodies
-  can exist twice until it is stopped.
+- **The worm cannot be teleported.** Parking or swapping the worm hung ODE's
+  LCP solver in 3 of 13 swap releases before step 3, and in 3 of 3 patrol
+  trials after the controller-stop fix. It is now handed over by export
+  and import only (27 of 27 without a hang), which takes it out of the world
+  for up to about 0.6 s of sim time per hand-over. Other articulated bodies
+  with many small links may need the same treatment; the swap is proven
+  only for the NAOs, the flies, the fish and the props.
+- **A recovering worker can fence itself by mistake.** A worker busy
+  importing recovered bodies does not yet report itself busy, and once
+  went 3.7 s without a coordinator message and fenced itself (`wp3`).
 - **One segfault in a swap.** In `hb2`, a worker crashed in the step that
   moved a fly replica into place and started its controller. Since then
   the controller starts one step later. No crash has followed.
@@ -1043,9 +1274,9 @@ Earlier runs found the problems fixed since:
   above, are the remedy.
 - **No aarch64 Webots yet.** The qc pool is not usable until the aarch64
   build passes.
-- **Pace across hosts is untested.** It was not measured with more than one
-  worker per host on several hosts. The functional cross-host run was not
-  a scaling layout.
+- **Pace across hosts was measured on one extra x86 host only** (the
+  laptop, one capped worker), not on the qc pool; see
+  [Pace across hosts](#pace-across-hosts).
 - **Ghost-removal crash.** It is worked around by parking ghosts, but not
   fixed in Webots.
 
@@ -1064,8 +1295,11 @@ Results on qc00, 9 December:
 | ODE, including Webots' `ode_MT` | Builds |
 | glad | Builds |
 | wren (renderer) | Builds, once `libglm-dev` is installed |
-| Webots core | Compiles once the Qt include root is added (`<QtCore/QObject>`); next stop is `stb_image.h`, because `src/stb` is a submodule that a shallow clone lacks (`build.sh` now takes it from `libstb-dev`) |
-| Run a world, controllers, W3D | Not reached |
+| Webots core | Builds and links (`bin/webots-bin`, ELF aarch64), 10 December, once the Qt include root is added and `stb` comes from `libstb-dev` (the `src/stb` submodule is not in a shallow clone) |
+| Controller libraries (C, C++, Python) | Build, once `src/stb` is filled from `libstb-dev` as well |
+| `resources/` Qt tools (motion editor, robot windows) | Fail on Qt include paths; not needed by headless workers |
+| Run a world | Works: the stock `projects/languages/python/worlds/example.wbt` ran headless in fast mode for 45 s (Xvfb, llvmpipe), and its Python `driver` and `slave` controllers started and printed, once `lib/webots/qt/plugins` points at the distribution's Qt plugins |
+| The distributed-physics world, pace, W3D | Not run yet |
 
 The build was stopped when timing-sensitive experiments started on qc00 and
 qc04. `scripts/dphys/aarch64/slurm_job.sh` resumes it as a low-priority
@@ -1076,7 +1310,10 @@ without load.
 
 That is what happened at 02:00 UTC on 10 December. Job 5040 started, found
 `mn-orch` (5062) and `mn-w1` (5063) running on qc00, resubmitted itself as
-job 5064 to run after them, and exited. The build itself has not run yet.
+job 5064 to run after them, and exited. The build ran in the gaps between
+`mn-*` runs (the yield is per node, so `mn-*` work on qc04 does not stop it
+on qc00) and reached a running Webots on 10 December (jobs 5104, 5109 and
+the smoke job 5111).
 
 The remaining risks:
 - further Qt 6.4 versus 6.5 API differences in the core;
@@ -1125,8 +1362,9 @@ the balancer can use it.
      NAO or returning a lost toy, go to the owner through the coordinator;
    - the pad effects (button, dock) read contacts on bodies owned
      elsewhere from the coordinator;
-   - find and fix the controller-stop hang seen with it (see
-     [What works and what does not](#what-works-and-what-does-not)).
+   - the controller-stop hang is resolved: controllers exit on request, and
+     the worm, whose teleport hung ODE, is handed over by export and import
+     (see [Worm hand-over hang](#worm-hand-over-hang-cause-and-fix)).
 4. **Ansible.**
    - Add a `webots_physics_worker` role: a systemd template
      `nm-webots-physics@.service` with one instance per worker, its port and
@@ -1144,7 +1382,10 @@ the balancer can use it.
    - make replicas cheap: physics off while parked, or exact kinematic
      ghosts (Webots change 1), so that a handoff is a flag flip with no
      replica at all;
-   - fence a worker declared dead that is still running.
+   - fencing a worker declared dead is done (lease plus kill, see
+     [Fencing dead workers](#fencing-dead-workers)); the busy flag must also
+     cover recovery imports, so a worker importing recovered bodies is not
+     fenced by mistake.
 
    Recovery after a worker loss should also spread its imports over the
    live workers rather than one.

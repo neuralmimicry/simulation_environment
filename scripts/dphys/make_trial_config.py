@@ -42,6 +42,10 @@ LAYOUTS = {
            "room_w": "w1"},
     3: {"room_e": "w0", "room_w": "w0", "centre": "w0", "stream": "w0",
         "orchard_n": "w1", "orchard_s": "w2"},
+    # Layout 3 with the stream (fish) on a fourth worker, for moving one
+    # worker to another host with the rest unchanged.
+    "x4": {"room_e": "w0", "room_w": "w0", "centre": "w0", "orchard_n": "w1", "orchard_s": "w2",
+           "stream": "w3"},
     4: {"room_e": "w0", "centre": "w0", "room_w": "w1", "stream": "w1",
         "orchard_n": "w2", "orchard_s": "w3"},
 }
@@ -79,6 +83,8 @@ def main():
                     help="NAME:start_s:stop_s:vx:vy (test drives, wall seconds)")
     ap.add_argument("--seek", action="append", default=[],
                     help="NAME:start_s:stop_s:TARGET:speed (drive NAME towards TARGET, m/s of sim time)")
+    ap.add_argument("--patrol", action="append", default=[],
+                    help="NAME:start_s:stop_s:AXIS:lo:hi:speed (move to and fro along x or y)")
     args = ap.parse_args()
     layout = LAYOUTS[int(args.layout) if args.layout.isdigit() else args.layout]
     pos = positions(args.world)
@@ -94,8 +100,12 @@ def main():
     for d in args.seek:
         name, a, b, target, speed = d.split(":")
         seeks[name] = [float(a), float(b), target, float(speed)]
+    patrols = {}
+    for d in args.patrol:
+        name, a, b, axis, lo, hi, speed = d.split(":")
+        patrols[name] = [float(a), float(b), {"x": 0, "y": 1}[axis], float(lo), float(hi), float(speed)]
     cfg = {"cells": CELLS, "cell_worker": layout, "initial_owner": owner, "drives": drives,
-           "seeks": seeks,
+           "seeks": seeks, "patrols": patrols,
            "start_pos": pos}
     json.dump(cfg, open(args.out, "w"), indent=1)
     by = {}
