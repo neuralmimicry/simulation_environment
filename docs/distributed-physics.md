@@ -1072,7 +1072,13 @@ qc04. `scripts/dphys/aarch64/slurm_job.sh` resumes it as a low-priority
 Slurm job (`--nice=10000`, `--begin=02:00`, after the running `mn-*` jobs).
 The job carries its own `build.sh` and `Containerfile`. If any `mn-*` job
 is running when it starts, it resubmits itself behind those jobs and exits
-without load. The remaining risks:
+without load.
+
+That is what happened at 02:00 UTC on 10 December. Job 5040 started, found
+`mn-orch` (5062) and `mn-w1` (5063) running on qc00, resubmitted itself as
+job 5064 to run after them, and exited. The build itself has not run yet.
+
+The remaining risks:
 - further Qt 6.4 versus 6.5 API differences in the core;
 - the 64k-page kernels on the qc nodes;
 - llvmpipe start-up cost, although workers never render.
