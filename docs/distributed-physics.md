@@ -1244,7 +1244,7 @@ What this shows:
 - **Real controllers and the ecology.** See
   [Real controllers through handoffs](#real-controllers-through-handoffs).
 - **Clean controller exit.** Controllers stop on request before a
-  hand-over, acknowledged within 1-2 steps (27 of 27 worm exits, 8 of 8
+  hand-over, acknowledged within 1-2 steps (27 of 27 worm exits, 11 of 11
   NAO exits).
 - **Fencing.** A dead worker is killed or kills itself before its bodies
   are recreated; in the kill test no body existed twice, against 349
