@@ -176,6 +176,10 @@ class Merger:
         self.shown = {}  # entity -> canonical root id viewers have
         self.root_parent = "0"
         self.pending_reconcile = set()
+        # Ownership from the coordinator (entity -> source index). A state
+        # handoff onto a pre-built replica adds or deletes no node, so the
+        # stream alone cannot tell which copy is live.
+        self.coord_owner = {}
         self.last_time = 0.0
         self.t0 = time.monotonic()
 
@@ -191,13 +195,20 @@ class Merger:
         """
         cur = self.owner.get(name)
         holders = [s for s in self.sources if name in s.entities]
-        if cur in holders and len(holders) == 1:
-            return
-        new = cur if cur in holders else (holders[-1] if holders else None)
-        if len(holders) > 1:
-            self.log(f"{name}: held by workers {[h.index for h in holders]}; showing w{new.index}")
+        pref = self.coord_owner.get(name)
+        want = None
+        if pref is not None and 0 <= pref < len(self.sources) and self.sources[pref] in holders:
+            want = self.sources[pref]
+        if want is None:
+            if cur in holders and len(holders) == 1:
+                return
+            new = cur if cur in holders else (holders[-1] if holders else None)
+        else:
+            new = want
         if new is cur:
             return
+        if len(holders) > 1:
+            self.log(f"{name}: held by workers {[h.index for h in holders]}; showing w{new.index}")
         if cur is not None and name in self.shown:
             await self.broadcast(f"delete:{self.shown.pop(name)}")
         if new is None:
@@ -284,15 +295,46 @@ class Merger:
             return Response(404, "Not Found", Headers({"Content-Length": "0"}), b"")
 
 
+async def follow_coordinator(m, addr):
+    """Track entity ownership from the coordinator's observer feed."""
+    h, p = addr.rsplit(":", 1)
+    while True:
+        try:
+            reader, writer = await asyncio.open_connection(h, int(p), limit=1 << 24)
+            writer.write(b'{"type":"observe"}\n')
+            await writer.drain()
+            m.log(f"following coordinator {addr}")
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                msg = json.loads(line)
+                if msg.get("type") != "owners":
+                    continue
+                for n, wid in msg["owners"].items():
+                    key = n.lower() if n.startswith("NM_PLAY_") else n
+                    idx = int(wid[1:]) if wid and wid[1:].isdigit() else None
+                    if m.coord_owner.get(key) != idx:
+                        m.coord_owner[key] = idx
+                        m.pending_reconcile.add(key)
+        except Exception as e:  # reconnect while the coordinator restarts
+            m.log(f"coordinator link: {e!r}")
+        await asyncio.sleep(1.0)
+
+
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--listen", default="0.0.0.0:47392")
+    ap.add_argument("--coordinator", default="",
+                    help="host:port of the coordinator; source i is worker wi")
     ap.add_argument("sources", nargs="+", help="ws://host:port of each worker; the first is the world host")
     args = ap.parse_args()
     asset_base = args.sources[0].replace("ws://", "http://").rstrip("/")
     m = Merger(args.sources, asset_base)
     for s in m.sources:
         asyncio.create_task(s.run())
+    if args.coordinator:
+        asyncio.create_task(follow_coordinator(m, args.coordinator))
     h, p = args.listen.rsplit(":", 1)
     async with websockets.serve(m.serve_client, h, int(p), max_size=None, process_request=m.http):
         m.log(f"listening on {args.listen}; sources {args.sources}")

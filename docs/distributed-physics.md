@@ -49,8 +49,17 @@ short:
 - two NAOs that met were moved into one worker, and their contact was
   solved exactly;
 - a killed worker's robots came back on a live worker from a checkpoint;
-- each handoff pauses the world for about 1-3.5 s today, which is the main
-  gap;
+- handoff protocol v1 paused the whole world for 0.1-2.6 s per handoff.
+  Protocol v2 (no common hold, pre-built replicas, state swap) keeps the
+  rest of the world stepping: none of the 14 handoffs in bench `hb5_swap`
+  held the world, against 0.1-2.6 s each under v1, at the cost of a
+  temporary clock skew of up to 0.5 s and about 20 % pace for the replicas.
+  Webots sometimes hangs when the worm's controller is stopped for a
+  handoff (3 of 13 times); the cause is open;
+- a real `nm_api_robot_controller` on a NAO restarts on its new owner after
+  a handoff and keeps feeding the same AARNN network (tested against a
+  private engine), and the ecology supervisor acts only on the bodies its
+  worker owns;
 - distribution scales the fleet until each worker holds one expensive body;
 - beyond that, the pace is bounded by the single most expensive island,
   which today is one Drosophila (about 0.4x real time on one sm01 core);
@@ -309,6 +318,69 @@ The prototype logs every handoff with the export and import times, the
 total wall time, and the pose and velocity on both sides. The handoff
 numbers are in [Prototype results](#prototype-results).
 
+This first protocol (`--handoff hold`) stops the whole world for the
+import. Protocol v2, below, is the default since 10 December.
+
+### Handoff protocol v2: swap into a pre-built replica
+
+v2 removes the world-wide hold. It has four parts.
+
+1. **No common hold time.** The source exports, or captures the body's
+   state, at its own sim time and keeps stepping. Only the destination
+   waits for the import or swap.
+2. **Busy workers leave the clock window.** A worker that is about to block
+   in a scene-tree operation (import, swap, park) sends `busy on`, and
+   `busy off` after the step that completes it. While it is busy, the
+   coordinator computes everyone else's gate without it, so the rest of the
+   world keeps stepping. Afterwards it runs free until it is back within
+   one window (64 ms). If it falls more than `--max-lag-ms` (500 ms)
+   behind, it rejoins the window and the others wait for it. A busy worker
+   may take the one step that completes its operation even when it is at
+   its gate.
+3. **Pre-built replicas.** The coordinator asks a worker to import a
+   replica of a body from the latest checkpoint when the body is likely to
+   move there:
+   - it is within 0.75 m of a cell that worker owns, moving towards it;
+   - it will reach such a cell within 3 s at its current velocity; or
+   - it is within 1.6 times the merge radius of a body that worker owns.
+
+   The replica has no controller and is parked in a garage 60 m below the
+   floor. Only one prebuild runs at a time, and only while another worker
+   is free, so prebuilds never stop the world. A replica that nobody is
+   likely to need for 120 s is dropped.
+4. **Swap instead of import.** If the destination holds a replica, the
+   source captures the body's state and parks its own copy as a replica
+   for the way back. The state is the root pose and velocity, every joint
+   position (`setJointPosition`, because joint `position` fields inside
+   PROTO instances are read-only to `setSFFloat`) and every Solid's pose and
+   velocity. The destination applies it to its replica. Controller changes
+   never share a step with a teleport:
+   - the source stops the controller in one step and parks the body in
+     the next;
+   - the destination moves the replica in one step and starts the
+     controller in the next.
+
+   With no replica, the handoff falls back to the v1 export and import,
+   still without a world hold.
+
+A world-wide hold is now any period in which every live worker is busy or
+at its gate. The coordinator records each one (`world_hold`) and reports
+the maximum and total.
+
+Measured swap fidelity on sm01, with the replica imported 3 m away from the
+original and compared after one basic step:
+
+| Body | Joints | Solids | Swap calls | Maximum deviation |
+|---|---:|---:|---:|---:|
+| NAO | 37 | 38 | 3-7 ms | 3.96 mm (mean 1.61 mm) |
+| Fly | 74 | 139 | 9-12 ms | 1.75 mm |
+| Worm | 120 | 286 | about 12 ms | 15.5 mm (mean 5.4 mm) |
+
+The worm deviates most because it has many small segments touching the
+ground; the deviation is still below one segment length. A swap would
+carry contact over exactly only if the solver's warm start carried over
+too, and the supervisor API cannot set that.
+
 ### Ghosts
 
 A worker shows every robot it does not own as a ghost avatar:
@@ -386,14 +458,46 @@ with the same environment as today:
 - the token file;
 - the AARNN API base.
 
-`nm_api_robot_controller`, the play-area logic and the keepalive need no
-change to run inside a worker.
+`nm_api_robot_controller` and the keepalive need no change to run inside a
+worker. Two details matter:
+- **A robot's controller starts on its owner only.** Every worker loads the
+  same world. A robot with a real controller would therefore start it on
+  every worker, and each copy would talk to the AARNN engine until the agent
+  removed the robot. `make_worker_world.py --keep-controller NAME` writes
+  the robot with no controller and passes `--start=NAME:CONTROLLER` to the
+  agent. The agent starts the controller on the owning worker only.
+- **A handoff restarts the controller.** On a swap, the new owner starts the
+  controller one step after the body arrives, and the old owner stops its
+  copy. The new process takes a fresh `session_id`, with the same
+  `network_id`, binding and channel map. See
+  [Real controllers through handoffs](#real-controllers-through-handoffs).
 
-Two parts need work for production:
-- **The ecology supervisor runs on the world host only.** It must become
-  ownership-aware: it moves NPCs and scenery only, and it touches robots and
-  toys only through the coordinator, for example to right a fallen NAO that
-  another worker owns.
+**The ecology supervisor is ownership-aware.** Each worker runs its own copy.
+`make_worker_world.py --ecology` keeps the supervisor and puts the agent on
+a separate supervisor node. Every 0.25 s, the agent writes the coordinator's
+ownership map to `NM_DPHYS_OWNERSHIP_FILE`:
+- the owner, position and yaw of every entity;
+- its own worker id and an epoch;
+- whether it is the world host.
+
+The supervisor reads the file through `dphys_view.hpp`, and then:
+- applies habitat limits only to the robots its worker owns, and rebuilds
+  that list whenever ownership changes;
+- moves, nudges, rearranges and drives only the play objects its worker
+  owns, the rover NPC included, and re-binds node handles after a handoff;
+- takes the positions of robots and play objects owned elsewhere from the
+  map, so play-area rules still see the whole world (occupancy, reach, the
+  rover's target);
+- runs the button and the dock on the world host only;
+- never removes unbound slots, because the coordinator places every slot.
+  An unbound slot gets the mobility of its own profile.
+- never saves the world file, because a worker holds only part of the
+  world. The coordinator's checkpoints cover distributed runs.
+
+The wildlife NPCs follow a fixed function of the shared world clock. Every
+worker therefore draws them in the same place without coordination.
+
+One part still needs work for production:
 - **The keepalive's job moves to the merger.** The keepalive sends
   `real-time:-1` to port 1234. With the merger in front there is no viewer
   pause to undo. It stays in place as a guard on each worker.
@@ -532,7 +636,11 @@ The projections still need measuring on the production CPUs.
 | `scripts/dphys/check_merged_view.py` | Viewer-side check of the merged stream |
 | `scripts/dphys/make_worker_world.py` | Worker world from `shared_fleet_neuroworld.wbt`: importable robot PROTOs, the agent on the world supervisor node, unbound slots dropped, optional per-worker step |
 | `scripts/dphys/make_trial_config.py` | Cells, cell-to-worker layouts, start owners, test drives |
-| `scripts/dphys/launch_worker.sh`, `run_trial.sh` | Start one worker, or a whole trial on one host |
+| `scripts/dphys/launch_worker.sh`, `run_trial.sh` | Start one worker, or a whole trial on one host. `NM_DPHYS_STATE_DIR` sets each worker's ownership file and the ecology's config paths; `NM_DPHYS_FLEET_CONFIG` the controllers' fleet file |
+| `webots_world/controllers/nm_ecology_supervisor/dphys_view.hpp` | The ecology supervisor's view of the ownership file |
+| `scripts/dphys/controller_trial.sh` | A trial with the real NAO controller, against the private test engine, and the ecology supervisor |
+| `scripts/dphys/test_engine/` | Private AARNN engine for controller tests: orchestrator, node and web UI on 127.0.0.1, a test session stand-in, and the UDP 50050 guard |
+| `scripts/dphys/aarch64/slurm_job.sh` | Low-priority aarch64 build job that yields to `mn-*` experiments |
 
 How to run, on a host with Webots:
 
@@ -550,7 +658,14 @@ python3 $S/scripts/dphys/w3d_merger.py ws://127.0.0.1:1250 ws://127.0.0.1:1251  
 ```
 
 A worker on another host runs `launch_worker.sh` with `NM_DPHYS_COORD`
-pointing at the coordinator.
+pointing at the coordinator. The coordinator's `--handoff` selects the
+protocol: `swap` (default), `async` or `hold`.
+
+For a trial with the ecology supervisor and the real NAO controller, build
+both controllers on the host, then generate the world with
+`--ecology --keep-controller AARNN_NETWORK_NAO_0` as `dphys_w8e.wbt` and run
+`controller_trial.sh` (it starts and stops the private engine; set
+`AARNN_NAO_CONFIG` the first time).
 
 ### Prototype results
 
@@ -707,6 +822,172 @@ Other results from the run:
   fixed: a contact point's `node_id` names the robot's own solid, not the
   other body.
 
+#### Handoff protocols compared (10 December)
+
+Bench `hb`: the same 230 s scenario under each protocol, on two workers on
+sm01 (Slurm, `-c 10`), with the Gail trainer and a CI build sharing the
+host. Test drives move the worm, NAO 0, one fly and a ball across the
+`room_w`/`room_e` and orchard boundaries and back; toys follow the robots in
+and out of interaction groups. Every robot runs `nm_dphys_load`. Runs:
+`hb_hold`, `hb_async` and, for v2 swap, `hb5_swap`, the final protocol.
+
+"World hold" is the time during which no worker could step, attributed to
+the handoff in flight. "Destination busy" is how long the receiving worker
+blocked itself.
+
+| Body | v1 hold: world hold | async: world hold | async: destination busy | v2 swap: world hold | v2 swap: destination busy |
+|---|---:|---:|---:|---:|---:|
+| Toy | 122-473 ms (10) | 0 (8) | 120-435 ms | 0 (10) | 213 ms mean, 250 ms max |
+| NAO | 1.88 s (`val6`) | not crossed | import alone 465-494 ms | see `ctl5` below | 222-305 ms (`hb3`, 2) |
+| Fly | 1.78-1.92 s (2) | 0 (2) | 1.49-1.58 s | 0 (2) | 530-620 ms |
+| Worm | 2.08-2.55 s (2) | 0 (2) | 2.01-2.21 s | 0 (2) | 595-620 ms |
+| Run: longest world hold | 2.55 s | 0 | | 0 during handoffs | |
+| Run: total world hold | 11.6 s | 0 | | 0 during handoffs | |
+| Run: average pace | 0.156x | 0.160x | | 0.125x | |
+
+Handoff counts are in brackets. In `hb5_swap`, worker w1 hung 214 s into
+the run (see below). w0 then recovered w1's seven bodies alone; that
+recovery held the world for 3.4 s in total, the only holds in the run.
+
+What the bench shows:
+- **The world-wide hold is gone.** In both v2 modes, the rest of the world
+  keeps stepping while the destination imports or swaps. In `hb5_swap`,
+  none of the 14 handoffs held the world at all.
+- **Async alone already meets the target, at a price.** The destination
+  still freezes its own region for the whole import: 1.5-2.2 s for a fly
+  or the worm.
+- **Swap shortens the destination's own freeze** to one agent step for a
+  toy (about 210 ms) and two for a body with a controller (about 600 ms:
+  the swap, then the controller start). The swap calls themselves take
+  0.3-1 ms for a toy and 14-80 ms for a NAO, fly or worm. The rest is
+  agent steps, which take about 230 ms of wall time each at this host's
+  pace.
+- **The clock skews during a handoff.** In both v2 modes, the other
+  workers run on while the destination is busy, by up to the 500 ms lag
+  cap in sim time (0-512 ms measured between export and adoption). Inside
+  that time, a body near the boundary sees the other side's ghosts that
+  much out of date. The 64 ms window holds again once the destination has
+  caught up.
+- **Replicas are not free.** Swap mode ran at 0.125-0.128x against
+  0.156-0.160x for the other modes. Prebuilds block a worker for
+  0.4-3.4 s each (one at a time, never all workers), and each parked
+  replica is still a physics body. Physics-off replicas, or exact
+  kinematic ghosts (Webots change 1), would remove that cost.
+- Fixes found in the intermediate runs (`hb2`-`hb4`, `ctl`-`ctl4`):
+  - a busy worker must take its completing step even when it is at its
+    gate, or two busy workers wait for each other;
+  - prebuilds must run one at a time, and only while another worker is
+    free;
+  - the source must finish its own busy steps (controller stop, park)
+    before the destination starts its swap. Overlapping them stopped the
+    world for one agent step (80-310 ms) on most handoffs in `hb3` and
+    `hb4`;
+  - a controller change never shares a step with a teleport (one segfault
+    in `hb2`, in the step that moved a fly replica in and started its
+    controller);
+  - a busy or starting worker gets 30 s, not 3 s, before it is declared
+    dead (`ctl2`: a worker importing ghosts and a prebuild at start-up was
+    declared dead and its bodies duplicated);
+  - replicas are kept rather than removed. In `hb5_swap`, w1 hung a few
+    seconds after it removed a fly replica, as stock R2025a crashed after
+    ghost removal before.
+- The repeat bench with replicas kept (`hb6_swap`) did not get far. Its
+  first two handoffs held nothing (a fly, destination busy 536 ms, and a
+  toy, 194 ms, with 96-128 ms of skew). Then w0 hung in the step after it
+  stopped the worm's controller for the third handoff, 8.5 s into the run.
+  w1 recovered all eleven bodies alone, which held the world for 7.3 s in
+  total (four holds, the longest 3.05 s), and ran on at 0.124x. The merged
+  view stayed clean: 0 unknown IDs in 454 k updates, every robot once, no
+  ghost leaked.
+
+### Real controllers through handoffs
+
+Trials `ctl` to `ctl5` ran the real `nm_api_robot_controller` on NAO 0
+against a private AARNN engine started for the test
+(`scripts/dphys/test_engine/`). Nothing in it is production:
+- an orchestrator, one node and the web UI, all on 127.0.0.1 of sm01, run
+  as the user with the installed binaries (0.1.65);
+- brain `dphys-test-nao`: the NAO Webots network config with the shared
+  world's NAO contract, 32 sensory channels and 16 outputs (259 neurons at
+  start);
+- a test-only stand-in for the Customers session API that answers one
+  random test token as the service account `dphys-sim`, so the web UI
+  applies the production ingress rules: role `service_account`, the
+  `NM_SIMULATION_INGRESS_PRINCIPALS` allow-list and an exact
+  `NM_PERIPHERAL_INPUT_GRANTS_JSON` grant. A request without the token got
+  401;
+- no management endpoint (`NM_MANAGEMENT_ENABLED=0`, because management_v1
+  requires mTLS) and no discovery beacons (they go to an unused loopback
+  port).
+
+The node's discovery fallback needs a guard. An AARNN node that cannot
+reach its configured orchestrator starts listening on UDP 50050 and joins
+the first orchestrator that sends a beacon. The production orchestrator at
+192.168.1.65 broadcasts beacons on the LAN, and the test engine received
+them. A test node that failed to reach its own orchestrator would
+therefore have joined production. The test engine holds UDP 50050
+(`udp_guard.py`) for its whole lifetime, so that fallback fails, and stops
+the node before it releases the port. A follow-up for `aarnn_rust`: do not
+fall back to beacons when `--orchestrator-addr` is given, and authenticate
+beacons.
+
+Trial `ctl5` (230 s, two workers on sm01, the ecology supervisor in both,
+v2 swap) drove NAO 0 east from `room_w` (w1) into `room_e` (w0) and back:
+
+| Handoff | Sim time (export → adoption) | World hold | Destination busy | Swap calls |
+|---|---|---:|---:|---:|
+| NAO 0, w1 → w0 | 12.832 → 12.960 s | 0 | 636 ms | 23 ms |
+| NAO 0, w0 → w1 | 14.464 → 14.592 s | 0 | 530 ms | 13 ms |
+
+The controller's own log shows each restart:
+
+| Owner | What the controller logged |
+|---|---|
+| w1, at start | started by the agent on w1 only; `connected robot=AARNN_NETWORK_NAO_0 network=dphys-test-nao sensors=32 actuators=16`; 299 frames admitted up to world step 319 |
+| w0, after the first swap | `connected` again, same network, same 32/16 binding, a new session (`new_connections=1`); first frame admitted at world step 407 |
+| w1, after the swap back | `connected` again; frames admitted from world step 458 to 670 and on |
+
+What this shows:
+- **The binding survives.** All three `nao channel map` lines, one per
+  controller start, are identical: the same 32 sensor and 16 actuator
+  device names in the same order. The network id and the encoder and
+  decoder are the same.
+- **Input continues.** Every frame was admitted with
+  `activity_snapshot=available`, so the controller kept receiving
+  activity from the brain. Step indices come from the shared world clock,
+  so they rise across owners without a reset.
+- **Motor outputs were not exercised.** The 259-neuron test brain emitted
+  no output spikes in this run, so no `motor outputs applied` line could
+  appear on either owner. Output decoding after a handoff remains to be
+  shown with a brain that drives the NAO.
+- **No double producer.** The robot's controller starts only on its owner,
+  at start-up and after every handoff.
+- The NAO fell twice under the scripted drive; its controller reset it
+  where it lay, as it does today.
+- The only world hold in the run was 63 ms, for a toy, inside one clock
+  window.
+
+The ecology supervisor ran in both workers in `ctl2` to `ctl5`:
+- at start-up each copy kept all six slots, each with its own profile's
+  mobility (for example `AARNN_SLOT_07 profile=zebrafish
+  mobility=swim_only`), and removed none;
+- after each ownership change it logged the new epoch, for example
+  `[nm_ecology] ownership epoch=14 worker=w1 owned=8 habitat_tracked=3`
+  and `[nm_play] ownership worker=w0 epoch=14 objects_owned=5/9
+  world_host=true`;
+- habitat limits, toy upkeep, the rover, the button and the dock ran on
+  owned bodies only, and the button and dock on w0 only.
+
+Earlier runs found the problems fixed since:
+- `ctl`: the NAO controller started on both workers at world load (fixed
+  with the deferred start), and the ecology supervisor crashed on unbound
+  slots;
+- `ctl2`: a worker still importing at start-up was declared dead (fixed
+  with the 30 s limit for busy workers);
+- `ctl`: a recovered NAO was imported next to its parked replica, so Webots
+  renamed it `AARNN_NETWORK_NAO_0(1)` and the controller found no binding.
+  An adopt now removes the replica first.
+
 ### What works and what does not
 
 **Works (measured):**
@@ -725,17 +1006,37 @@ Other results from the run:
   a checkpoint at most 1 s old, without stopping the world.
 - **No Webots core change.** Stock R2025a, Python agents, no rebuild.
 
+- **No world-wide handoff hold.** Protocol v2 keeps the rest of the world
+  stepping during a handoff; see
+  [Handoff protocols compared](#handoff-protocols-compared-10-december).
+- **Real controllers and the ecology.** See
+  [Real controllers through handoffs](#real-controllers-through-handoffs).
+
 **Does not work yet, or is untested:**
-- **Handoff pause.** A handoff pauses the whole world for the import: 0.6-1
-  s for a toy, about 1.8 s for a NAO and 3.5 s for the worm. While a robot
-  approaches a boundary or another robot, there are several handoffs in a
-  row. See phase 1, item 5.
-- **Controllers restart on handoff.** The prototype used `nm_dphys_load`.
-  The real `nm_api_robot_controller` and AARNN bindings have not yet run
-  through a handoff, so session resume and motor hold over a restart are
-  untested.
-- **Ecology supervisor.** It is not ownership-aware, and the prototype did
-  not run it. Every worker would run its own copy today.
+- **Webots sometimes hangs when the worm's controller is stopped.** A
+  worker stopped stepping for good four times:
+  - three times (`ctl`, `ctl3`, `hb6_swap`) in the step after the agent set
+    the worm's controller field to `<none>` to release it. `hb6_swap` ran
+    neither the ecology supervisor nor a NAO controller, so they are not
+    the cause. That is 3 of the 13 swap-mode worm releases in all runs.
+    None of the 6 worm releases in hold or async mode hung; those remove
+    the node rather than change its controller field. None of the other
+    78 swap-mode releases hung;
+  - once (`hb5_swap`) a few seconds after it removed a parked fly replica.
+
+  Each time, the coordinator declared the worker dead and recovered its
+  bodies on the other worker. The cause in Webots is not yet known.
+  Replicas are now kept rather than removed. Next steps:
+  - stop the controller from inside: the controller exits on a request
+    before the field changes;
+  - or attach a debugger to the next hung worker.
+
+  A worker declared dead but still running is not fenced, so its bodies
+  can exist twice until it is stopped.
+- **One segfault in a swap.** In `hb2`, a worker crashed in the step that
+  moved a fly replica into place and started its controller. Since then
+  the controller starts one step later. No crash has followed.
+- **Replicas cost pace**, about 20 % in the bench above.
 - **Ghosts are capsules.** Other robots' sensors see a capsule, not the
   body.
 - **Bound by the heaviest island.** No layout beats it. Cheaper bodies, (a)
@@ -767,7 +1068,11 @@ Results on qc00, 9 December:
 | Run a world, controllers, W3D | Not reached |
 
 The build was stopped when timing-sensitive experiments started on qc00 and
-qc04, and it resumes after them. The remaining risks:
+qc04. `scripts/dphys/aarch64/slurm_job.sh` resumes it as a low-priority
+Slurm job (`--nice=10000`, `--begin=02:00`, after the running `mn-*` jobs).
+The job carries its own `build.sh` and `Containerfile`. If any `mn-*` job
+is running when it starts, it resubmits itself behind those jobs and exits
+without load. The remaining risks:
 - further Qt 6.4 versus 6.5 API differences in the core;
 - the 64k-page kernels on the qc nodes;
 - llvmpipe start-up cost, although workers never render.
@@ -807,13 +1112,15 @@ the balancer can use it.
    - an `NM_DPHYS_AGENT` supervisor Robot node at the end of the file (after
      every robot, so scenery IDs never shift);
    - per-step variants (8 ms and 16 ms).
-3. **Ecology supervisor.** It runs on the world host only, and becomes
-   ownership-aware:
-   - it animates scenery and NPCs;
-   - requests that touch a robot or toy go through the coordinator. These
-     are righting a fallen NAO, returning lost toys and pad effects.
-   - it publishes the shared ecology clock that every worker's controllers
-     read.
+3. **Ecology supervisor.** The prototype makes it ownership-aware in every
+   worker (see [Controllers and the AARNN path](#controllers-and-the-aarnn-path)).
+   Still to do:
+   - actions on a body that another worker owns, such as righting a fallen
+     NAO or returning a lost toy, go to the owner through the coordinator;
+   - the pad effects (button, dock) read contacts on bodies owned
+     elsewhere from the coordinator;
+   - find and fix the controller-stop hang seen with it (see
+     [What works and what does not](#what-works-and-what-does-not)).
 4. **Ansible.**
    - Add a `webots_physics_worker` role: a systemd template
      `nm-webots-physics@.service` with one instance per worker, its port and
@@ -826,15 +1133,12 @@ the balancer can use it.
    - Gate everything on a site variable,
      `simulation_environment_webots_distributed_physics: false` by default.
      While it is false, the role deploys today's single instance unchanged.
-5. **Shorter handoff pause.** A handoff pauses the world for the import:
-   0.9 s for a toy, 1.9 s for a NAO and 3.5 s for the worm in `val6`. In
-   order of effort, the remedies are:
-   - release the source's hold as soon as it has exported, because the
-     destination is the only worker that must wait;
-   - pre-build the robot in a hidden pool on neighbouring workers when it
-     comes within a margin of a boundary, so a handoff only sets its state;
-   - make ghosts exact kinematic copies (Webots change 1), so a handoff is
-     a flag flip with no import at all.
+5. **Handoff pause.** Done in the prototype as protocol v2: no common
+   hold, pre-built replicas and a state swap. What remains:
+   - make replicas cheap: physics off while parked, or exact kinematic
+     ghosts (Webots change 1), so that a handoff is a flag flip with no
+     replica at all;
+   - fence a worker declared dead that is still running.
 
    Recovery after a worker loss should also spread its imports over the
    live workers rather than one.

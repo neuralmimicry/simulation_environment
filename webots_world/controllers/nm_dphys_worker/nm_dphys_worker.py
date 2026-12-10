@@ -22,9 +22,12 @@ Protocol: JSON lines over TCP (NM_DPHYS_COORD=host:port).
 
 import collections
 import json
+import math
 import os
+import re
 import select
 import socket
+import sys
 import time
 
 from controller import Supervisor
@@ -183,14 +186,72 @@ pending_own = None
 # docs/distributed-physics.md.
 ops = collections.deque()
 after_step = []
+# Pre-built replicas: controller-less copies of bodies owned elsewhere, parked
+# in a garage below the world. A handoff onto a replica sets its state (root
+# pose, joint positions, body velocities) instead of importing a node.
+replicas = {}  # name -> {"node", "layout", "controller"}
+layouts = {}  # name -> body_layout of the owned node
+GARAGE_Z = -60.0
+garage_slots = {}
+garage_built = False
+
+
+def garage_slot(name):
+    k = garage_slots.setdefault(name, len(garage_slots))
+    return [-150.0 + 4.0 * (k % 50), -150.0 - 4.0 * (k // 50), GARAGE_Z + 1.0]
+
+
+def busy(on, why="", ms=None):
+    msg = {"type": "busy", "on": on, "why": why}
+    if ms is not None:
+        msg["ms"] = ms
+    link.send(msg)
+
+
+def controller_field(node):
+    try:
+        return node.getField("controller")
+    except Exception:
+        return None
+
+
+def park(name, node):
+    """Move a body to its garage slot, out of reach of the world."""
+    slot = garage_slot(name)
+    node.getField("translation").setSFVec3f(slot)
+    node.resetPhysics()
+
+
+# Robots whose real controller starts only on the owning worker (the world
+# loads them with no controller; see make_worker_world.py --keep-controller).
+DEFERRED_CONTROLLERS = dict(a[len("--start="):].split(":", 1) for a in sys.argv[1:]
+                            if a.startswith("--start=") and ":" in a)
+
+
+_own_applied = False
 
 
 def apply_ownership(names):
     """Remove every entity this worker does not own (start-up placement)."""
+    global _own_applied
+    _own_applied = True
     keep = set(names)
     for name in list(owned):
         if name not in keep:
             owned.pop(name).remove()
+    started = []
+    for name, ctrl in DEFERRED_CONTROLLERS.items():
+        node = owned.get(name)
+        cf = controller_field(node) if node is not None else None
+        if cf is not None and cf.getSFString() == "<none>":
+            cf.setSFString(ctrl)
+            started.append(name)
+            log(f"start controller {ctrl} for {name}")
+    if started and link.connected():
+        # Webots blocks the next step until the new controllers connect.
+        t0 = time.monotonic()
+        busy(True, "start controllers")
+        after_step.append(lambda: busy(False, ms=(time.monotonic() - t0) * 1000.0))
     log(f"owns {sorted(owned)}")
 
 
@@ -239,6 +300,92 @@ def run_one_op():
             trace(f"import ghost {name}")
             set_ghost(name, op[2], op[3])
             return True
+        if kind == "garage":
+            root_children.importMFNodeFromString(
+                -1, f'DEF NM_DPHYS_GARAGE Solid {{ translation -50 -160 {GARAGE_Z - 0.5} '
+                    f'name "nm_dphys_garage" boundingObject Box {{ size 240 60 1 }} }}')
+            trace("import garage")
+            return True
+        if kind == "prebuild":
+            msg = op[2]
+            if name in owned or name in replicas:
+                # Already here: answer at once so the coordinator's one
+                # prebuild slot is not held.
+                link.send({"type": "prebuilt", "name": name, "import_ms": 0.0, "busy_ms": 0.0})
+                continue
+            wbt = msg["wbt"]
+            ctrl = None
+            m = re.search(r'\n  controller "([^"]*)"', wbt)
+            if m:
+                ctrl = m.group(1)
+                wbt = wbt[:m.start()] + '\n  controller "<none>"' + wbt[m.end():]
+            slot = garage_slot(name)
+            wbt = re.sub(r'\n  translation [^\n]+', f'\n  translation {slot[0]} {slot[1]} {slot[2]}',
+                         wbt, count=1)
+            wbt = "\n".join(l for l in wbt.split("\n")
+                            if "hidden linearVelocity" not in l and "hidden angularVelocity" not in l)
+            trace(f"import prebuild {name} {len(wbt)} bytes")
+            busy(True, f"prebuild {name}")
+            t0 = time.monotonic()
+            root_children.importMFNodeFromString(-1, wbt)
+            imp = (time.monotonic() - t0) * 1000.0
+            node = root_children.getMFNode(-1)
+            replicas[name] = {"node": node, "layout": None, "controller": ctrl}
+
+            def reply(name=name, node=node, t0=t0, imp=imp):
+                replicas[name]["layout"] = body_layout(node)
+                ms = (time.monotonic() - t0) * 1000.0
+                busy(False, ms=ms)
+                link.send({"type": "prebuilt", "name": name, "import_ms": imp, "busy_ms": ms})
+
+            after_step.append(reply)
+            return True
+        if kind == "swap_in":
+            msg = op[2]
+            r = replicas.pop(name, None)
+            if r is None or name in owned:
+                link.send({"type": "adopted", "name": name, "error": "no replica"})
+                continue
+            node = r["node"]
+            trace(f"swap in {name}")
+            busy(True, f"swap {name}")
+            t_sim = sup.getTime() * 1000.0
+            t0 = time.monotonic()
+            layout = r["layout"] or body_layout(node)
+            apply_state(node, msg["state"], layout=layout)
+            calls = (time.monotonic() - t0) * 1000.0
+            owned[name] = node
+            layouts[name] = layout
+            drop_ghost(name)
+
+            def finish(name=name, node=node, msg=msg, t0=t0, calls=calls, t_sim=t_sim):
+                ms = (time.monotonic() - t0) * 1000.0
+                busy(False, ms=ms)
+                link.send({"type": "adopted", "name": name, "t_ms": t_sim, "mode": "swap",
+                           "pos": node.getPosition(), "import_ms": calls, "busy_ms": ms,
+                           "tag": msg.get("tag")})
+
+            def reply(node=node, ctrl=r["controller"], finish=finish):
+                # The controller starts one step after the body moved in, so
+                # the teleport and physics reset are not in the same step as
+                # the controller's device setup. The worker stays busy
+                # through that step, because Webots blocks it until the new
+                # controller connects.
+                if ctrl:
+                    controller_field(node).setSFString(ctrl)
+                    after_step.append(finish)
+                else:
+                    finish()
+
+            after_step.append(reply)
+            return True
+        if kind == "drop_replica":
+            r = replicas.pop(name, None)
+            if r is None:
+                continue
+            trace(f"remove replica {name}")
+            r["node"].remove()
+            return True
         if kind == "adopt":
             msg = op[2]
             if name in ghosts and name not in parked:
@@ -247,15 +394,32 @@ def run_one_op():
                 return True
             if name in owned:
                 continue
+            stale = replicas.pop(name, None)
+            if stale is not None:
+                # A full import (recovery, or no swap) supersedes a parked
+                # replica; two robots with one name would make Webots rename
+                # the new one and its controller lose the fleet binding.
+                trace(f"remove replica {name} before adopt")
+                stale["node"].remove()
+                ops.appendleft(op)  # import on the next step
+                return True
             trace(f"import adopt {name} {len(msg['wbt'])} bytes")
+            # The import, and the controller start on the next step, block this
+            # worker's Webots; the coordinator leaves it out of the clock window
+            # meanwhile, so the rest of the world keeps stepping.
+            link.send({"type": "busy", "on": True, "why": f"import {name}"})
+            t_sim = sup.getTime() * 1000.0
             t0 = time.monotonic()
             root_children.importMFNodeFromString(-1, msg["wbt"])
+            imp = (time.monotonic() - t0) * 1000.0
             node = root_children.getMFNode(-1)
             owned[name] = node
 
-            def reply(name=name, node=node, msg=msg, t0=t0):
-                link.send({"type": "adopted", "name": name, "t_ms": sup.getTime() * 1000.0,
-                           "pos": node.getPosition(), "import_ms": (time.monotonic() - t0) * 1000.0,
+            def reply(name=name, node=node, msg=msg, t0=t0, imp=imp, t_sim=t_sim):
+                busy = (time.monotonic() - t0) * 1000.0
+                link.send({"type": "busy", "on": False, "ms": busy})
+                link.send({"type": "adopted", "name": name, "t_ms": t_sim,
+                           "pos": node.getPosition(), "import_ms": imp, "busy_ms": busy,
                            "tag": msg.get("tag")})
 
             after_step.append(reply)
@@ -293,6 +457,113 @@ def robot_contacts(name, cache):
     return counts
 
 
+# Body state transfer: a handoff onto a pre-built replica sets the root pose,
+# every joint position and every body velocity instead of importing a node.
+JOINT_AXES = {"HingeJoint": 1, "SliderJoint": 1, "Hinge2Joint": 2, "BallJoint": 3}
+PARAM_FIELDS = ("jointParameters", "jointParameters2", "jointParameters3")
+GROUPING = {"Group", "Transform", "Pose", "Solid", "Robot", "Charger"}
+
+
+def _field(node, name):
+    try:
+        return node.getBaseNodeField(name) if node.isProto() else node.getField(name)
+    except Exception:
+        return None
+
+
+def body_layout(node):
+    """Joints (node, axes) and Solids of a body, in a fixed depth-first order."""
+    joints, solids = [], []
+
+    def walk(n):
+        if n is None:
+            return
+        base = n.getBaseTypeName()
+        if base in JOINT_AXES:
+            joints.append((n, JOINT_AXES[base]))
+            ep = _field(n, "endPoint")
+            if ep is not None:
+                walk(ep.getSFNode())
+            return
+        if base not in GROUPING:
+            return
+        if base in ("Solid", "Robot", "Charger"):
+            solids.append(n)
+        ch = _field(n, "children")
+        if ch is not None:
+            for i in range(ch.getCount()):
+                walk(ch.getMFNode(i))
+
+    walk(node)
+    return joints, solids
+
+
+def joint_positions(joints):
+    out = []
+    for jn, axes in joints:
+        row = []
+        for k in range(axes):
+            pf = _field(jn, PARAM_FIELDS[k])
+            params = pf.getSFNode() if pf is not None else None
+            f = _field(params, "position") if params is not None else None
+            row.append(f.getSFFloat() if f is not None else None)
+        out.append(row)
+    return out
+
+
+def capture_state(node, layout=None):
+    joints, solids = layout or body_layout(node)
+    return {"t": node.getField("translation").getSFVec3f(),
+            "r": node.getField("rotation").getSFRotation(),
+            "j": joint_positions(joints),
+            "v": [s.getVelocity() for s in solids]}
+
+
+def apply_state(node, state, offset=(0.0, 0.0, 0.0), layout=None):
+    joints, solids = layout or body_layout(node)
+    t = state["t"]
+    node.getField("translation").setSFVec3f([t[0] + offset[0], t[1] + offset[1], t[2] + offset[2]])
+    node.getField("rotation").setSFRotation(state["r"])
+    node.resetPhysics()
+    for (jn, _axes), row in zip(joints, state["j"]):
+        for k, pos in enumerate(row):
+            if pos is not None:
+                jn.setJointPosition(pos, k + 1)
+    for sn, vel in zip(solids, state["v"]):
+        sn.setVelocity(vel)
+    return len(joints), len(solids)
+
+
+ownership_path = os.environ.get("NM_DPHYS_OWNERSHIP_FILE")
+world_host = os.environ.get("NM_DPHYS_WORLD_HOST", "0") == "1"
+_own_epoch = [0, None]
+
+
+def write_ownership(msg):
+    """Publish ownership for other supervisors in this Webots (the ecology).
+
+    owned: bodies this worker simulates; entities: every body's owner, pose
+    and heading from the coordinator. epoch changes when owned changes.
+    """
+    if not ownership_path or not _own_applied or pending_own is not None:
+        return  # before start-up placement this worker still holds everything
+    mine = sorted(owned)
+    if mine != _own_epoch[1]:
+        _own_epoch[0] += 1
+        _own_epoch[1] = mine
+    pos, yaw = msg.get("pos", {}), msg.get("yaw", {})
+    for name, node in owned.items():
+        pos[name] = node.getPosition()
+    doc = {"worker": worker, "world_host": world_host, "epoch": _own_epoch[0],
+           "t_ms": sup.getTime() * 1000.0, "owned": mine,
+           "entities": {n: {"owner": o, "p": pos.get(n), "yaw": yaw.get(n)}
+                        for n, o in msg.get("owners", {}).items()}}
+    tmp = ownership_path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(doc, f, separators=(",", ":"))
+    os.replace(tmp, ownership_path)
+
+
 def handle(msg):
     global gate_ms, pending_own
     kind = msg.get("type")
@@ -300,6 +571,50 @@ def handle(msg):
         pending_own = msg["names"]
     elif kind == "gate":
         gate_ms = float(msg["t_ms"])
+    elif kind == "release" and msg.get("mode") == "swap":
+        # Hand over by state: keep this copy as a parked replica.
+        name = msg["name"]
+        node = owned.pop(name, None)
+        if node is None:
+            link.send({"type": "exported", "name": name, "error": "not owned", "tag": msg.get("tag")})
+            return
+        t0 = time.monotonic()
+        layout = layouts.pop(name, None) or body_layout(node)
+        st = capture_state(node, layout)
+        pos, vel = node.getPosition(), node.getVelocity()
+        t_cap = sup.getTime() * 1000.0
+        export_ms = (time.monotonic() - t0) * 1000.0
+        drives.pop(name, None)
+        trace(f"release swap {name}")
+        cf = controller_field(node)
+        ctrl = cf.getSFString() if cf is not None else None
+        busy(True, f"release {name}")
+        t1 = time.monotonic()
+        replicas[name] = {"node": node, "layout": layout, "controller": ctrl}
+
+        def hand_over(name=name, node=node, t1=t1, st=st, pos=pos, vel=vel, t_cap=t_cap,
+                      export_ms=export_ms, tag=msg.get("tag")):
+            # The destination starts its swap only once this worker is free
+            # again. Each side blocks its own Webots for one or two agent
+            # steps (a controller stop or start alone is 100-200 ms); done
+            # in turn, one worker is always stepping, so the world never
+            # stops for both. The body is absent for that one step.
+            park(name, node)
+
+            def done():
+                busy(False, ms=(time.monotonic() - t1) * 1000.0)
+                link.send({"type": "exported", "name": name, "state": st, "t_ms": t_cap,
+                           "pos": pos, "vel": vel, "export_ms": export_ms, "tag": tag})
+
+            after_step.append(done)
+
+        if cf is not None and ctrl and ctrl != "<none>":
+            # Stop the controller in this step and move the body away in the
+            # next, so a controller change and a teleport never share a step.
+            cf.setSFString("<none>")
+            after_step.append(hand_over)
+        else:
+            hand_over()
     elif kind == "release":
         name = msg["name"]
         node = owned.pop(name, None)
@@ -318,6 +633,9 @@ def handle(msg):
     elif kind == "adopt":
         trace(f"queue adopt {msg['name']}")
         ops.append(("adopt", msg["name"], msg))
+    elif kind in ("prebuild", "swap_in", "drop_replica"):
+        trace(f"queue {kind} {msg['name']}")
+        ops.append((kind, msg["name"], msg))
     elif kind == "checkpoint":
         out = {}
         for name in msg.get("names", list(owned)):
@@ -347,12 +665,165 @@ def handle(msg):
     elif kind == "watch_contacts":
         watch_contacts.clear()
         watch_contacts.update(msg.get("names", []))
+    elif kind == "world":
+        write_ownership(msg)
     elif kind == "quit":
         sup.simulationQuit(0)
 
 
+static_own = os.environ.get("NM_DPHYS_OWN")
+if static_own is not None:
+    pending_own = [n for n in static_own.split(",") if n]
 selftest = [n for n in os.environ.get("NM_DPHYS_SELFTEST", "").split(",") if n]
 selftest_mode = os.environ.get("NM_DPHYS_SELFTEST_MODE", "reimport")
+
+
+def timed_steps(n):
+    out = []
+    for _ in range(n):
+        t0 = time.monotonic()
+        sup.step(agent_step)
+        out.append(round((time.monotonic() - t0) * 1000.0, 1))
+    return out
+
+
+if selftest and selftest_mode == "swap":
+    # State transfer fidelity: copy a live body's state onto a replica 3 m away.
+    if pending_own is not None:
+        apply_ownership(pending_own)
+        pending_own = None
+    timed_steps(40)
+    for name in selftest:
+        orig = owned[name]
+        wbt = orig.exportString()
+        wbt = re.sub(r'\n  controller "[^"]*"', '\n  controller "<none>"', wbt, count=1)
+        root_children.importMFNodeFromString(-1, wbt)
+        rep = root_children.getMFNode(-1)
+        timed_steps(2)
+        lo, lr = body_layout(orig), body_layout(rep)
+        j1 = joint_positions(lo[0])
+        timed_steps(10)
+        t0 = time.monotonic()
+        st = capture_state(orig, lo)
+        cap = (time.monotonic() - t0) * 1000.0
+        live = sum(1 for a_, b_ in zip(j1, st["j"]) for x, y in zip(a_, b_)
+                   if x is not None and y is not None and abs(x - y) > 1e-6)
+        t0 = time.monotonic()
+        nj, ns = apply_state(rep, st, offset=(3.0, 0.0, 0.0), layout=lr)
+        app = (time.monotonic() - t0) * 1000.0
+        t0 = time.monotonic()
+        sup.step(basic)
+        step_ms = (time.monotonic() - t0) * 1000.0
+        devs = []
+        for a_, b_ in zip(lo[1], lr[1]):
+            pa, pb = a_.getPosition(), b_.getPosition()
+            devs.append(((pa[0] + 3.0 - pb[0]) ** 2 + (pa[1] - pb[1]) ** 2 + (pa[2] - pb[2]) ** 2) ** 0.5)
+        res = {"name": name, "joints": nj, "solids": ns, "solids_rep": len(lr[1]),
+               "joint_fields_changed_in_10_steps": live, "capture_ms": round(cap, 2),
+               "apply_ms": round(app, 2), "step_after_apply_ms": round(step_ms, 1),
+               "max_dev_mm": round(max(devs) * 1000.0, 2) if devs else None,
+               "mean_dev_mm": round(sum(devs) / len(devs) * 1000.0, 2) if devs else None}
+        log("SWAP " + json.dumps(res))
+        rep.remove()
+        timed_steps(3)
+    sup.simulationQuit(0)
+if selftest and selftest_mode == "swapparts":
+    # Which part of a state transfer is expensive? Replica imported 3 m away.
+    if pending_own is not None:
+        apply_ownership(pending_own)
+        pending_own = None
+    timed_steps(40)
+    for name in selftest:
+        orig = owned[name]
+        wbt = orig.exportString()
+        wbt = re.sub(r'\n  controller "[^"]*"', '\n  controller "<none>"', wbt, count=1)
+        m = re.search(r'\n  translation ([-0-9.e]+) ([-0-9.e]+) ([-0-9.e]+)', wbt)
+        if m:
+            wbt = wbt[:m.start()] + f'\n  translation {float(m.group(1)) + 3.0} {m.group(2)} {m.group(3)}' + wbt[m.end():]
+        root_children.importMFNodeFromString(-1, wbt)
+        rep = root_children.getMFNode(-1)
+        timed_steps(5)
+        lo, lr = body_layout(orig), body_layout(rep)
+        res = {"name": name, "joints": len(lo[0]), "solids": len(lo[1])}
+        for part in ("root", "velocities", "joints_set", "joint_fields", "reset_physics"):
+            st = capture_state(orig, lo)
+            t0 = time.monotonic()
+            if part == "root":
+                t = st["t"]
+                rep.getField("translation").setSFVec3f([t[0] + 3.0, t[1], t[2]])
+                rep.getField("rotation").setSFRotation(st["r"])
+            elif part == "velocities":
+                for sn, vel in zip(lr[1], st["v"]):
+                    sn.setVelocity(vel)
+            elif part == "joints_set":
+                for (jn, _a), row in zip(lr[0], st["j"]):
+                    for k, pos in enumerate(row):
+                        if pos is not None:
+                            jn.setJointPosition(pos, k + 1)
+            elif part == "joint_fields":
+                for (jn, axes), row in zip(lr[0], st["j"]):
+                    for k, pos in enumerate(row):
+                        pf = _field(jn, PARAM_FIELDS[k])
+                        params = pf.getSFNode() if pf is not None else None
+                        f = _field(params, "position") if params is not None else None
+                        if f is not None and pos is not None:
+                            f.setSFFloat(pos)
+            elif part == "reset_physics":
+                rep.resetPhysics()
+            call = (time.monotonic() - t0) * 1000.0
+            t0 = time.monotonic()
+            sup.step(basic)
+            res[part] = {"calls_ms": round(call, 1), "step_ms": round((time.monotonic() - t0) * 1000.0, 1)}
+            timed_steps(2)
+        devs = []
+        st = capture_state(orig, lo)
+        apply_state(rep, st, offset=(3.0, 0.0, 0.0), layout=lr)
+        sup.step(basic)
+        for a_, b_ in zip(lo[1], lr[1]):
+            pa, pb = a_.getPosition(), b_.getPosition()
+            devs.append(((pa[0] + 3.0 - pb[0]) ** 2 + (pa[1] - pb[1]) ** 2 + (pa[2] - pb[2]) ** 2) ** 0.5)
+        res["max_dev_mm"] = round(max(devs) * 1000.0, 2) if devs else None
+        res["mean_dev_mm"] = round(sum(devs) / len(devs) * 1000.0, 2) if devs else None
+        log("PARTS " + json.dumps(res))
+        rep.remove()
+        timed_steps(3)
+    sup.simulationQuit(0)
+if selftest and selftest_mode == "cost":
+    # Handoff cost breakdown per entity: node build versus controller start.
+    if pending_own is not None:
+        apply_ownership(pending_own)
+        pending_own = None
+    timed_steps(30)
+    for name in selftest:
+        node = owned.pop(name)
+        wbt = node.exportString()
+        node.remove()
+        base = timed_steps(5)
+        res = {"name": name, "bytes": len(wbt), "base_step_ms": base}
+        for variant in ("controller", "none", "none_then_controller"):
+            text = wbt
+            ctrl = None
+            if variant != "controller":
+                m = re.search(r'\n  controller "([^"]*)"', text)
+                if m:
+                    ctrl = m.group(1)
+                    text = text[:m.start()] + '\n  controller "<none>"' + text[m.end():]
+            t0 = time.monotonic()
+            root_children.importMFNodeFromString(-1, text)
+            imp = (time.monotonic() - t0) * 1000.0
+            new = root_children.getMFNode(-1)
+            steps = timed_steps(3)
+            entry = {"import_call_ms": round(imp, 1), "steps_after_ms": steps}
+            if variant == "none_then_controller" and ctrl:
+                t0 = time.monotonic()
+                new.getField("controller").setSFString(ctrl)
+                entry["set_controller_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+                entry["steps_after_controller_ms"] = timed_steps(4)
+            res[variant] = entry
+            new.remove()
+            timed_steps(3)
+        log("COST " + json.dumps(res))
+    sup.simulationQuit(0)
 if selftest:
     # Handoff self-test inside one worker: export, remove, step, import.
     sup.step(agent_step * 30)
@@ -379,9 +850,6 @@ if selftest:
 last_wall = time.monotonic()
 last_sim = sup.getTime()
 pace = 0.0
-static_own = os.environ.get("NM_DPHYS_OWN")
-if static_own is not None:
-    pending_own = [n for n in static_own.split(",") if n]
 log(f"start basic={basic}ms agent={agent_step}ms coord={coord_addr or '-'} owned={sorted(owned)}")
 while True:
     link.ensure()
@@ -390,6 +858,9 @@ while True:
     if pending_own is not None:
         apply_ownership(pending_own)
         pending_own = None
+        if not garage_built:
+            ops.appendleft(("garage", "", None))
+            garage_built = True
     # Test drive: an invisible hand moves the robot's root at v (m/s) in
     # the ground plane; physics still resolves every contact it makes.
     for name, v in drives.items():
@@ -402,9 +873,9 @@ while True:
     run_one_op()
     if sup.step(agent_step) == -1:
         break
-    for fn in after_step:
-        fn()
-    after_step.clear()
+    due, after_step[:] = list(after_step), []
+    for fn in due:
+        fn()  # may queue a callback for the following step
     now = time.monotonic()
     sim = sup.getTime()
     if now - last_wall >= 1.0:
@@ -415,9 +886,11 @@ while True:
     if link.connected():
         ents = {}
         for name, node in owned.items():
-            ents[name] = {"p": node.getPosition(), "v": node.getVelocity()[:3]}
+            o = node.getOrientation()
+            ents[name] = {"p": node.getPosition(), "v": node.getVelocity()[:3],
+                          "yaw": math.atan2(o[3], o[0])}
         state = {"type": "state", "worker": worker, "t_ms": sim * 1000.0, "pace": pace,
-                 "wall": time.time(), "ents": ents}
+                 "wall": time.time(), "ents": ents, "replicas": sorted(replicas)}
         if watch_contacts:
             cache = {}
             state["contacts"] = {n: robot_contacts(n, cache) for n in watch_contacts if n in owned}
@@ -427,9 +900,13 @@ while True:
     while link.connected() and sim * 1000.0 >= gate_ms:
         for msg in link.poll(0.05):
             handle(msg)
-        if pending_own is not None or any(op[0] == "adopt" for op in ops):
-            # An adoption needs one step to take effect; the overshoot is a
-            # single agent step, inside the clock window.
+        if (after_step or pending_own is not None
+                or any(op[0] in ("adopt", "swap_in", "prebuild") for op in ops)):
+            # A scene change needs one step to take effect, and a busy worker
+            # must take that step to finish: waiting at the gate here would
+            # hold it busy until the other workers' gates move, and when they
+            # are busy too the whole world stops. The overshoot is a single
+            # agent step per change.
             break
         if time.monotonic() - link.last_rx > 2.0:
             log("coordinator silent for 2 s; releasing the clock gate")
