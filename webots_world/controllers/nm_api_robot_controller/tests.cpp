@@ -6,16 +6,22 @@
 #include "exploration_gate.hpp"
 #include "inference_retry_policy.hpp"
 #include "nao_effectors.hpp"
+#include "nao_joint_drive.hpp"
+#include "nao_led_drive.hpp"
+#include "nao_label_contract.hpp"
 #include "nao_safety.hpp"
 #include "nao_senses.hpp"
 #include "neural_effectors.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -473,7 +479,218 @@ void test_nao_fall_recovery() {
   assert(safety.next_reset_allowed_ms() - t <= 15000.0 + 1e-6);
 }
 
+void test_nao_reset_place() {
+  using nm_webots::NaoResetPlace;
+  // A fall is righted where the NAO lies, so two NAOs sharing the play area
+  // are never put back on a pad the other may be standing on; leaving the
+  // reset bounds or dropping through the floor goes home.
+  assert(nm_webots::nao_reset_place(false) == NaoResetPlace::where_it_lies);
+  assert(nm_webots::nao_reset_place(true) == NaoResetPlace::home_pad);
+  // Row-major 3x3 orientations: yaw about +Z.
+  for (const double yaw : {0.0, 1.0, -2.5, 3.14159}) {
+    const double c = std::cos(yaw), s = std::sin(yaw);
+    const double orientation[9]{c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0};
+    assert(std::fabs(nm_webots::nao_yaw_from_orientation(orientation) - yaw) < 1e-9);
+  }
+}
+
 }  // namespace
+
+// nao_proto_labels_v1: the committed label file is the network's own
+// connectome_labels (250 senses, 40 joints, two 8x6 ON/OFF retinas).
+void test_nao_led_drive() {
+  const std::vector<std::string> labels{"HeadYaw", "Face/Led/Left.r", "Face/Led/Left.g",
+                                        "Face/Led/Left.b", "Ears/Led/Left", "Chest/Led",
+                                        "Face/Led/Left.x"};
+  const std::map<std::string, std::string> kinds{
+      {"Face/Led/Left", "rgb"}, {"Ears/Led/Left", "intensity"}, {"Chest/Led", "on_off"}};
+  nm_webots::NaoLedDrive drive;
+  const auto claimed = drive.configure(labels, kinds);
+  assert((claimed == std::vector<bool>{false, true, true, true, true, true, false}));
+  assert(drive.size() == 3);
+  assert(drive.led(0).name == "Face/Led/Left" && drive.led(0).kind == nm_webots::NaoLedKind::rgb);
+  assert((drive.led(0).channel == std::array<int, 3>{1, 2, 3}));
+
+  // Silent channels: dark.
+  for (std::size_t i = 0; i < drive.size(); ++i)
+    assert(drive.value(i, 0.0) == 0);
+  // Spikes on red and blue light the eye magenta, in proportion to the trace.
+  for (int k = 0; k < 3; ++k) {
+    drive.observe(1, 0.0);
+    drive.observe(3, 0.0);
+  }
+  drive.observe(0, 0.0);  // A motor channel does not touch the LEDs.
+  assert(drive.value(0, 0.0) == 0xff00ff);
+  const int faded = drive.value(0, 600.0);  // One time constant later.
+  assert(((faded >> 16) & 0xff) == 94 && ((faded >> 8) & 0xff) == 0 && (faded & 0xff) == 94);
+  // Intensity LED: one spike is a third of full brightness.
+  drive.observe(4, 0.0);
+  assert(drive.value(1, 0.0) == 85);
+  // On/off LED lights only above half.
+  drive.observe(5, 0.0);
+  assert(drive.value(2, 0.0) == 0);
+  drive.observe(5, 0.0);
+  assert(drive.value(2, 0.0) == 1);
+  // Paused (the brain answers Gail): dark and deaf until resumed.
+  drive.set_paused(true);
+  drive.observe(1, 10.0);
+  for (std::size_t i = 0; i < drive.size(); ++i)
+    assert(drive.value(i, 10.0) == 0);
+  drive.set_paused(false);
+  drive.observe(1, 20.0);
+  assert(drive.value(0, 20.0) == 0x550000);
+}
+
+void test_nao_label_contract() {
+  std::ifstream file("../../configs/nao_connectome_labels.json");
+  assert(file);
+  const auto set = nm_webots::parse_nao_label_set(nlohmann::json::parse(file));
+  // The full-body network: 250 DeviceMapper channels plus the inertial unit,
+  // 40 motors plus 17 LED channels.
+  assert(set.sensory.size() == 253);
+  assert(set.outputs.size() == 57);
+  assert(set.source_sha256.size() == 64);
+  assert(set.cameras.size() == 2);
+  for (const auto &camera : set.cameras) {
+    assert(camera.camera == "CameraBottom" || camera.camera == "CameraTop");
+    assert(camera.cols == 8 && camera.rows == 6);
+  }
+  std::size_t events = 0;
+  for (const auto &label : set.sensory)
+    events += nm_webots::nao_label_is_event(label) ? 1 : 0;
+  assert(events == 2 * 96 + 4);  // Retina ON/OFF cells plus four foot bumpers.
+  assert(set.sensory.front() == "CameraBottom.on.r00c00");
+  assert(set.sensory[249] == "gyro.z");
+  assert(set.sensory.back() == "inertial unit.yaw");
+  assert(set.outputs.front() == "HeadPitch");
+  assert(set.outputs[39] == "RWristYaw");
+  assert(set.outputs[40] == "ChestBoard/Led.r");
+  assert(set.outputs.back() == "RFoot/Led.b");
+  assert(set.led_drive.size() == 7);
+  assert(set.led_drive.at("Ears/Led/Left") == "intensity");
+  assert(set.led_drive.at("Face/Led/Right") == "rgb");
+
+  std::string unit;
+  assert(nm_webots::nao_inertial_axis("inertial unit.pitch", &unit) == 1 && unit == "inertial unit");
+  assert(nm_webots::nao_inertial_axis("gyro.x") == -1);
+  assert(near(nm_webots::nao_angle_unit(0.0), 0.5f));
+  assert(near(nm_webots::nao_angle_unit(1.5707963), 0.75f));  // Upright roll (mount offset).
+  assert(nm_webots::nao_angle_unit(-10.0) == 0.0f);
+  assert(std::isnan(nm_webots::nao_angle_unit(std::nan(""))));
+
+  nm_webots::NaoCameraCell cell;
+  assert(nm_webots::parse_nao_camera_cell("CameraTop.off.r05c07", cell));
+  assert(cell.camera == "CameraTop" && !cell.on && cell.row == 5 && cell.col == 7);
+  assert(!nm_webots::parse_nao_camera_cell("LFsr.x", cell));
+  assert(!nm_webots::parse_nao_camera_cell("CameraTop.on.rxxc01", cell));
+  assert(nm_webots::nao_label_is_event("RFoot/Bumper/Left"));
+  assert(!nm_webots::nao_label_is_event("Sonar/Left"));
+
+  // An incomplete retina, a repeated label or a missing list is refused.
+  bool refused = false;
+  try {
+    nm_webots::parse_nao_label_set(nlohmann::json{
+        {"sensory_nodes", {"CameraTop.on.r00c00", "CameraTop.on.r00c01"}},
+        {"output_nodes", {"HeadYaw"}}});
+  } catch (const std::runtime_error &) {
+    refused = true;
+  }
+  assert(refused);
+  refused = false;
+  try {
+    nm_webots::parse_nao_label_set(
+        nlohmann::json{{"sensory_nodes", {"gyro.x", "gyro.x"}}, {"output_nodes", {"HeadYaw"}}});
+  } catch (const std::runtime_error &) {
+    refused = true;
+  }
+  assert(refused);
+
+  // Labels map by name; a label the body lacks stays silent, never remapped.
+  const std::vector<std::string> labels{"Sonar/Left", "HeadTouch/Front", "CameraTop.on.r00c00",
+                                        "LFoot/Bumper/Left", "gyro.z"};
+  const std::vector<std::string> provided{"gyro.z", "CameraTop.on.r00c00", "Sonar/Left",
+                                          "LFoot/Bumper/Left"};
+  const auto plan = nm_webots::plan_nao_labels(labels, provided);
+  assert((plan.source_index == std::vector<int>{2, -1, 1, 3, 0}));
+  assert((plan.missing == std::vector<std::string>{"HeadTouch/Front"}));
+
+  nm_webots::NaoLabelFrame frame;
+  frame.configure(labels, plan.source_index);
+  assert(!frame.is_event(0) && !frame.is_event(1) && frame.is_event(2) && frame.is_event(3));
+  // Step 1: a retinal ON event and a bumper tap; gyro.z reads NaN (disabled axis).
+  const std::vector<bool> unreadable{false, false, false, false, true};
+  frame.observe({1.0f, 1.0f, 0.8f, 1.0f}, &unreadable);
+  // Step 2: the events are over, the sonar level changes.
+  frame.observe({1.0f, 0.0f, 0.3f, 0.0f}, &unreadable);
+  auto sample = frame.take();
+  assert(near(sample[0], 0.3f));  // Level: latest value.
+  assert(sample[1] == 0.0f);       // Missing device: silent.
+  assert(sample[2] == 1.0f);       // Event held until the frame is taken.
+  assert(sample[3] == 1.0f);
+  assert(sample[4] == 0.0f);       // Unreadable axis: silent, not the encoder's NaN->1.
+  frame.observe({std::nanf(""), 0.0f, 0.3f, 0.0f}, &unreadable);
+  sample = frame.take();
+  assert(sample[2] == 0.0f && sample[3] == 0.0f);  // Held events were cleared.
+  assert(sample[4] == 0.0f);                        // A NaN reading never spikes.
+}
+
+// nao_proto_joints_v1: each joint's output is one agonist muscle.
+void test_nao_joint_drive() {
+  const auto &stand = nm_webots::nao_stand_pose();
+  std::vector<nm_webots::NaoJointSpec> specs;
+  for (const auto &joint : stand)
+    specs.push_back({joint.joint, true, joint.position, joint.min_position, joint.max_position});
+  specs.push_back({"LPhalanx1", true, 0.0, 0.0, 1.0});
+  specs.push_back({"HeadTouchless", false, 0.0, 0.0, 0.0});
+  nm_webots::NaoJointDrive drive;
+  drive.configure(specs);
+  const auto find = [&](const std::string &label) {
+    for (std::size_t i = 0; i < drive.size(); ++i)
+      if (drive.channel(i).label == label)
+        return i;
+    assert(false);
+    return std::size_t{0};
+  };
+  // Direction: towards the larger free range from the standing pose.
+  assert(drive.channel(find("LShoulderPitch")).direction < 0);  // Flex the arm forward.
+  assert(drive.channel(find("LShoulderRoll")).direction > 0);
+  assert(drive.channel(find("RShoulderRoll")).direction < 0);   // Mirrored.
+  assert(drive.channel(find("LElbowRoll")).direction > 0);
+  assert(drive.channel(find("RElbowRoll")).direction < 0);
+  assert(drive.channel(find("LHipPitch")).direction < 0);       // Flex the hip.
+  assert(drive.channel(find("LKneePitch")).direction < 0);      // Extend the knee.
+  assert(drive.channel(find("HeadYaw")).direction > 0);
+  assert(drive.channel(find("LWristYaw")).direction > 0);
+  assert(drive.channel(find("RWristYaw")).direction < 0);       // Symmetric range: mirrored.
+  // Conservative legs, a free hand.
+  assert(near(drive.channel(find("LKneePitch")).max_excursion, 0.10));
+  assert(near(drive.channel(find("LPhalanx1")).max_excursion, 0.96, 1e-9));
+  assert(!drive.channel(find("HeadTouchless")).present);
+
+  // A silent network leaves every joint at rest.
+  for (std::size_t i = 0; i < drive.size(); ++i)
+    assert(near(drive.target(i, 5000.0), drive.channel(i).rest));
+  // Spikes move the joint in its muscle's direction, bounded, then it relaxes.
+  const std::size_t shoulder = find("LShoulderPitch");
+  for (int spike = 0; spike < 5; ++spike)
+    drive.observe(shoulder, 1000.0);
+  assert(near(drive.target(shoulder, 1000.0),
+              drive.channel(shoulder).rest - drive.channel(shoulder).max_excursion));
+  const double later = drive.target(shoulder, 2000.0);
+  assert(later > drive.target(shoulder, 1000.0) && later < drive.channel(shoulder).rest);
+  assert(near(drive.target(shoulder, 20000.0), drive.channel(shoulder).rest, 1e-6));
+  // Absent joints ignore spikes; a pause drops the drive.
+  drive.observe(find("HeadTouchless"), 3000.0);
+  assert(drive.trace(find("HeadTouchless"), 3000.0) == 0.0);
+  drive.observe(shoulder, 3000.0);
+  drive.set_paused(true);
+  assert(drive.trace(shoulder, 3000.0) == 0.0);
+  drive.observe(shoulder, 3100.0);
+  assert(drive.trace(shoulder, 3100.0) == 0.0);
+  drive.set_paused(false);
+  drive.observe(shoulder, 3200.0);
+  assert(drive.active_channels(3200.0) == 1);
+}
 
 int main() {
   using nm_webots::InjectionResult;
@@ -492,6 +709,13 @@ int main() {
   for (std::uint32_t index = 0; index < 8; ++index)
     assert(nm_webots::same_frame_retry_delay(index) ==
            std::chrono::milliseconds(expected_delays[index]));
+
+  // A permanent rejection parks the session: 30 s, doubling to a 10 min cap,
+  // so a network registered or granted later is picked up without a restart.
+  const long parked_s[] = {30, 30, 60, 120, 240, 480, 600, 600, 600};
+  for (std::uint32_t rejections = 0; rejections < 9; ++rejections)
+    assert(nm_webots::parked_session_delay(rejections) ==
+           std::chrono::seconds(parked_s[rejections]));
 
   nm_webots::CoalescedFrameMetrics metrics;
   auto empty = metrics.take_snapshot();
@@ -568,5 +792,9 @@ int main() {
   test_nao_motion_helpers();
   test_nao_senses();
   test_nao_fall_recovery();
+  test_nao_reset_place();
+  test_nao_label_contract();
+  test_nao_led_drive();
+  test_nao_joint_drive();
   std::cout << "nm_api_robot_controller tests passed" << std::endl;
 }

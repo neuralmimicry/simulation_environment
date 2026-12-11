@@ -17,7 +17,10 @@
       "expected_sensory": {{ binding.expected_sensory | default(24) | int }},
       "expected_outputs": {{ binding.expected_outputs | default(96) | int }},
       "sensory_encoder": {{ binding.sensory_encoder | default('auto') | to_json }},
-      "motor_decoder": {{ binding.motor_decoder | default('auto') | to_json }}
+      "motor_decoder": {{ binding.motor_decoder | default('auto') | to_json }},
+      "inference_interval_ms": {{ binding.inference_interval_ms | default(0) | int }},
+      "channel_labels": {{ ((simulation_environment_webots_repo_path ~ '/webots_world/configs/' ~ binding.channel_labels) if (binding.channel_labels | default('') | length > 0 and not (binding.channel_labels | string).startswith('/')) else (binding.channel_labels | default(''))) | to_json }},
+      "camera_interval_ms": {{ binding.camera_interval_ms | default(0) | int }}
     }{{ "," if not loop.last else "" }}
 {% endfor %}
   }

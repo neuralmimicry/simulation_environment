@@ -40,11 +40,17 @@ simulation_environment_webots_output_hold_ms: 1500
 # actuator_regex and expected_sensory/expected_outputs. sensory_encoder and
 # motor_decoder default to "auto": "devices" (raw DeviceMapper channels) for
 # most bodies and, for a NAO, "nao_senses_v1"/"nao_descending_v1" (32 encoded
-# senses and 16 descending commands; raw per-joint mapping is refused).
+# senses and 16 descending commands; raw per-joint mapping is refused). A NAO
+# whose network was generated from the Nao.proto device labels instead uses
+# "nao_proto_labels_v1"/"nao_proto_joints_v1" with channel_labels (a file in
+# webots_world/configs) and an optional camera_interval_ms (0 = 64 ms).
+# inference_interval_ms (optional) overrides the fleet-wide sampling interval
+# for one robot.
 simulation_environment_webots_network_bindings:
   AARNN_NETWORK_CELEGANS_01: {}
   AARNN_NETWORK_CELEGANS_02: {}
   AARNN_NETWORK_HEXAPOD_01: {}
+  AARNN_NETWORK_NAO_0: {}
   AARNN_NETWORK_SHARED_SNN: {}
   AARNN_SLOT_06: {}
   AARNN_SLOT_07: {}

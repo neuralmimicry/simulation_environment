@@ -17,6 +17,10 @@ Scenarios (run one per process; Webots runs headless with --no-rendering):
           the NPC keeps moving, upkeep returns an escaped object, and sensory
           channel groups respond to the objects.
   speed   Fast-mode simulation speed of a world (no assertions).
+  pace    Real-time world clock pace of the shared world (the production
+          mode) with the shared NAO alone (--variant shared_only) or with
+          nao_0 bound too, on its Nao.proto label contract, with its cameras
+          rendered every --nao0-camera-ms (no assertions).
 
 The activity stub is synthetic: it proves plumbing, body control and world
 interaction, not that the trained network produces these outputs.
@@ -43,6 +47,8 @@ WORLD = ROOT / "webots_world/worlds/shared_fleet_neuroworld.wbt"
 SITE_PROFILE = ROOT / "ansible/vars/neuralmimicry-site.yml"
 SLOT = "AARNN_NETWORK_SHARED_SNN"
 NETWORK = "synthetic-local-nao-probe"
+NAO_0_SLOT = "AARNN_NETWORK_NAO_0"
+NAO_0_NETWORK = "synthetic-local-nao0-probe"
 
 PUSH_S = 100.0
 # Output channel indices of the nao_descending_v1 contract.
@@ -127,8 +133,10 @@ s.simulationQuit(0)
 class Stub:
     """Scripted /api/simulation/aer/inject and /api/activity endpoints."""
 
-    def __init__(self, phases, latency_ms=0, defer_after_s=None, defer_count=0):
+    def __init__(self, phases, latency_ms=0, defer_after_s=None, defer_count=0,
+                 networks=(NETWORK,)):
         self.phases = phases
+        self.networks = tuple(networks)
         # Defer a fixed number of POSTs: the back-off is wall-clock, so a
         # sim-time window would stretch or shrink with fast-mode speed.
         self.defer_after_ms = None if defer_after_s is None else defer_after_s * 1000.0
@@ -176,6 +184,7 @@ class Stub:
                         kind = "deferred"
                     stub.injects.append({"wall": time.monotonic(), "time_ms": payload["time_ms"],
                                          "step": payload["step_index"], "phase": kind,
+                                         "network": payload.get("network_id", NETWORK),
                                          "spikes": payload["spike_indices"]})
                     if kind != "deferred":
                         stub.latest_step = max(stub.latest_step, int(payload["step_index"]))
@@ -189,7 +198,8 @@ class Stub:
                     self.reply(200, {"ok": True})
 
             def do_GET(self):
-                if not self.path.startswith(f"/api/activity?network_id={NETWORK}"):
+                if not any(self.path.startswith(f"/api/activity?network_id={network}")
+                           for network in stub.networks):
                     self.send_error(404)
                     return
                 if stub.latency_s:
@@ -208,10 +218,10 @@ class Stub:
         return Handler
 
 
-def site_binding():
+def site_binding(slot=SLOT):
     import yaml  # PyYAML ships with Ansible.
     profile = yaml.safe_load(SITE_PROFILE.read_text())
-    return dict(profile["simulation_environment_webots_network_bindings"][SLOT])
+    return dict(profile["simulation_environment_webots_network_bindings"][slot])
 
 
 def nao_node_text(world_text):
@@ -266,21 +276,23 @@ def prepare_project(out, world_text, extra_controllers=("nm_api_robot_controller
     return project, world
 
 
-def write_fleet(out, port, binding):
+def write_fleet(out, port, binding, extra_bindings=None):
     token = out / "token"
     token.write_text("synthetic-local-probe-token\n")
     entry = dict(binding, network_id=NETWORK)
+    robots = {SLOT: entry}
+    robots.update(extra_bindings or {})
     config = {"api_base": f"http://127.0.0.1:{port}/api", "access_token_file": str(token),
               "input_spike_threshold": 0.5, "inference_interval_ms": 100,
-              "output_hold_ms": 1500, "robots": {SLOT: entry}}
+              "output_hold_ms": 1500, "robots": robots}
     path = out / "fleet.json"
     path.write_text(json.dumps(config, indent=2))
     return path
 
 
-def run_webots(out, world, env, timeout_s, memory_max):
+def run_webots(out, world, env, timeout_s, memory_max, mode="fast"):
     log = out / "webots.log"
-    command = ["webots", "--batch", "--mode=fast", "--no-rendering", "--minimize",
+    command = ["webots", "--batch", f"--mode={mode}", "--no-rendering", "--minimize",
                "--stdout", "--stderr", str(world)]
     xvfb = shutil.which("xvfb-run")
     if xvfb:
@@ -554,14 +566,16 @@ def shared_world_text(with_play_area=True, source=None):
     return text + '\nRobot { name "nao_probe_observer" supervisor TRUE controller "nao_probe_observer" }\n'
 
 
-def run_world(args, out, world_text, binding, phases, plan, stub_kwargs=None, extra_env=None):
-    stub = Stub(phases, args.latency_ms, **(stub_kwargs or {}))
+def run_world(args, out, world_text, binding, phases, plan, stub_kwargs=None, extra_env=None,
+              extra_bindings=None, mode="fast"):
+    networks = (NETWORK, *[b["network_id"] for b in (extra_bindings or {}).values()])
+    stub = Stub(phases, args.latency_ms, networks=networks, **(stub_kwargs or {}))
     server = ThreadingHTTPServer(("127.0.0.1", 0), stub.handler())
     Thread(target=server.serve_forever, daemon=True).start()
     try:
         project, world = prepare_project(out, world_text,
                                          ("nm_api_robot_controller", "nm_ecology_supervisor"))
-        fleet = write_fleet(out, server.server_port, binding)
+        fleet = write_fleet(out, server.server_port, binding, extra_bindings)
         env = base_env(out, fleet, plan)
         (out / "state").mkdir(exist_ok=True)
         env.update({
@@ -569,7 +583,7 @@ def run_world(args, out, world_text, binding, phases, plan, stub_kwargs=None, ex
             "NM_WEBOTS_RUNTIME_WORLD_FILE": str(out / "state/shared_fleet_neuroworld.wbt"),
         })
         env.update(extra_env or {})
-        code, wall, log = run_webots(out, world, env, args.timeout, args.memory_max)
+        code, wall, log = run_webots(out, world, env, args.timeout, args.memory_max, mode)
     finally:
         server.shutdown()
         server.server_close()
@@ -753,12 +767,73 @@ def run_speed(args, out):
             "admitted_frames": len(stub.injects)}, log
 
 
+def run_pace(args, out):
+    """Real-time world clock pace with the shared NAO alone or both NAOs bound."""
+    binding = site_binding()
+    extra = {}
+    if args.variant == "both_naos":
+        nao0 = site_binding(NAO_0_SLOT)
+        nao0 = dict(nao0, network_id=NAO_0_NETWORK,
+                    channel_labels=str(ROOT / "webots_world/configs" / nao0["channel_labels"]))
+        if args.nao0_camera_ms:
+            nao0["camera_interval_ms"] = args.nao0_camera_ms
+        extra[NAO_0_SLOT] = nao0
+    plan = {"robot": SLOT, "sample_s": 5.0, "end_s": args.duration or 120.0, "actions": []}
+    load_before = os.getloadavg()[0]
+    stub, trace, code, wall, log = run_world(args, out, shared_world_text(True), binding,
+                                             [(0, 10000, "silent", [])], plan,
+                                             extra_bindings=extra, mode="realtime")
+    ratios = [float(r) for _, _, r in
+              re.findall(r"world clock pace sim_seconds=(\S+) wall_seconds=(\S+) ratio=(\S+)x", log)]
+    settled = sorted(ratios[1:]) or ratios
+    sim_s = trace.get("sim_s") or 0.0
+    observer_wall = trace.get("wall_s") or 0.0
+    cpu_s = getattr(run_webots, "cpu_s", 0.0)
+    report = {"scenario": "pace", "variant": args.variant, "returncode": code,
+              "nao0_camera_interval_ms": (extra.get(NAO_0_SLOT) or {}).get("camera_interval_ms"),
+              "pace_ratios": ratios,
+              "pace_median_after_first": settled[len(settled) // 2] if settled else None,
+              "sim_s": sim_s, "observer_wall_s": round(observer_wall, 1),
+              "observer_ratio": round(sim_s / observer_wall, 3) if observer_wall else None,
+              "cpu_s_per_sim_s": round(cpu_s / sim_s, 3) if sim_s else None,
+              "load_average_1m_before": round(load_before, 1),
+              "load_average_1m_after": round(os.getloadavg()[0], 1),
+              "connected": re.findall(r"connected robot=(\S+) network=\S+ sensors=(\d+) actuators=(\d+)", log),
+              "nao0_label_channels": re.findall(r"nao label channels[^\n]*", log)}
+    frames = [f for f in stub.injects if f.get("network") == NAO_0_NETWORK]
+    if frames:
+        labels = json.loads((ROOT / "webots_world/configs/nao_connectome_labels.json").read_text())
+        names = labels["sensory_nodes"]
+        groups = {"vision": lambda n: ".on.r" in n or ".off.r" in n,
+                  "touch": lambda n: "/Bumper/" in n or "Fsr." in n,
+                  "proximity": lambda n: n.startswith("Sonar/"),
+                  "vestibular": lambda n: n.startswith(("accelerometer.", "gyro.", "inertial unit.")),
+                  "proprioception": lambda n: n.endswith("S")}
+        per_group = {}
+        for group, member in groups.items():
+            indices = {i for i, n in enumerate(names) if member(n)}
+            per_group[group] = round(sum(sum(1 for c in f["spikes"] if c in indices)
+                                         for f in frames) / len(frames), 2)
+        report["nao0_frames"] = len(frames)
+        report["nao0_mean_input_spikes_by_group"] = per_group
+        report["nao0_non_visual_channels_spiking"] = sorted(
+            {names[c] for f in frames for c in f["spikes"] if c < len(names)
+             and not (".on.r" in names[c] or ".off.r" in names[c])})
+    report["shared_frames"] = sum(1 for f in stub.injects if f.get("network") == NETWORK)
+    return report, log
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--scenario", choices=["flat", "shared", "speed", "fall"], required=True)
-    parser.add_argument("--variant", choices=["before", "nao_only", "nao_play_area"],
-                        default="nao_play_area", help="speed scenario world variant")
+    parser.add_argument("--scenario", choices=["flat", "shared", "speed", "fall", "pace"],
+                        required=True)
+    parser.add_argument("--variant",
+                        choices=["before", "nao_only", "nao_play_area", "shared_only", "both_naos"],
+                        default=None, help="speed (default nao_play_area) or pace (default "
+                                           "both_naos) world variant")
+    parser.add_argument("--nao0-camera-ms", type=int, default=0,
+                        help="pace: nao_0 camera interval (0 keeps the site binding's)")
     parser.add_argument("--before-ref", default="origin/main",
                         help="git ref of the pre-change world for --variant before")
     parser.add_argument("--out", type=Path, default=ROOT / "target/qa/shared-nao-body")
@@ -767,11 +842,15 @@ def main():
     parser.add_argument("--timeout", type=int, default=1200)
     parser.add_argument("--memory-max", default="12G")
     args = parser.parse_args()
-    suffix = f"-{args.variant}" if args.scenario == "speed" else ""
+    if args.variant is None:
+        args.variant = "both_naos" if args.scenario == "pace" else "nao_play_area"
+    suffix = f"-{args.variant}" if args.scenario in ("speed", "pace") else ""
+    if args.scenario == "pace" and args.nao0_camera_ms:
+        suffix += f"-cam{args.nao0_camera_ms}"
     out = args.out / f"{args.scenario}{suffix}-{time.strftime('%Y%m%dT%H%M%S')}"
     out.mkdir(parents=True, exist_ok=True)
     runner = {"flat": run_flat, "shared": run_shared, "speed": run_speed,
-              "fall": run_fall}[args.scenario]
+              "fall": run_fall, "pace": run_pace}[args.scenario]
     report, _ = runner(args, out)
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))

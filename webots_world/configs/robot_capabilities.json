@@ -27,7 +27,8 @@
     "AARNN_NETWORK_SHARED_SNN": "nao",
     "AARNN_SLOT_06": "drosophila_banc",
     "AARNN_SLOT_07": "zebrafish",
-    "AARNN_SLOT_08": "celegans"
+    "AARNN_SLOT_08": "celegans",
+    "AARNN_NETWORK_NAO_0": "nao"
   },
   "profiles": {
     "celegans": {

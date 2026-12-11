@@ -8,12 +8,14 @@
 #include "exploration_gate.hpp"
 #include "inference_retry_policy.hpp"
 #include "nao_body.hpp"
+#include "nao_label_io.hpp"
 #include "neural_effectors.hpp"
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cctype>
@@ -38,8 +40,11 @@ using webots::Supervisor;
 
 namespace {
 // Channel contracts between a body and its network. "devices" exposes the
-// DeviceMapper's raw sensors and motors; the NAO contracts expose 32 encoded
-// senses and 16 descending commands (see nao_senses.hpp / nao_effectors.hpp).
+// DeviceMapper's raw sensors and motors. A NAO either exposes 32 encoded
+// senses and 16 descending commands (nao_senses_v1 / nao_descending_v1, see
+// nao_senses.hpp / nao_effectors.hpp), or, for a network generated from the
+// NAO proto's own device labels, those labelled channels in label order
+// (nao_proto_labels_v1 / nao_proto_joints_v1, see nao_label_contract.hpp).
 constexpr const char *kAutoContract = "auto";
 constexpr const char *kDeviceContract = "devices";
 constexpr const char *kNaoSensoryContract = "nao_senses_v1";
@@ -53,6 +58,13 @@ struct Binding {
   std::size_t expected_outputs = 0;
   std::string sensory_encoder = kAutoContract;
   std::string motor_decoder = kAutoContract;
+  // Zero keeps the fleet-wide inference_interval_ms. A slower per-robot
+  // cadence bounds the request rate a body adds to the shared AARNN API.
+  int inference_interval_ms = 0;
+  // nao_proto_labels_v1 only: the channel label file (connectome_labels of
+  // the network) and the camera sampling period (0 = 64 ms).
+  std::string channel_labels;
+  int camera_interval_ms = 0;
 };
 
 struct Frame {
@@ -252,6 +264,8 @@ class InferenceWorker {
       std::chrono::steady_clock::time_point::min();
   bool llm_mirror_seen_ = false;
   bool llm_mirror_active_ = false;
+  // Worker-thread state: rejections since the last admitted frame.
+  std::uint32_t consecutive_rejections_ = 0;
   std::thread thread_;
 
   bool reload_rotated_token() {
@@ -444,20 +458,19 @@ class InferenceWorker {
     }
   }
 
-  void stop_input_session(const char *reason, const Frame &frame,
-                          std::chrono::steady_clock::duration elapsed) {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      session_stopped_ = true;
-      has_pending_ = false;
-    }
-    condition_.notify_one();
-    std::cerr << "[nm_api_robot] input session stopped robot=" << robot_name_
+  void park_input_session(const Frame &frame) {
+    // The network is ungranted or refuses this frame (HTTP 4xx). Sleep this
+    // worker thread only (the world and the body keep stepping) and retry
+    // with the newest frame later, so a network registered or granted after
+    // the world started is picked up without a restart.
+    ++consecutive_rejections_;
+    const auto delay = nm_webots::parked_session_delay(consecutive_rejections_);
+    not_before_ = std::chrono::steady_clock::now() + delay;
+    std::cerr << "[nm_api_robot] input session parked robot=" << robot_name_
               << " network=" << network_id_ << " session=" << session_id_
-              << " step=" << frame.step << " reason=" << reason
-              << " elapsed_ms="
-              << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
-              << std::endl;
+              << " step=" << frame.step << " reason=permanent injection error"
+              << " rejections=" << consecutive_rejections_
+              << " retry_in_s=" << delay.count() << std::endl;
   }
 
   void expire_input_frame(const Frame &frame,
@@ -584,6 +597,12 @@ class InferenceWorker {
           }
           frame_finished = true;
         } else if (injection_result == nm_webots::InjectionResult::admitted) {
+          if (consecutive_rejections_ > 0) {
+            std::cout << "[nm_api_robot] input session resumed robot=" << robot_name_
+                      << " network=" << network_id_ << " after_rejections="
+                      << consecutive_rejections_ << " step=" << frame.step << std::endl;
+            consecutive_rejections_ = 0;
+          }
           const auto resumed = exploration_gate_.on_admitted(
               elapsed_ms(std::chrono::steady_clock::now()));
           if (resumed.changed) {
@@ -625,8 +644,7 @@ class InferenceWorker {
           }
           frame_finished = true;
         } else if (injection_result == nm_webots::InjectionResult::permanent_failure) {
-          stop_input_session("permanent injection error", frame,
-                             std::chrono::steady_clock::now() - retry_started);
+          park_input_session(frame);
           frame_finished = true;
         } else {
           const auto retry_now = std::chrono::steady_clock::now();
@@ -682,7 +700,34 @@ Binding load_binding(const json &config, const std::string &robot_name) {
           entry.value("expected_sensory", std::size_t{0}),
           entry.value("expected_outputs", std::size_t{0}),
           entry.value("sensory_encoder", std::string(kAutoContract)),
-          entry.value("motor_decoder", std::string(kAutoContract))};
+          entry.value("motor_decoder", std::string(kAutoContract)),
+          entry.value("inference_interval_ms", 0),
+          entry.value("channel_labels", std::string{}),
+          entry.value("camera_interval_ms", 0)};
+}
+
+bool label_contract(const Binding &binding) {
+  return binding.sensory_encoder == nm_webots::kNaoLabelSensoryContract;
+}
+
+// A relative channel label path is resolved against webots_world/configs,
+// which Webots places two levels above this controller's working directory.
+std::string resolve_channel_labels_path(const std::string &path) {
+  if (path.empty() || path.front() == '/')
+    return path;
+  const std::string configs_dir = env_or("NM_WEBOTS_CONFIGS_DIR", "../../configs");
+  return configs_dir + "/" + path;
+}
+
+nm_webots::NaoLabelSet load_channel_labels(const Binding &binding) {
+  const std::string path = resolve_channel_labels_path(binding.channel_labels);
+  if (path.empty())
+    throw std::runtime_error(std::string(nm_webots::kNaoLabelSensoryContract) +
+                             " needs channel_labels in the fleet binding");
+  const std::string contents = read_file(path);
+  if (contents.empty())
+    throw std::runtime_error("channel label file is unavailable: " + path);
+  return nm_webots::parse_nao_label_set(json::parse(contents));
 }
 
 // Resolve "auto" against the body and refuse contracts the body cannot honour.
@@ -693,11 +738,16 @@ void resolve_contracts(Binding &binding, bool nao_body) {
     binding.sensory_encoder = nao_body ? kNaoSensoryContract : kDeviceContract;
   if (binding.motor_decoder.empty() || binding.motor_decoder == kAutoContract)
     binding.motor_decoder = nao_body ? kNaoMotorContract : kDeviceContract;
-  if (nao_body && (binding.sensory_encoder != kNaoSensoryContract ||
-                   binding.motor_decoder != kNaoMotorContract))
-    throw std::runtime_error(std::string("a NAO body requires sensory_encoder=") +
-                             kNaoSensoryContract + " and motor_decoder=" + kNaoMotorContract +
-                             "; got " + binding.sensory_encoder + "/" + binding.motor_decoder);
+  const bool nao_v1 = binding.sensory_encoder == kNaoSensoryContract &&
+                      binding.motor_decoder == kNaoMotorContract;
+  const bool nao_labels = binding.sensory_encoder == nm_webots::kNaoLabelSensoryContract &&
+                          binding.motor_decoder == nm_webots::kNaoLabelMotorContract;
+  if (nao_body && !nao_v1 && !nao_labels)
+    throw std::runtime_error(std::string("a NAO body requires sensory_encoder/motor_decoder ") +
+                             kNaoSensoryContract + "/" + kNaoMotorContract + " or " +
+                             nm_webots::kNaoLabelSensoryContract + "/" +
+                             nm_webots::kNaoLabelMotorContract + "; got " +
+                             binding.sensory_encoder + "/" + binding.motor_decoder);
   if (!nao_body && (binding.sensory_encoder != kDeviceContract ||
                     binding.motor_decoder != kDeviceContract))
     throw std::runtime_error("sensory_encoder/motor_decoder " + binding.sensory_encoder + "/" +
@@ -765,6 +815,8 @@ int main() {
   }
 
   std::unique_ptr<InferenceWorker> worker;
+  std::unique_ptr<nm_webots::NaoLabelIo> label_io;
+  nm_webots::NaoLabelSet channel_labels;
   Binding binding;
   std::vector<int> sensor_indices;
   std::vector<int> actuator_indices;
@@ -775,12 +827,23 @@ int main() {
   try {
     binding = load_binding(config, robot_name);
     resolve_contracts(binding, nao != nullptr);
-    for (std::size_t i = 0; i < sensor_names.size(); ++i)
-      if (std::regex_match(sensor_names[i], binding.sensor_pattern))
+    if (nao && label_contract(binding)) {
+      // The network's own labelled channels, every one in label order.
+      channel_labels = load_channel_labels(binding);
+      sensor_names = channel_labels.sensory;
+      actuator_names = channel_labels.outputs;
+      for (std::size_t i = 0; i < sensor_names.size(); ++i)
         sensor_indices.push_back(static_cast<int>(i));
-    for (std::size_t i = 0; i < actuator_names.size(); ++i)
-      if (std::regex_match(actuator_names[i], binding.actuator_pattern))
+      for (std::size_t i = 0; i < actuator_names.size(); ++i)
         actuator_indices.push_back(static_cast<int>(i));
+    } else {
+      for (std::size_t i = 0; i < sensor_names.size(); ++i)
+        if (std::regex_match(sensor_names[i], binding.sensor_pattern))
+          sensor_indices.push_back(static_cast<int>(i));
+      for (std::size_t i = 0; i < actuator_names.size(); ++i)
+        if (std::regex_match(actuator_names[i], binding.actuator_pattern))
+          actuator_indices.push_back(static_cast<int>(i));
+    }
 
     const std::string api_base = config.value("api_base", "https://aarnn.neuralmimicry.ai/api");
     const std::string activity_addr = config.value("activity_addr", "");
@@ -802,10 +865,37 @@ int main() {
       std::cout << "[nm_api_robot] connected robot=" << robot_name << " network=" << binding.network_id
                 << " sensors=" << sensor_indices.size() << " actuators=" << actuator_indices.size()
                 << " sensory_encoder=" << binding.sensory_encoder
-                << " motor_decoder=" << binding.motor_decoder << "\n";
+                << " motor_decoder=" << binding.motor_decoder << " inference_interval_ms="
+                << (binding.inference_interval_ms > 0 ? binding.inference_interval_ms
+                                                      : config.value("inference_interval_ms", 1000))
+                << "\n";
+      if (nao && label_contract(binding)) {
+        label_io = std::make_unique<nm_webots::NaoLabelIo>(
+            robot, timestep, channel_labels, binding.camera_interval_ms, robot_name);
+        auto missing_outputs = nao->use_led_drive(channel_labels.outputs, channel_labels.led_drive);
+        const auto missing_joints = nao->use_joint_drive(channel_labels.outputs);
+        missing_outputs.insert(missing_outputs.end(), missing_joints.begin(), missing_joints.end());
+        std::cout << "[nm_api_robot] nao label channels robot=" << robot_name
+                  << " source=" << channel_labels.source
+                  << " source_sha256=" << channel_labels.source_sha256
+                  << " sensory=" << channel_labels.sensory.size()
+                  << " sensory_mapped=" << (channel_labels.sensory.size() - label_io->plan().missing.size())
+                  << " sensory_missing=" << nm_webots::NaoLabelIo::join(label_io->plan().missing)
+                  << " outputs=" << channel_labels.outputs.size()
+                  << " outputs_mapped=" << (channel_labels.outputs.size() - missing_outputs.size())
+                  << " outputs_missing=" << nm_webots::NaoLabelIo::join(missing_outputs)
+                  << " leds=" << nao->driven_leds()
+                  << " cameras=";
+        for (std::size_t i = 0; i < channel_labels.cameras.size(); ++i)
+          std::cout << (i ? "," : "") << channel_labels.cameras[i].camera << ":"
+                    << channel_labels.cameras[i].cols << "x" << channel_labels.cameras[i].rows;
+        std::cout << " camera_period_ms=" << label_io->camera_period_ms() << std::endl;
+      }
       if (nao) {
         nao->set_network(binding.network_id);
         nao->set_bound(true);
+      }
+      if (nao && !label_io) {
         // Record the exact channel order the network receives, once per start.
         std::cout << "[nm_api_robot] nao channel map robot=" << robot_name << " sensors=";
         for (std::size_t i = 0; i < sensor_indices.size(); ++i)
@@ -822,10 +912,15 @@ int main() {
     }
   } catch (const std::exception &error) {
     std::cerr << "[nm_api_robot] binding disabled for " << robot_name << ": " << error.what() << "\n";
+    // A failure after the worker started (for example the label channels)
+    // must not leave it sending frames of the wrong shape.
+    worker.reset();
+    label_io.reset();
   }
 
-  const auto interval = std::chrono::milliseconds(
-      std::max(20, config.value("inference_interval_ms", 1000)));
+  const auto interval = std::chrono::milliseconds(std::max(
+      20, binding.inference_interval_ms > 0 ? binding.inference_interval_ms
+                                            : config.value("inference_interval_ms", 1000)));
   const auto output_hold = std::chrono::milliseconds(
       std::max(20, config.value("output_hold_ms", 1500)));
   auto next_inference = std::chrono::steady_clock::now();
@@ -873,11 +968,20 @@ int main() {
       // The NAO body runs whether or not a network is bound, so an unbound or
       // paused NAO still stands and rights itself.
       const double sim_ms = robot.getTime() * 1000.0;
-      const auto &channels = nao->sense(sim_ms);
+      const std::array<float, nm_webots::kNaoSenseChannels> *senses = nullptr;
+      if (label_io) {
+        nao->observe_posture(sim_ms);
+        label_io->sample();
+      } else {
+        senses = &nao->sense(sim_ms);
+      }
       if (worker) {
         const auto now = std::chrono::steady_clock::now();
         if (now >= next_inference) {
-          submit_frame(channels);
+          if (label_io)
+            submit_frame(label_io->take());
+          else
+            submit_frame(*senses);
           next_inference = now + interval;
         }
         std::vector<std::uint32_t> outputs;
@@ -887,7 +991,10 @@ int main() {
           for (std::uint32_t index : outputs)
             if (index < actuator_indices.size())
               commands.push_back(static_cast<std::size_t>(actuator_indices[index]));
-          nao->command_spikes(commands, sim_ms);
+          if (label_io)
+            nao->command_joint_spikes(commands, sim_ms);
+          else
+            nao->command_spikes(commands, sim_ms);
         }
         nao->set_exploration_paused(worker->exploration_paused());
       }
@@ -899,7 +1006,9 @@ int main() {
                   << " network=" << binding.network_id
                   << " active_motors=" << active_motors
                   << " nao_action=" << nm_webots::nao_primitive_name(nao->current_primitive())
-                  << " active_commands=" << nao->effectors().active_channels(sim_ms)
+                  << " active_commands="
+                  << (nao->joint_mode() ? nao->joint_drive().active_channels(sim_ms)
+                                        : nao->effectors().active_channels(sim_ms))
                   << std::endl;
         next_motor_status_log = std::chrono::steady_clock::now() + std::chrono::seconds(30);
       }

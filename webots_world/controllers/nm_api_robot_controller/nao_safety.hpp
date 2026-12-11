@@ -39,6 +39,20 @@ inline NaoFallKind classify_nao_fall(const std::array<double, 3> &up_body, doubl
 
 enum class NaoRecoveryAction { none, stand_up_from_front, reset_to_home };
 
+// Where a reset puts the body. A NAO that fell is set upright where it lies, so
+// one that walked into another habitat stays there; only a body that dropped
+// through the floor or left the world's ground returns to its home pad.
+enum class NaoResetPlace { where_it_lies, home_pad };
+
+inline NaoResetPlace nao_reset_place(bool left_world_or_dropped) {
+  return left_world_or_dropped ? NaoResetPlace::home_pad : NaoResetPlace::where_it_lies;
+}
+
+// Yaw (rotation about world +Z) of a Webots 3x3 row-major orientation matrix.
+inline double nao_yaw_from_orientation(const double *orientation) {
+  return std::atan2(orientation[3], orientation[0]);
+}
+
 struct NaoSafetyConfig {
   double fallen_tilt_rad = 0.87;     // 50 deg: walking never leans this far.
   double alarm_tilt_rad = 0.785;     // 45 deg: report a vestibular alarm.
