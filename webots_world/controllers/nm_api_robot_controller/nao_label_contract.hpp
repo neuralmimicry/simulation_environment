@@ -22,6 +22,15 @@
 // label j. A label whose device is absent on the simulated NAO stays silent;
 // nothing is remapped onto another channel.
 //
+// A NAO+ network (--body-io naoplus, webots_world/protos/NaoPlus.proto) also
+// has touch pads ("Head/Touch/Front", "LHand/Touch/Back", "ChestBoard/Button",
+// read through the DeviceMapper like the bumpers), hearing channels computed
+// here from the microphones' PCM ("Microphone/FrontLeft/erb03.sustained",
+// ".onset", "Hearing/ITD/low.left_leads", "Hearing/ILD/high.rear_louder"; see
+// nao_hearing.hpp) and vocal muscles ("Voice/Larynx/Cricothyroid"; see
+// nao_voice.hpp). The label file's "hearing" and "voice" blocks give the band
+// centres, sample rate and microphone and speaker positions.
+//
 // This header is Webots-free so the label handling can be tested without a
 // simulator; nao_label_io.hpp reads the devices.
 
@@ -37,6 +46,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include "nao_hearing.hpp"
+#include "nao_voice.hpp"
+
 namespace nm_webots {
 
 inline constexpr const char *kNaoLabelSensoryContract = "nao_proto_labels_v1";
@@ -49,12 +61,31 @@ struct NaoCameraRetina {
   int cols = 0;
 };
 
+// The label file's hearing block (NAO+ networks).
+struct NaoHearingSpec {
+  bool present = false;
+  double sample_rate_hz = 16000.0;
+  std::vector<double> centres_hz;
+  double itd_split_hz = 500.0;
+  double itd_limit_hz = 1400.0;
+  std::vector<NaoMicrophone> microphones;
+};
+
+// The label file's voice block (NAO+ networks).
+struct NaoVoiceSpec {
+  bool present = false;
+  double sample_rate_hz = 16000.0;
+  std::vector<NaoMicrophone> speakers;  // name and position, as for microphones
+};
+
 struct NaoLabelSet {
   std::vector<std::string> sensory;
   std::vector<std::string> outputs;
   std::vector<NaoCameraRetina> cameras;
   // LED name -> "rgb", "intensity" or "on_off" (how Webots LED::set takes it).
   std::map<std::string, std::string> led_drive;
+  NaoHearingSpec hearing;
+  NaoVoiceSpec voice;
   std::string source;
   std::string source_sha256;
 };
@@ -125,12 +156,48 @@ inline bool parse_nao_camera_cell(const std::string &label, NaoCameraCell &cell)
   return true;
 }
 
-// Event channels carry brief events (retinal ON/OFF changes, bumper taps):
-// a frame carries an event that occurred at any control step since the
-// previous frame. Every other channel is a level and carries its latest value.
+inline bool nao_label_ends_with(const std::string &label, const std::string &suffix) {
+  return label.size() >= suffix.size() &&
+         label.compare(label.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+// Event channels carry brief events (retinal ON/OFF changes, bumper taps,
+// touches and presses, sound onsets): a frame carries an event that occurred
+// at any control step since the previous frame. Every other channel is a
+// level and carries its latest value.
 inline bool nao_label_is_event(const std::string &label) {
   NaoCameraCell cell;
-  return parse_nao_camera_cell(label, cell) || label.find("/Bumper/") != std::string::npos;
+  return parse_nao_camera_cell(label, cell) || label.find("/Bumper/") != std::string::npos ||
+         label.find("/Touch/") != std::string::npos || label == "ChestBoard/Button" ||
+         (label.compare(0, 11, "Microphone/") == 0 && nao_label_ends_with(label, ".onset"));
+}
+
+inline bool nao_label_is_hearing(const std::string &label) {
+  return label.compare(0, 11, "Microphone/") == 0 || label.compare(0, 8, "Hearing/") == 0;
+}
+
+inline bool nao_label_is_voice(const std::string &label) {
+  return label.compare(0, 6, "Voice/") == 0;
+}
+
+// {"name": ..., "position": [x, y, z]} entries of a hearing or voice block.
+inline std::vector<NaoMicrophone> parse_nao_placed_devices(const nlohmann::json &list,
+                                                           const std::string &what) {
+  if (!list.is_array() || list.empty())
+    throw std::runtime_error(what + " must be a non-empty list");
+  std::vector<NaoMicrophone> devices;
+  for (const auto &entry : list) {
+    const auto position = entry.find("position");
+    if (!entry.is_object() || !entry.contains("name") || !entry["name"].is_string() ||
+        position == entry.end() || !position->is_array() || position->size() != 3)
+      throw std::runtime_error(what + " entries need a name and a 3-element position");
+    NaoMicrophone device;
+    device.name = entry["name"].get<std::string>();
+    for (std::size_t k = 0; k < 3; ++k)
+      device.position[k] = (*position)[k].get<double>();
+    devices.push_back(device);
+  }
+  return devices;
 }
 
 inline std::vector<NaoCameraRetina> nao_camera_retinas(const std::vector<std::string> &labels) {
@@ -189,6 +256,47 @@ inline NaoLabelSet parse_nao_label_set(const nlohmann::json &document) {
       set.led_drive.emplace(name, kind.get<std::string>());
     }
   }
+  const auto hearing = document.find("hearing");
+  if (hearing != document.end() && !hearing->is_null()) {
+    if (!hearing->is_object())
+      throw std::runtime_error("hearing must be an object");
+    set.hearing.present = true;
+    set.hearing.sample_rate_hz = hearing->value("sample_rate_hz", 16000.0);
+    set.hearing.itd_split_hz = hearing->value("itd_split_hz", 500.0);
+    set.hearing.itd_limit_hz = hearing->value("itd_limit_hz", 1400.0);
+    const auto centres = hearing->find("centres_hz");
+    if (centres == hearing->end() || !centres->is_array() || centres->empty())
+      throw std::runtime_error("hearing needs centres_hz");
+    for (const auto &centre : *centres)
+      set.hearing.centres_hz.push_back(centre.get<double>());
+    if (!(set.hearing.sample_rate_hz >= 8000.0) ||
+        !std::is_sorted(set.hearing.centres_hz.begin(), set.hearing.centres_hz.end()) ||
+        set.hearing.centres_hz.front() <= 0.0 ||
+        set.hearing.centres_hz.back() >= 0.5 * set.hearing.sample_rate_hz)
+      throw std::runtime_error("hearing centres_hz must rise and stay below half the sample rate");
+    set.hearing.microphones =
+        parse_nao_placed_devices(hearing->value("microphones", nlohmann::json()), "hearing microphones");
+  }
+  const auto voice = document.find("voice");
+  if (voice != document.end() && !voice->is_null()) {
+    if (!voice->is_object())
+      throw std::runtime_error("voice must be an object");
+    set.voice.present = true;
+    set.voice.sample_rate_hz = voice->value("sample_rate_hz", 16000.0);
+    set.voice.speakers =
+        parse_nao_placed_devices(voice->value("speakers", nlohmann::json()), "voice speakers");
+  }
+  const bool hears = std::any_of(set.sensory.begin(), set.sensory.end(), nao_label_is_hearing);
+  if (hears && !set.hearing.present)
+    throw std::runtime_error("hearing labels need the label file's hearing block");
+  const bool speaks = std::any_of(set.outputs.begin(), set.outputs.end(), nao_label_is_voice);
+  if (speaks && !set.voice.present)
+    throw std::runtime_error("voice labels need the label file's voice block");
+  for (const auto &label : set.outputs)
+    if (nao_label_is_voice(label) &&
+        std::none_of(nao_voice_muscle_labels().begin(), nao_voice_muscle_labels().end(),
+                     [&](const char *muscle) { return label == muscle; }))
+      throw std::runtime_error("unknown vocal muscle label " + label);
   set.source = document.value("source", std::string{});
   set.source_sha256 = document.value("source_sha256", std::string{});
   return set;

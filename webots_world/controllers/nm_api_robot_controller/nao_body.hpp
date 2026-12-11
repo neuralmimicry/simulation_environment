@@ -13,6 +13,7 @@
 #include "nao_led_drive.hpp"
 #include "nao_safety.hpp"
 #include "nao_senses.hpp"
+#include "nao_voice.hpp"
 
 #include <webots/Accelerometer.hpp>
 #include <webots/Camera.hpp>
@@ -54,9 +55,12 @@ class NaoBody {
                                          "RKneePitch", "LShoulderPitch", "RShoulderPitch",
                                          "accelerometer", "Sonar/Left", "Sonar/Right"};
     std::size_t found = 0;
-    for (int i = 0; i < robot.getNumberOfDevices(); ++i)
-      if (required.count(robot.getDeviceByIndex(i)->getName()))
+    for (int i = 0; i < robot.getNumberOfDevices(); ++i) {
+      // Null for a NAO+ Microphone: the C++ API has no class for it.
+      const webots::Device *device = robot.getDeviceByIndex(i);
+      if (device && required.count(device->getName()))
         ++found;
+    }
     return found == required.size();
   }
 
@@ -67,7 +71,8 @@ class NaoBody {
         robot_name_(std::move(robot_name)) {
     for (int i = 0; i < robot_.getNumberOfDevices(); ++i) {
       webots::Device *device = robot_.getDeviceByIndex(i);
-      devices_[device->getName()] = device;
+      if (device)
+        devices_[device->getName()] = device;
     }
     const auto &stand = nao_stand_pose();
     for (std::size_t j = 0; j < kNaoStandJoints; ++j) {
@@ -202,6 +207,20 @@ class NaoBody {
     effectors_.set_paused(paused);
     joint_drive_.set_paused(paused);
     led_drive_.set_paused(paused);
+    voice_drive_.set_paused(paused);
+  }
+
+  // NAO+ vocal muscles: output labels naming one (nao_voice.hpp) drive the
+  // voice; call before use_joint_drive, which then leaves them alone.
+  // Returns how many muscles the network has outputs for.
+  std::size_t use_voice_drive(const std::vector<std::string> &labels) {
+    voice_claimed_ = voice_drive_.configure(labels);
+    return voice_drive_.muscles();
+  }
+
+  // The vocal muscles' activation now, for the synthesiser.
+  std::array<double, kNaoVoiceMuscles> voice_activation(double sim_ms) const {
+    return voice_drive_.activation(sim_ms);
   }
 
   // LED outputs of a full-body network: output labels naming a channel of an
@@ -242,13 +261,15 @@ class NaoBody {
     stand_channel_.fill(-1);
     extra_joints_.clear();
     for (std::size_t k = 0; k < labels.size(); ++k) {
-      const bool led_channel = k < led_claimed_.size() && led_claimed_[k];
-      auto *motor = led_channel ? nullptr : dynamic_cast<webots::Motor *>(device(labels[k]));
+      // LED and vocal-muscle outputs belong to their own drives.
+      const bool claimed = (k < led_claimed_.size() && led_claimed_[k]) ||
+                           (k < voice_claimed_.size() && voice_claimed_[k]);
+      auto *motor = claimed ? nullptr : dynamic_cast<webots::Motor *>(device(labels[k]));
       NaoJointSpec spec;
       spec.label = labels[k];
       spec.present = motor != nullptr;
       if (!motor) {
-        if (!led_channel)
+        if (!claimed)
           missing.push_back(labels[k]);
         specs.push_back(spec);
         continue;
@@ -279,6 +300,7 @@ class NaoBody {
     for (std::size_t output : outputs) {
       joint_drive_.observe(output, sim_ms);
       led_drive_.observe(output, sim_ms);
+      voice_drive_.observe(output, sim_ms);
     }
   }
 
@@ -636,6 +658,7 @@ class NaoBody {
     effectors_.clear();
     joint_drive_.clear();
     led_drive_.clear();
+    voice_drive_.clear();
     safety_.on_reset();
     bounds_reported_ = false;
     std::cout << "[nm_api_robot] nao reset robot=" << robot_name_ << " reason=" << reason
@@ -839,6 +862,8 @@ class NaoBody {
   };
   NaoLedDrive led_drive_;
   std::vector<bool> led_claimed_;
+  NaoVoiceDrive voice_drive_;
+  std::vector<bool> voice_claimed_;
   std::vector<LedOut> leds_;
   bool network_eyes_ = false;
   bool eyes_status_ = true;

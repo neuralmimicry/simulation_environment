@@ -817,6 +817,7 @@ int main() {
   std::unique_ptr<InferenceWorker> worker;
   std::unique_ptr<nm_webots::NaoLabelIo> label_io;
   nm_webots::NaoLabelSet channel_labels;
+  bool nao_voice = false;
   Binding binding;
   std::vector<int> sensor_indices;
   std::vector<int> actuator_indices;
@@ -873,6 +874,15 @@ int main() {
         label_io = std::make_unique<nm_webots::NaoLabelIo>(
             robot, timestep, channel_labels, binding.camera_interval_ms, robot_name);
         auto missing_outputs = nao->use_led_drive(channel_labels.outputs, channel_labels.led_drive);
+        nao->use_voice_drive(channel_labels.outputs);
+        nao_voice = channel_labels.voice.present;
+        if (const auto *audio = label_io->audio()) {
+          // Vocal muscles without a speaker to sound through stay silent.
+          if (!audio->speaks())
+            for (const auto &label : channel_labels.outputs)
+              if (nm_webots::nao_label_is_voice(label))
+                missing_outputs.push_back(label);
+        }
         const auto missing_joints = nao->use_joint_drive(channel_labels.outputs);
         missing_outputs.insert(missing_outputs.end(), missing_joints.begin(), missing_joints.end());
         std::cout << "[nm_api_robot] nao label channels robot=" << robot_name
@@ -889,7 +899,31 @@ int main() {
         for (std::size_t i = 0; i < channel_labels.cameras.size(); ++i)
           std::cout << (i ? "," : "") << channel_labels.cameras[i].camera << ":"
                     << channel_labels.cameras[i].cols << "x" << channel_labels.cameras[i].rows;
-        std::cout << " camera_period_ms=" << label_io->camera_period_ms() << std::endl;
+        std::cout << " camera_period_ms=" << label_io->camera_period_ms();
+        if (const auto *audio = label_io->audio())
+          std::cout << " " << audio->describe()
+                    << " microphones_missing=" << nm_webots::NaoLabelIo::join(audio->missing_microphones())
+                    << " speakers_missing=" << nm_webots::NaoLabelIo::join(audio->missing_speakers());
+        std::cout << " uncovered_devices=" << nm_webots::NaoLabelIo::join(label_io->uncovered())
+                  << std::endl;
+        if (!label_io->uncovered().empty())
+          std::cerr << "[nm_api_robot] nao device channels without a neuron robot=" << robot_name
+                    << " channels=" << nm_webots::NaoLabelIo::join(label_io->uncovered())
+                    << " (every device channel needs one; regenerate the network for this body)\n";
+      }
+      if (nao && !label_contract(binding)) {
+        // A NAO on the shared SNN's 32/16 contract: NAO+ devices it has no
+        // channel for stay unconnected until the owner approves an
+        // expanded contract.
+        const auto plus = nm_webots::nao_plus_devices();
+        if (plus.any())
+          std::cout << "[nm_api_robot] nao+ devices unconnected robot=" << robot_name
+                    << " contract=" << binding.sensory_encoder << "/" << binding.motor_decoder
+                    << " touch=" << nm_webots::NaoLabelIo::join(plus.touch)
+                    << " microphones=" << nm_webots::NaoLabelIo::join(plus.microphones)
+                    << " speakers=" << nm_webots::NaoLabelIo::join(plus.speakers)
+                    << " (not read or driven; pending owner approval of an expanded contract)"
+                    << std::endl;
       }
       if (nao) {
         nao->set_network(binding.network_id);
@@ -971,7 +1005,12 @@ int main() {
       const std::array<float, nm_webots::kNaoSenseChannels> *senses = nullptr;
       if (label_io) {
         nao->observe_posture(sim_ms);
-        label_io->sample();
+        if (nao_voice) {
+          const auto voice = nao->voice_activation(sim_ms);
+          label_io->sample(&voice);
+        } else {
+          label_io->sample();
+        }
       } else {
         senses = &nao->sense(sim_ms);
       }

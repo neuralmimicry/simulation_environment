@@ -5,12 +5,15 @@
 #include "coalesced_frame_metrics.hpp"
 #include "exploration_gate.hpp"
 #include "inference_retry_policy.hpp"
+#include "nao_audio_path.hpp"
 #include "nao_effectors.hpp"
+#include "nao_hearing.hpp"
 #include "nao_joint_drive.hpp"
 #include "nao_led_drive.hpp"
 #include "nao_label_contract.hpp"
 #include "nao_safety.hpp"
 #include "nao_senses.hpp"
+#include "nao_voice.hpp"
 #include "neural_effectors.hpp"
 
 #include <algorithm>
@@ -545,10 +548,11 @@ void test_nao_label_contract() {
   std::ifstream file("../../configs/nao_connectome_labels.json");
   assert(file);
   const auto set = nm_webots::parse_nao_label_set(nlohmann::json::parse(file));
-  // The full-body network: 250 DeviceMapper channels plus the inertial unit,
-  // 40 motors plus 17 LED channels.
-  assert(set.sensory.size() == 253);
-  assert(set.outputs.size() == 57);
+  // The NAO+ network: 250 DeviceMapper channels plus the inertial unit, the
+  // 10 touch pads and 140 hearing channels; 40 motors, 17 LED channels and 8
+  // vocal muscles.
+  assert(set.sensory.size() == 403);
+  assert(set.outputs.size() == 65);
   assert(set.source_sha256.size() == 64);
   assert(set.cameras.size() == 2);
   for (const auto &camera : set.cameras) {
@@ -558,14 +562,39 @@ void test_nao_label_contract() {
   std::size_t events = 0;
   for (const auto &label : set.sensory)
     events += nm_webots::nao_label_is_event(label) ? 1 : 0;
-  assert(events == 2 * 96 + 4);  // Retina ON/OFF cells plus four foot bumpers.
+  // Retina ON/OFF cells, four foot bumpers, ten touch pads, 64 sound onsets.
+  assert(events == 2 * 96 + 4 + 10 + 64);
   assert(set.sensory.front() == "CameraBottom.on.r00c00");
   assert(set.sensory[249] == "gyro.z");
-  assert(set.sensory.back() == "inertial unit.yaw");
+  assert(set.sensory[252] == "inertial unit.yaw");
+  assert(set.sensory[253] == "ChestBoard/Button");
+  assert(set.sensory[263] == "Microphone/FrontLeft/erb00.sustained");
+  assert(set.sensory.back() == "Hearing/ILD/high.rear_louder");
   assert(set.outputs.front() == "HeadPitch");
   assert(set.outputs[39] == "RWristYaw");
   assert(set.outputs[40] == "ChestBoard/Led.r");
-  assert(set.outputs.back() == "RFoot/Led.b");
+  assert(set.outputs[56] == "RFoot/Led.b");
+  assert(set.outputs[57] == "Voice/Respiration/Expiration");
+  assert(set.outputs.back() == "Voice/Lips/Rounding");
+  assert(set.hearing.present && set.hearing.centres_hz.size() == 16);
+  assert(near(set.hearing.sample_rate_hz, 16000.0));
+  assert(set.hearing.microphones.size() == 4);
+  assert(set.hearing.microphones[0].name == "Microphone/FrontLeft");
+  const auto centres = nm_webots::nao_hearing_band_centres(16, 100.0, 7000.0);
+  for (std::size_t b = 0; b < centres.size(); ++b)
+    assert(near(set.hearing.centres_hz[b], centres[b], 1e-3));  // Generator and encoder agree.
+  assert(set.voice.present && set.voice.speakers.size() == 2);
+  // Every hearing label is one the encoder recognises.
+  nm_webots::NaoHearing hearing;
+  nm_webots::NaoHearingConfig hearing_config;
+  hearing_config.centres_hz = set.hearing.centres_hz;
+  hearing.configure(hearing_config, set.hearing.microphones, set.sensory);
+  assert(hearing.names().size() == 140);
+  assert(nm_webots::nao_label_is_event("Head/Touch/Middle"));
+  assert(nm_webots::nao_label_is_event("ChestBoard/Button"));
+  assert(nm_webots::nao_label_is_event("Microphone/RearLeft/erb04.onset"));
+  assert(!nm_webots::nao_label_is_event("Microphone/RearLeft/erb04.sustained"));
+  assert(!nm_webots::nao_label_is_event("Hearing/ITD/low.left_leads"));
   assert(set.led_drive.size() == 7);
   assert(set.led_drive.at("Ears/Led/Left") == "intensity");
   assert(set.led_drive.at("Face/Led/Right") == "rgb");
@@ -604,6 +633,22 @@ void test_nao_label_contract() {
     refused = true;
   }
   assert(refused);
+  // Hearing labels need the hearing block; vocal labels must name a muscle.
+  for (const auto &document :
+       {nlohmann::json{{"sensory_nodes", {"Microphone/FrontLeft/erb00.onset"}},
+                       {"output_nodes", {"HeadYaw"}}},
+        nlohmann::json{{"sensory_nodes", {"gyro.x"}}, {"output_nodes", {"Voice/Larynx/Adduction"}}},
+        nlohmann::json{{"sensory_nodes", {"gyro.x"}},
+                       {"output_nodes", {"Voice/Larynx/Whistle"}},
+                       {"voice", {{"speakers", {{{"name", "Speaker/Left"}, {"position", {0, 0.07, 0}}}}}}}}}) {
+    refused = false;
+    try {
+      nm_webots::parse_nao_label_set(document);
+    } catch (const std::runtime_error &) {
+      refused = true;
+    }
+    assert(refused);
+  }
 
   // Labels map by name; a label the body lacks stays silent, never remapped.
   const std::vector<std::string> labels{"Sonar/Left", "HeadTouch/Front", "CameraTop.on.r00c00",
@@ -632,6 +677,305 @@ void test_nao_label_contract() {
   sample = frame.take();
   assert(sample[2] == 0.0f && sample[3] == 0.0f);  // Held events were cleared.
   assert(sample[4] == 0.0f);                        // A NaN reading never spikes.
+}
+
+// NAO+ microphones (head-slot frame, Aldebaran V5/V6 positions).
+std::vector<nm_webots::NaoMicrophone> naoplus_microphones() {
+  return {{"Microphone/FrontLeft", {0.0206, 0.0309, 0.04507}},
+          {"Microphone/FrontRight", {0.0206, -0.0309, 0.04507}},
+          {"Microphone/RearLeft", {-0.0215, 0.0558, 0.02387}},
+          {"Microphone/RearRight", {-0.0215, -0.0558, 0.02387}}};
+}
+
+std::vector<std::string> naoplus_hearing_labels(std::size_t bands) {
+  std::vector<std::string> labels;
+  for (const auto &mic : naoplus_microphones())
+    for (std::size_t b = 0; b < bands; ++b) {
+      std::ostringstream band;
+      band << std::setw(2) << std::setfill('0') << b;
+      labels.push_back(mic.name + "/erb" + band.str() + ".sustained");
+      labels.push_back(mic.name + "/erb" + band.str() + ".onset");
+    }
+  for (const char *group : {"low", "mid"})
+    for (const char *dir : {"left", "right", "front", "rear"})
+      labels.push_back(std::string("Hearing/ITD/") + group + "." + dir + "_leads");
+  for (const char *dir : {"left", "right", "front", "rear"})
+    labels.push_back(std::string("Hearing/ILD/high.") + dir + "_louder");
+  return labels;
+}
+
+struct HearingRig {
+  nm_webots::NaoHearing hearing;
+  std::vector<std::string> labels = naoplus_hearing_labels(16);
+  std::vector<float> values;
+  double fs = 16000.0;
+  std::size_t t = 0;  // samples fed so far
+
+  HearingRig() {
+    nm_webots::NaoHearingConfig config;
+    config.centres_hz = nm_webots::nao_hearing_band_centres(16, 100.0, 7000.0);
+    hearing.configure(config, naoplus_microphones(), labels);
+    values.assign(hearing.names().size(), 0.0f);
+  }
+
+  // Feed `ms` of sound: signal(mic, t_seconds), one 8 ms block at a time.
+  template <typename Signal>
+  void feed(double ms, Signal signal) {
+    const std::size_t blocks = static_cast<std::size_t>(ms / 8.0);
+    std::vector<std::vector<float>> pcm(4, std::vector<float>(128));
+    for (std::size_t block = 0; block < blocks; ++block) {
+      for (std::size_t m = 0; m < 4; ++m)
+        for (std::size_t s = 0; s < 128; ++s)
+          pcm[m][s] = static_cast<float>(signal(m, static_cast<double>(t + s) / fs));
+      t += 128;
+      hearing.process({pcm[0].data(), pcm[1].data(), pcm[2].data(), pcm[3].data()}, 128);
+      hearing.take_step_values(values.data());
+    }
+  }
+
+  float value(const std::string &label) const {
+    const auto &names = hearing.names();
+    const auto found = std::find(names.begin(), names.end(), label);
+    assert(found != names.end());
+    return values[static_cast<std::size_t>(found - names.begin())];
+  }
+};
+
+void test_nao_hearing() {
+  const auto centres = nm_webots::nao_hearing_band_centres(16, 100.0, 7000.0);
+  assert(centres.size() == 16 && near(centres.front(), 100.0, 1e-9) && near(centres.back(), 7000.0, 1e-6));
+  for (std::size_t b = 1; b < centres.size(); ++b)  // Equal steps on the ERB-rate scale.
+    assert(near(nm_webots::nao_erb_rate(centres[b]) - nm_webots::nao_erb_rate(centres[b - 1]),
+                nm_webots::nao_erb_rate(centres[1]) - nm_webots::nao_erb_rate(centres[0]), 1e-9));
+
+  // A tone at a band centre: that band reads the tone's level, distant bands
+  // stay near the floor; the sustained channel maps dB FS onto [0, 1].
+  constexpr double kPi = 3.14159265358979323846;
+  HearingRig tone;
+  const double fc = centres[7];
+  tone.feed(400.0, [&](std::size_t, double t) { return 0.1 * std::sin(2.0 * kPi * fc * t); });
+  const double expected_db = 20.0 * std::log10(0.1 / std::sqrt(2.0));
+  assert(std::fabs(tone.hearing.level_db(0, 7) - expected_db) < 1.0);
+  assert(tone.hearing.level_db(0, 0) < expected_db - 30.0);
+  assert(tone.hearing.level_db(0, 15) < expected_db - 30.0);
+  for (std::size_t b = 0; b < 16; ++b)
+    assert(tone.hearing.level_db(0, b) <= tone.hearing.level_db(0, 7) + 1e-9);
+  assert(near(tone.value("Microphone/FrontLeft/erb07.sustained"), (expected_db + 70.0) / 60.0, 0.02));
+  assert(tone.value("Microphone/FrontLeft/erb07.onset") < 0.05);  // Steady: adapted.
+
+  // Onset: silence, then a tone; the onset fires in the first block and fades.
+  HearingRig onset;
+  onset.feed(200.0, [](std::size_t, double) { return 0.0; });
+  assert(onset.value("Microphone/RearRight/erb07.onset") == 0.0f);
+  onset.feed(16.0, [&](std::size_t, double t) { return 0.1 * std::sin(2.0 * kPi * fc * t); });
+  assert(onset.value("Microphone/RearRight/erb07.onset") > 0.9f);
+  onset.feed(400.0, [&](std::size_t, double t) { return 0.1 * std::sin(2.0 * kPi * fc * t); });
+  assert(onset.value("Microphone/RearRight/erb07.onset") < 0.05f);
+
+  // ITD: a low sound reaching the left microphones two samples (125 us)
+  // before the right ones reads as left-leading, not right; front and rear
+  // microphones hear it at the same time.
+  const auto low = [&](double t) {
+    return 0.05 * (std::sin(2.0 * kPi * centres[1] * t) + std::sin(2.0 * kPi * centres[2] * t) +
+                   std::sin(2.0 * kPi * centres[3] * t));
+  };
+  HearingRig itd;
+  itd.feed(400.0, [&](std::size_t m, double t) {
+    const bool right = m == 1 || m == 3;
+    return low(right ? t - 2.0 / 16000.0 : t);
+  });
+  assert(itd.value("Hearing/ITD/low.left_leads") > 0.3f);
+  assert(itd.value("Hearing/ITD/low.right_leads") == 0.0f);
+  assert(itd.value("Hearing/ITD/low.front_leads") < 0.05f && itd.value("Hearing/ITD/low.rear_leads") < 0.05f);
+  // The mid bands hear the 381 Hz component on their skirts: same side.
+  assert(itd.value("Hearing/ITD/mid.right_leads") == 0.0f);
+  // The same sound from the right flips the code.
+  HearingRig itd_right;
+  itd_right.feed(400.0, [&](std::size_t m, double t) {
+    const bool left = m == 0 || m == 2;
+    return low(left ? t - 2.0 / 16000.0 : t);
+  });
+  assert(itd_right.value("Hearing/ITD/low.right_leads") > 0.3f);
+  assert(itd_right.value("Hearing/ITD/low.left_leads") == 0.0f);
+
+  // ILD: a high tone 10 dB louder at the left microphones.
+  HearingRig ild;
+  ild.feed(400.0, [&](std::size_t m, double t) {
+    const double gain = (m == 0 || m == 2) ? 1.0 : std::pow(10.0, -10.0 / 20.0);
+    return 0.1 * gain * std::sin(2.0 * kPi * centres[12] * t);
+  });
+  assert(ild.value("Hearing/ILD/high.left_louder") > 0.8f);
+  assert(ild.value("Hearing/ILD/high.right_louder") == 0.0f);
+  assert(ild.value("Hearing/ILD/high.front_louder") < 0.05f);
+  // Silence carries no direction.
+  HearingRig quiet;
+  quiet.feed(200.0, [](std::size_t, double) { return 0.0; });
+  for (std::size_t c = 128; c < 140; ++c)
+    assert(quiet.values[c] == 0.0f);
+}
+
+void test_nao_voice() {
+  using nm_webots::NaoVoiceMuscle;
+  std::array<double, nm_webots::kNaoVoiceMuscles> rest{};
+  const auto quiet = nm_webots::nao_voice_params(rest);
+  assert(quiet.pressure == 0.0 && quiet.voicing == 0.0);
+  auto tense = rest;
+  tense[nm_webots::kCricothyroid] = 1.0;
+  auto slack = rest;
+  slack[nm_webots::kThyroarytenoid] = 1.0;
+  assert(nm_webots::nao_voice_params(tense).f0_hz > 1.9 * quiet.f0_hz);
+  assert(nm_webots::nao_voice_params(slack).f0_hz < 0.55 * quiet.f0_hz);
+  auto open = rest;
+  open[nm_webots::kJawOpening] = 1.0;
+  assert(nm_webots::nao_voice_params(open).formant_hz[0] > quiet.formant_hz[0] + 500.0);
+  // Formants stay ordered and in range for any muscle state.
+  std::uint64_t seed = 7;
+  for (int trial = 0; trial < 2000; ++trial) {
+    std::array<double, nm_webots::kNaoVoiceMuscles> a{};
+    for (auto &value : a) {
+      seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+      value = static_cast<double>(seed >> 11) * (1.0 / 9007199254740992.0);
+    }
+    const auto p = nm_webots::nao_voice_params(a);
+    assert(p.formant_hz[0] >= 250.0 && p.formant_hz[0] <= 1100.0);
+    assert(p.formant_hz[1] >= p.formant_hz[0] + 150.0 - 1e-9 && p.formant_hz[1] <= 3000.0);
+    assert(p.formant_hz[2] >= p.formant_hz[1] + 200.0 - 1e-9 && p.formant_hz[2] <= 3600.0);
+    assert(p.f0_hz >= 120.0 && p.f0_hz <= 720.0);
+    assert(p.voicing >= 0.0 && p.voicing <= 1.0);
+  }
+
+  // The drive claims exactly the vocal muscle labels; spikes raise a muscle's
+  // activation, which decays; a mirror hold silences and clears it.
+  const std::vector<std::string> labels{"HeadYaw", "Voice/Larynx/Adduction", "Face/Led/Left.r",
+                                        "Voice/Respiration/Expiration", "Voice/Lips/Rounding"};
+  nm_webots::NaoVoiceDrive drive;
+  const auto claimed = drive.configure(labels);
+  assert((claimed == std::vector<bool>{false, true, false, true, true}));
+  assert(drive.muscles() == 3 && drive.is_voice_channel(1) && !drive.is_voice_channel(0));
+  drive.observe(0, 0.0);  // Not a vocal channel: ignored.
+  drive.observe(1, 0.0);
+  drive.observe(1, 0.0);
+  auto a = drive.activation(0.0);
+  assert(near(a[nm_webots::kAdduction], 2.0 / 3.0));
+  assert(a[nm_webots::kExpiration] == 0.0);
+  a = drive.activation(250.0);
+  assert(near(a[nm_webots::kAdduction], 2.0 / 3.0 * std::exp(-1.0), 1e-9));
+  for (int i = 0; i < 10; ++i)
+    drive.observe(3, 300.0);
+  assert(near(drive.activation(300.0)[nm_webots::kExpiration], 1.0));  // Capped.
+  drive.set_paused(true);
+  assert(drive.activation(300.0)[nm_webots::kExpiration] == 0.0);
+  drive.observe(3, 310.0);
+  assert(drive.activation(310.0)[nm_webots::kExpiration] == 0.0);
+  drive.set_paused(false);
+
+  // Babbling: random spikes on the vocal muscles make sound; no breath, none.
+  const auto rms = [](const std::vector<float> &x) {
+    double e = 0.0;
+    for (float v : x)
+      e += static_cast<double>(v) * v;
+    return std::sqrt(e / static_cast<double>(x.size()));
+  };
+  nm_webots::NaoVoiceDrive babble_drive;
+  std::vector<std::string> all;
+  for (const char *muscle : nm_webots::nao_voice_muscle_labels())
+    all.emplace_back(muscle);
+  babble_drive.configure(all);
+  nm_webots::NaoVoiceSynth synth(16000.0);
+  std::vector<float> sound, block(128);
+  for (int step = 0; step < 250; ++step) {  // 2 s of 8 ms steps
+    const double now = step * 8.0;
+    for (std::size_t m = 0; m < all.size(); ++m) {
+      seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+      if ((seed >> 40) % 100 < (m < 2 ? 12u : 6u))
+        babble_drive.observe(m, now);
+    }
+    synth.render(nm_webots::nao_voice_params(babble_drive.activation(now)), block.data(), block.size());
+    sound.insert(sound.end(), block.begin(), block.end());
+  }
+  assert(rms(sound) > 0.02);
+  assert(std::all_of(sound.begin(), sound.end(), [](float v) { return std::isfinite(v) && std::fabs(v) <= 1.0f; }));
+  nm_webots::NaoVoiceSynth mute(16000.0);
+  std::vector<float> silence(1600);
+  mute.render(nm_webots::nao_voice_params(rest), silence.data(), silence.size());
+  assert(rms(silence) < 1e-4);
+
+  // The robot hears itself: a voiced vowel (f0 near 300 Hz) through the stub
+  // room lifts the bands of its harmonics at every microphone, not the band
+  // below f0 or the top band, and the onset fires.
+  auto vowel = rest;
+  vowel[nm_webots::kExpiration] = 0.8;
+  vowel[nm_webots::kAdduction] = 1.0;
+  vowel[nm_webots::kJawOpening] = 0.6;
+  nm_webots::NaoSelfHearingStub room;
+  room.configure(naoplus_microphones(), {{"Speaker/Left", {0.0, 0.07, 0.0015}}, {"Speaker/Right", {0.0, -0.07, 0.0015}}},
+                 16000.0);
+  HearingRig self;
+  nm_webots::NaoVoiceSynth voice(16000.0);
+  std::vector<std::vector<float>> mics;
+  float onset_peak = 0.0f;
+  for (int step = 0; step < 50; ++step) {
+    voice.render(nm_webots::nao_voice_params(step < 10 ? rest : vowel), block.data(), block.size());
+    room.render(block.data(), block.size(), mics);
+    self.hearing.process({mics[0].data(), mics[1].data(), mics[2].data(), mics[3].data()}, block.size());
+    self.hearing.take_step_values(self.values.data());
+    onset_peak = std::max(onset_peak, self.value("Microphone/FrontLeft/erb04.onset"));
+  }
+  for (const char *mic : {"FrontLeft", "FrontRight", "RearLeft", "RearRight"}) {
+    const std::string name = std::string("Microphone/") + mic;
+    assert(self.value(name + "/erb04.sustained") > 0.25f);  // 381 Hz
+    assert(self.value(name + "/erb06.sustained") > 0.25f);  // 692 Hz, near F1
+    assert(self.value(name + "/erb00.sustained") == 0.0f);  // 100 Hz, below f0
+    assert(self.value(name + "/erb15.sustained") == 0.0f);  // 7 kHz
+  }
+  assert(onset_peak > 0.9f);
+}
+
+void test_nao_audio_path() {
+  // int16 little-endian, full scale 32767; float32 as is.
+  const unsigned char s16[] = {0xFF, 0x7F, 0x01, 0x80, 0x00, 0x00, 0x00, 0x40};
+  std::vector<float> out;
+  assert(nm_webots::nao_pcm_to_float(s16, sizeof(s16), nm_webots::NaoPcmFormat::int16, out) == 4);
+  assert(near(out[0], 1.0) && near(out[1], -1.0) && out[2] == 0.0f && near(out[3], 16384.0 / 32767.0));
+  const float f32[] = {0.25f, -0.5f};
+  out.clear();
+  assert(nm_webots::nao_pcm_to_float(f32, sizeof(f32), nm_webots::NaoPcmFormat::float32, out) == 2);
+  assert(out[0] == 0.25f && out[1] == -0.5f);
+  nm_webots::NaoPcmFormat format;
+  assert(nm_webots::parse_nao_pcm_format("float32", format) && format == nm_webots::NaoPcmFormat::float32);
+  assert(!nm_webots::parse_nao_pcm_format("mp3", format));
+
+  // 48 kHz to 16 kHz: a 1 kHz tone passes, a 20 kHz tone (which would alias
+  // to 4 kHz) is removed.
+  constexpr double kPi = 3.14159265358979323846;
+  const auto through = [&](double hz) {
+    nm_webots::NaoDecimator decimator;
+    decimator.configure(3, 48000.0);
+    std::vector<float> in(48000), kept;
+    for (std::size_t i = 0; i < in.size(); ++i)
+      in[i] = static_cast<float>(std::sin(2.0 * kPi * hz * i / 48000.0));
+    decimator.process(in.data(), in.size(), kept);
+    assert(kept.size() == 16000);
+    double e = 0.0;
+    for (std::size_t i = 4000; i < kept.size(); ++i)
+      e += static_cast<double>(kept[i]) * kept[i];
+    return std::sqrt(e / static_cast<double>(kept.size() - 4000));
+  };
+  assert(std::fabs(through(1000.0) - std::sqrt(0.5)) < 0.02);
+  assert(through(20000.0) < 0.01 * std::sqrt(0.5));
+
+  // The stub room delays each path by distance / c and scales it by 1 / d.
+  nm_webots::NaoSelfHearingStub room;
+  room.configure({{"Microphone/Near", {0.0, 0.0, 0.0}}, {"Microphone/Far", {0.343, 0.0, 0.0}}},
+                 {{"Speaker", {0.0, 0.0, 0.0}}}, 16000.0, -200.0);
+  std::vector<float> click(32, 0.0f);
+  click[0] = 1.0f;
+  std::vector<std::vector<float>> mics;
+  room.render(click.data(), click.size(), mics);
+  assert(near(mics[0][0], 0.0178 / 0.02, 1e-4));  // Near field clamped at 2 cm.
+  // 0.343 m is 1 ms, 16 samples, later.
+  assert(near(mics[1][16], 0.0178 / 0.343, 1e-4));
+  assert(std::fabs(mics[1][15]) < 1e-9 && std::fabs(mics[1][17]) < 1e-9);
 }
 
 // nao_proto_joints_v1: each joint's output is one agonist muscle.
@@ -796,5 +1140,8 @@ int main() {
   test_nao_label_contract();
   test_nao_led_drive();
   test_nao_joint_drive();
+  test_nao_hearing();
+  test_nao_voice();
+  test_nao_audio_path();
   std::cout << "nm_api_robot_controller tests passed" << std::endl;
 }
