@@ -13,8 +13,11 @@
 // at camera_interval_ms, contact and range sensors at 32 ms, as on the
 // shared NAO. The inertial unit, which the DeviceMapper does not read, is
 // added here for full-body networks: "inertial unit.roll" .pitch .yaw on the
-// mapper's symmetric angle scale (nao_angle_unit).
+// mapper's symmetric angle scale (nao_angle_unit). A NAO+ network's touch
+// pads come through the mapper like the bumpers; its hearing channels come
+// from NaoAudio (nao_audio_io.hpp), which also plays the voice.
 
+#include "nao_audio_io.hpp"
 #include "nao_label_contract.hpp"
 
 #include <device_mapper.hpp>
@@ -36,6 +39,8 @@
 #include <cstdlib>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -63,7 +68,8 @@ class NaoLabelIo {
     std::map<std::string, webots::Device *> devices;
     for (int i = 0; i < robot.getNumberOfDevices(); ++i) {
       webots::Device *device = robot.getDeviceByIndex(i);
-      devices.emplace(device->getName(), device);
+      if (device)  // Null for a Microphone: the C++ API has no class for it.
+        devices.emplace(device->getName(), device);
     }
 
     // Provided channels: the mapper's, then the inertial unit angles the
@@ -81,6 +87,28 @@ class NaoLabelIo {
       unit->enable(timestep_ms_);
       inertial_.push_back({unit, axis});
       provided_names.push_back(label);
+    }
+    // NAO+ hearing channels, computed from the microphones' PCM.
+    hearing_offset_ = provided_names.size();
+    if (labels.hearing.present || labels.voice.present) {
+      audio_ = std::make_unique<NaoAudio>(timestep_ms_, sampling_period(32), labels, robot_name_);
+      const auto &hearing = audio_->hearing_names();
+      provided_names.insert(provided_names.end(), hearing.begin(), hearing.end());
+    }
+    // Device channels of this body that no label takes (owner rule: every
+    // device channel has a neuron); reported, and checked statically by
+    // scripts/check_shared_world_contract.py.
+    const std::set<std::string> labelled(labels.sensory.begin(), labels.sensory.end());
+    for (std::size_t i = 0; i < mapper_size_; ++i)
+      if (!labelled.count(provided_names[i]))
+        uncovered_.push_back(provided_names[i]);
+    const NaoPlusDevices plus = nao_plus_devices();
+    for (const auto &mic : plus.microphones) {
+      const bool heard = std::any_of(labels.sensory.begin(), labels.sensory.end(), [&](const auto &label) {
+        return label.compare(0, mic.size() + 1, mic + "/") == 0;
+      });
+      if (!heard)
+        uncovered_.push_back(mic);
     }
     plan_ = plan_nao_labels(labels.sensory, provided_names);
     frame_.configure(labels.sensory, plan_.source_index);
@@ -104,12 +132,15 @@ class NaoLabelIo {
     }
   }
 
-  // Read every labelled channel once per control step.
-  void sample() {
+  // Read every labelled channel once per control step. `voice` is the vocal
+  // muscles' activation (NAO+), played before the microphones are read.
+  void sample(const std::array<double, kNaoVoiceMuscles> *voice = nullptr) {
     mapper_.fill_sensors(provided_);  // Writes the first mapper_size_ entries.
     for (std::size_t j = 0; j < inertial_.size(); ++j)
       provided_[mapper_size_ + j] =
           nao_angle_unit(inertial_[j].unit->getRollPitchYaw()[inertial_[j].axis]);
+    if (audio_)
+      audio_->step(voice, provided_.data() + hearing_offset_);
     for (std::size_t i = 0; i < readers_.size(); ++i)
       unreadable_[i] = readers_[i].device && !std::isfinite(read(readers_[i]));
     frame_.observe(provided_, &unreadable_);
@@ -128,6 +159,9 @@ class NaoLabelIo {
   std::vector<float> take() { return frame_.take(); }
 
   const NaoLabelPlan &plan() const { return plan_; }
+  const NaoAudio *audio() const { return audio_.get(); }
+  // Device channels of the body without a label (should be empty).
+  const std::vector<std::string> &uncovered() const { return uncovered_; }
   int camera_period_ms() const { return camera_period_ms_; }
   std::size_t size() const { return frame_.size(); }
 
@@ -223,6 +257,9 @@ class NaoLabelIo {
   std::vector<bool> unreadable_;
   std::vector<std::string> labels_;
   std::vector<RawReader> readers_;
+  std::size_t hearing_offset_ = 0;
+  std::unique_ptr<NaoAudio> audio_;
+  std::vector<std::string> uncovered_;
   int camera_period_ms_ = 64;
   std::uint64_t samples_ = 0;
 };

@@ -10,12 +10,16 @@ its sensory frames. While the brain answers a stimulus mirrored from Gail,
 AARNN defers frames, and the NAO stops starting new actions and stands.
 
 A second NAO, slot `AARNN_NETWORK_NAO_0`, shares the play area. Its brain is
-the `nao_0` network: the full-body NAO network (aarnn_rust
-`configs/networks/nao_webots_body.network.json`) registered in the same
+the `nao_0` network: the NAO+ body network (aarnn_rust
+`configs/networks/nao_plus_body.network.json`) registered in the same
 distributed AARNN engine and reached through the same AARNN API path. That
-network has a neuron for every physical sensor and actuator of the NAO
-(253 in, 57 out), and the body drives it through those labelled channels.
+network has a neuron for every sensor and actuator channel of the body
+(403 in, 65 out), and the body drives it through those labelled channels.
 See [The second NAO](#the-second-nao).
+
+Both NAOs are NAO+ bodies (`webots_world/protos/NaoPlus.proto`): the Webots
+NAO plus head microphones, ear loudspeakers, head and hand touch pads and the
+chest button. See [NAO+](#nao-neuralmimicrys-nao).
 
 This replaces the earlier embodiment, which reused a Hexapod and drove 32 of
 its raw sensors and 16 of its 18 motors directly. The channel semantics change
@@ -285,14 +289,17 @@ effects (lamp light, dock glow) reach the NAO through vision.
 | Network | `neuralmimicry-shared-snn` | `nao_0` |
 | Home pad | (0.35, −5.62), facing west | (−1.65, −5.30), facing east |
 | Sampling | fleet-wide 100 ms | 250 ms (`inference_interval_ms`) |
-| Contract | `nao_senses_v1` / `nao_descending_v1` (32 / 16) | `nao_proto_labels_v1` / `nao_proto_joints_v1` (253 / 57) |
+| Body | NAO+ (its NAO+ devices unconnected) | NAO+ |
+| Contract | `nao_senses_v1` / `nao_descending_v1` (32 / 16) | `nao_proto_labels_v1` / `nao_proto_joints_v1` (403 / 65) |
 | Cameras | CameraTop, 16x12 retina pooled to 6 channels, 64 ms | both, 8x6 ON/OFF cells each, `camera_interval_ms` |
 | Reset region | the pen | the pen |
 
 - **Meeting.** The two home pads are about 2 m apart and face each other, so
   each NAO starts inside the other's sonar and camera range. They can push,
-  bump and see each other. Neither has a conspecific sense: the other NAO is
-  sonar echoes, retinal events and contact, like any moving object.
+  bump and see each other, and nao_0 can hear the other's footsteps and
+  contacts once the world runs with simulated acoustics. Neither has a
+  conspecific sense: the other NAO is sonar echoes, retinal events, sound and
+  contact, like any moving object.
 - **Play area.** Both NAOs are play-area `occupants`. The rover takes turns
   visiting whichever NAO is inside the pen; either NAO's own contact charges
   the dock; nudges, rearrangement and upkeep keep clear of every robot whose
@@ -327,21 +334,51 @@ effects (lamp light, dock glow) reach the NAO through vision.
   per frame were 1.15 at 64 ms and 1.31 at 256 ms. Check `world clock pace`
   on sm00 after the deploy.
 
+  NAO+ against the stock NAO (11 Dec). Setup:
+  - Both NAOs used the same body.
+  - nao_0 was bound at 403 / 65, babbling (random vocal-muscle spikes every
+    0.5 s) and hearing itself through `NM_NAO_STUB_ACOUSTICS=1`.
+  - Each run was 20 sim-s.
+  - The runs went in the order NAO+, stock NAO, NAO+, at load average 23–28.
+
+  | Body (both NAOs) | CPU-s per sim-s | Pace |
+  |---|---|---|
+  | NAO+, first run | 25.6 | 0.055x |
+  | Stock NAO | 16.9 | 0.106x |
+  | NAO+, second run | 12.5 | 0.125x |
+
+  The two NAO+ runs differ by a factor of two, more than NAO+ and the stock
+  NAO differ. The host load sets these numbers, and NAO+ adds no cost this
+  measurement can resolve.
+
+  I sampled each process during the second NAO+ run:
+  - The simulator used about 0.96 cores.
+  - Each robot controller used at most 2 CPU-s in the whole run, under
+    0.1 CPU-s per sim-s. For nao_0 that includes the cochlea, the voice and
+    the stub acoustics.
+
+  The ten touch pads per robot are small bumper boxes without physics.
+
 ### nao_0's channels: one neuron per device
 
 Owner rule (11 Dec): a NAO network has at least one sensory or motor neuron
 for every physical sensor and actuator of the robot. No device is dropped or
 merged to fit, and channels are never aligned by position. `nao_0`'s network
-is generated from the Webots R2025a `Nao.proto` by aarnn_rust
-`scripts/build_nao_network_json.py --body-io webots_body`. It names each
+is generated from the Webots R2025a `Nao.proto` and `NaoPlus.proto` by
+aarnn_rust `scripts/build_nao_network_json.py --body-io naoplus`. Its first
+253 inputs and 57 outputs are the stock NAO's (bit-identical to the earlier
+`--body-io webots_body` network); the NAO+ channels follow. It names each
 neuron after its device channel, and
 `webots_world/configs/nao_connectome_labels.json` carries those names in
 network order (`scripts/export_nao_channel_labels.py` writes and checks it).
 The controller matches channels by name (`nao_label_contract.hpp`): frame
 index *i* is label *i*, and output *j* drives the motor or LED channel named by
 label *j*. A label with no device on the body stays silent and is reported in
-the startup log. `scripts/check_shared_world_contract.py` fails if any device
-channel of the simulated NAO lacks a neuron.
+the startup log, as is any device channel without a label
+(`uncovered_devices`). `scripts/check_shared_world_contract.py` fails if any
+device channel of the simulated NAO+ lacks a neuron, if the label file was not
+generated from this repository's `NaoPlus.proto`, or if it has fewer than 8
+cochlear bands per microphone.
 
 | Webots device (104 enumerated) | Neurons | Encoding |
 |---|---|---|
@@ -354,11 +391,15 @@ channel of the simulated NAO lacks a neuron.
 | inertial unit | 3 in | roll, pitch, yaw on the angle scale; roll reads +π/2 when upright (the unit is mounted rotated) |
 | 40 RotationalMotors (incl. phalanges) | 40 out | joint drive below |
 | 7 LEDs (chest, eyes, feet RGB; ears single colour) | 17 out | one channel per colour component; brightness follows a decaying spike trace (600 ms) |
+| NAO+: 3 head pads, 3 pads per hand, chest button | 10 in | 0/1 contact, events held for the frame |
+| NAO+: 4 head microphones | 128 in | per microphone 16 cochlear bands (100–7000 Hz, ERB-rate spaced), each a sustained level and an onset (event) |
+| NAO+: binaural (from the 4 microphones) | 12 in | ITD low and mid bands, ILD high bands; left/right/front/rear, two-channel code |
+| NAO+: 2 ear speakers | 8 out | vocal muscles of one vocal tract that sounds through both speakers |
 
 GPS and the radio emitter/receiver have no NAO V6 counterpart and get no
-neurons. Nao.proto R2025a models no microphones, loudspeakers, head or hand
-touch sensors, or chest button. The network records them, so a body that has
-them can add neurons for them.
+neurons. The only NAO V6 detail still missing is the foot FSR cells: Nao.proto
+models one 3-axis force sensor per foot (read as `<foot>Fsr.x/y/z`), not
+four cells.
 
 **Joint drive (`nao_joint_drive.hpp`).** Each joint output is a muscle that
 moves its joint away from rest, towards the side with more room. A spike adds
@@ -378,6 +419,113 @@ unbound (grey).
 control step and the cameras every `camera_interval_ms` (site binding). The
 camera cost is in [Cost](#the-second-nao).
 
+## NAO+: NeuralMimicry's NAO
+
+`webots_world/protos/NaoPlus.proto` is our own NAO body template. It derives
+from the Webots R2025a `Nao` PROTO through `EXTERNPROTO` and Nao's extension
+slots and copies nothing from it (Nao.proto is "Licensed for use only with
+Webots"; NaoPlus.proto itself is MIT). NAO is a trademark of its owner; NAO+
+is a simulation model, not a SoftBank or Aldebaran product. Every device of
+the stock NAO is kept. NAO+ adds the NAO V6 devices the Webots model lacks:
+
+| Device | Name | Where (slot frame, m) |
+|---|---|---|
+| 4 Microphones | `Microphone/FrontLeft`, `FrontRight`, `RearLeft`, `RearRight` | Aldebaran's NAO V5/V6 positions (V6 lists the same four, front/rear by left/right), +x pointing away from the head |
+| 2 Speakers | `Speaker/Left`, `Speaker/Right` | in the ears, ±0.07 m, +x outward |
+| 3 head TouchSensors | `Head/Touch/Front`, `Middle`, `Rear` | along the crown, 35° apart |
+| 3 TouchSensors per hand | `LHand/Touch/Back`, `Left`, `Right`; `RHand/...` | back and sides of the hand |
+| chest button | `ChestBoard/Button` | over the chest LED |
+
+Nao R2025a puts its hand slot on the first finger phalanx, so the hand pads
+sit on the back of the open hand and move with that finger as it closes. The
+pad and speaker positions are placed on the model's surfaces where the V6 has
+them, so they are approximate. `extraBodySlot`, `extraHeadSlot`,
+`extraLeftHandSlot` and `extraRightHandSlot` keep the slots usable.
+
+**Sound in the world.** Hearing and voice use the standard Microphone and
+Speaker devices. Stock Webots R2025a returns no microphone audio and plays
+only files or text through a Speaker. NeuralMimicry's Webots build
+(neuralmimicry/webots, `feat/simulated-acoustics`) propagates sound to
+microphones as PCM, with delay, attenuation, directivity, occlusion and
+reverb, and streams controller PCM through speakers. The controller is
+written against its interface:
+
+- Microphones (C API; R2025a's C++ API has no Microphone class, so
+  `getDeviceByIndex` returns null for them and every device loop skips
+  nulls). Enabled every 32 ms, each delivers all samples since the previous
+  delivery: mono, 16 kHz int16 by default (`wb_microphone_get_sample_size` is
+  in bytes). The four share one sample clock, so interaural delays are
+  physical. `NM_NAO_MIC_SAMPLE_RATE_HZ` and `NM_NAO_MIC_SAMPLE_FORMAT`
+  (`int16`/`float32`) follow a world that changes the fork's `sampleRate` or
+  `sampleFormat`; a rate that is a multiple of 16 kHz is decimated
+  (Butterworth low-pass), any other is heard at its own rate.
+- Speakers: `wb_speaker_stream_samples` takes one control step (8 ms, 128
+  samples) of mono float PCM per step, gapless, with
+  `wb_speaker_get_stream_queue` for flow control (a queue above four steps
+  drops the block). Both are weak symbols: on stock Webots the controller
+  still links and runs, and the voice is synthesised but not played.
+- A robot hears its own speakers. Without simulated acoustics the hearing
+  channels read zero, and the controller says so once
+  (`nao+ audio ... microphone_source=none`). `NM_NAO_STUB_ACOUSTICS=1` feeds
+  the robot its own voice at its microphones instead (delay and 1/r level
+  from each speaker to each microphone, -70 dBFS noise floor), for tests and
+  cost measurements only.
+
+**Hearing (`nao_hearing.hpp`).** A cochlea-like encoding in the controller:
+
+- Per microphone, 16 fourth-order gammatone filters (bandwidth 1.019 ERB),
+  centres equally spaced on the ERB-rate scale from 100 Hz to 7 kHz, run as
+  complex baseband filters so each band gives its envelope and phase.
+- Per band, a tonic and a phasic fibre: `<mic>/erbNN.sustained` is the band
+  level over 20 ms, −70..−10 dBFS mapped to 0..1; `<mic>/erbNN.onset` is the
+  rise over a 60 ms adapted level (12 dB for 1), an event held for the frame.
+- Binaural brainstem stages, since a frame every 250 ms cannot carry
+  sub-millisecond timing: `Hearing/ITD/<low|mid>.<left|right|front|rear>_leads`
+  is the interaural time difference from each band's interaural phase
+  (below 500 Hz, and 500–1400 Hz) as the medial superior olive's two-channel
+  hemifield code, 1 at the largest delay the microphone pair allows;
+  `Hearing/ILD/high.<dir>_louder` is the level difference above 1400 Hz
+  (lateral superior olive), each band weighted by its level, 1 at 10 dB.
+- Cost: about 50–65 CPU-ms per simulated second for one hearing NAO on this
+  laptop under load (i9-9880H, load average about 30), measured in isolation.
+  In the shared world the whole nao_0 controller stayed under 0.1 CPU-s per
+  sim-s ([cost](#the-second-nao)).
+
+**Voice (`nao_voice.hpp`).** No text to speech: what the robot says is what
+its motor neurons learn to make, and it hears itself. Gail stays the shared
+brain's text channel and never goes through this voice. Eight outputs are
+vocal muscles; each spike adds to a decaying trace (250 ms, capped at 3), and
+the activation is trace/3:
+
+| Output | Acts on |
+|---|---|
+| `Voice/Respiration/Expiration` | subglottal pressure: loudness, and breath that whispers without phonation |
+| `Voice/Larynx/Adduction` | voicing (phonation from about 0.25 to 0.6 activation) |
+| `Voice/Larynx/Cricothyroid` | fold tension: pitch up (f0 = 300 Hz × 2^(CT − TA), ±1.2 octaves) |
+| `Voice/Larynx/Thyroarytenoid` | fold slackening: pitch down |
+| `Voice/Jaw/Opening` | first formant up (250–1100 Hz) |
+| `Voice/Tongue/Front`, `Voice/Tongue/Back` | second formant up/down (700–3000 Hz) |
+| `Voice/Lips/Rounding` | second and third formants down |
+
+Synthesis is source-filter: a Rosenberg glottal pulse train plus aspiration
+noise, three Klatt formant resonators and lip radiation, a child-sized tract
+(f0 around 300 Hz). Random spikes babble. A full-breath open vowel is about
+0.15 RMS of full scale, about 70 dB SPL at 1 m with the fork's 85 dB
+full-scale speaker. One tract sounds through both ear speakers, so the
+speakers are covered by the vocal muscles rather than by per-speaker neurons.
+While AARNN holds the network for an LLM mirror, or after a reset, the
+muscles clear and the voice is silent.
+
+**The shared SNN's NAO.** Its network keeps the trained 32-sense /
+16-command contract (`nao_senses_v1` / `nao_descending_v1`). Its body is a
+NAO+ too, but the controller never reads or drives the NAO+ devices for a
+32/16 binding: the encoder reads only its 32 fixed senses and the descending
+commands drive only joints and eyes. At start it logs the unconnected devices
+(`nao+ devices unconnected ... pending owner approval`), and
+`check_shared_world_contract.py` prints them as pending. Connecting them needs
+the owner's approval of an expanded contract that keeps indices 0..31 and
+0..15 and appends the NAO+ channels.
+
 ## Deployment notes
 
 - **Fresh scene.** The world source, the PROTO graph and the binding all
@@ -396,9 +544,18 @@ camera cost is in [Cost](#the-second-nao).
   validates that the shared SNN's NAO binding keeps 32/16 and the
   `nao_senses_v1` / `nao_descending_v1` contracts. A label-contract binding
   (`nao_0`) must have counts equal to its label file's.
-- **First-start fetch.** The NAO model is an R2025a `EXTERNPROTO` URL. The
-  first start on a host fetches it into the Webots asset cache under the
-  service's `HOME`.
+- **First-start fetch.** The NAO model is an R2025a `EXTERNPROTO` URL (inside
+  `NaoPlus.proto`). The first start on a host fetches it into the Webots
+  asset cache under the service's `HOME`.
+- **NAO+ needs the DeviceMapper null guard.** R2025a's C++ API returns null
+  for a Microphone. aarnn_rust `include/device_mapper.hpp` must skip null
+  devices (neuralmimicry/aarnn_rust#129) before a NAO+ world runs, or
+  the controller crashes in `DeviceMapper::discover`. The role copies that
+  header from the operator's aarnn_rust checkout, so deploy from a checkout
+  that has it. The controller also needs `include/controller/c` (added to
+  its Makefile).
+- **Sound.** On stock Webots the NAO+ worlds run with silent microphones and
+  an unplayed voice. Hearing and voice need the simulated-acoustics build.
 - **Link order.** The API controller now links `libController` ahead of
   libcurl. `libController` exports an unversioned `SHA1` that
   `wb_robot_init` calls. When OpenSSL's `libcrypto`, pulled in by libcurl, is
@@ -470,3 +627,29 @@ Local results from 2026-12-01:
   `DeviceMapper`, so the scene was rendered every step. Here, llvmpipe renders
   in software; on sm00's GPU the absolute numbers will be lower. The play
   area's own cost is about +1.5 CPU-s per sim-s over the bare NAO.
+
+Local results for NAO+ from 2026-12-11. These are shared-world real-time
+runs, both NAOs as NAO+, on stock Webots R2025a without simulated acoustics,
+at load average 23–28 (`--scenario pace --variant both_naos --babble
+--stub-acoustics --body naoplus|nao`):
+
+- **Coverage.** nao_0 mapped 403 of 403 sensory labels and 65 of 65 outputs,
+  with `uncovered_devices=[]`. The one unreadable channel is `gyro.z`, an axis
+  the proto disables.
+- **The shared NAO.** It connected at 32 / 16. It logged its 10 touch pads,
+  4 microphones and 2 speakers as unconnected, pending owner approval.
+- **Voice.** Random vocal-muscle spikes voiced 254 of 256 steps at 0.087–0.110
+  RMS, mean f0 349–353 Hz. On stock Webots nothing is streamed
+  (`streamed_samples=0`): the weak stream symbols are null.
+- **Hearing, the robot hearing its own voice through the stub.**
+  - 88–98 of the 128 cochlear channels spiked across the run, evenly over the
+    four microphones and in bands erb01–erb15.
+  - Of the binaural channels, `Hearing/ITD/low.rear_leads`,
+    `Hearing/ITD/mid.rear_leads` and `Hearing/ILD/high.rear_louder` spiked.
+    The ear speakers are nearer the rear microphones, and both speakers carry
+    the same voice, so there was no left or right cue.
+  - Mean hearing spikes per frame: 8.4–8.6.
+- **Touch pads.** 0 spikes: nothing touched them in these runs. Contact sensing
+  is the same TouchSensor path as the bumpers.
+- **Cost.** NAO+ adds no cost the runs can resolve. See
+  [the second NAO](#the-second-nao).

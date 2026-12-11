@@ -1,0 +1,182 @@
+#VRML_SIM R2025a utf8
+# NAO+: NeuralMimicry's NAO body template. It is the Webots R2025a Nao model
+# (Cyberbotics Ltd., fetched unmodified from the URL below and used under its
+# own licence, "Licensed for use only with Webots") plus the NAO V6 devices
+# that model lacks, added through Nao's own extension slots:
+#   - 4 head microphones (Microphone/FrontLeft, FrontRight, RearLeft,
+#     RearRight) at the positions Aldebaran documents for NAO V5 (V6 lists
+#     the same four; Head chain end transform = this head's origin);
+#   - 2 loudspeakers in the ears (Speaker/Left, Speaker/Right);
+#   - 3 capacitive head tactile pads (Head/Touch/Front, Middle, Rear);
+#   - 3 tactile pads per hand (LHand/Touch/Back, Left, Right; RHand/...);
+#   - the chest button (ChestBoard/Button).
+# Nothing of Nao.proto is copied here; every device it already has (cameras,
+# sonars, FSRs, bumpers, IMU, joints, LEDs) is kept as it is.
+#
+# Simulation notes:
+#   - Hearing and voice use the standard Microphone and Speaker devices. Stock
+#     Webots R2025a returns no microphone audio and its Speaker plays files
+#     or text only; NeuralMimicry's Webots build (neuralmimicry/webots,
+#     feat/simulated-acoustics) propagates sound to the microphones as PCM
+#     (default 16 kHz int16, which the controller expects) and streams
+#     controller PCM through the speakers. Its fields (sampleRate,
+#     sampleFormat, polarPattern, selfNoise) are left at their defaults so
+#     this file also loads in stock Webots. Each microphone's and speaker's +x
+#     points away from the head, the axis of the fork's polar patterns. The
+#     controller encodes the microphone PCM with a cochlea-like filterbank
+#     (nao_hearing.hpp) and synthesises the voice from motor neurons
+#     (nao_voice.hpp).
+#   - Nao R2025a puts the hand slot on the first finger phalanx, so the hand
+#     pads sit on the back of the open hand and move with that finger when
+#     the hand closes.
+#   - extraBodySlot, extraHeadSlot, extraLeftHandSlot and extraRightHandSlot
+#     add nodes next to these devices in Nao's slots.
+#   - The speaker and pad positions are placed on this model's head, hand
+#     and chest surfaces where the NAO V6 has them; they are approximate.
+# NAO is a trademark of its owner; NAO+ is NeuralMimicry's simulation model,
+# not a SoftBank or Aldebaran product.
+# Hand-authored for the shared fleet world.
+
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/softbank/nao/protos/Nao.proto"
+
+PROTO NaoPlus [
+  field SFVec3f    translation     0 0 0.334
+  field SFRotation rotation        0 0 1 0
+  field SFString   name            "NAO+"
+  field SFString   controller      "<none>"
+  field MFString   controllerArgs  []
+  field SFString   window          "<generic>"
+  field SFString   customData      ""
+  field SFBool     supervisor      FALSE
+  field SFBool     synchronization TRUE
+  field SFBool     selfCollision   FALSE
+  field SFInt32    cameraWidth     160
+  field SFInt32    cameraHeight    120
+  field SFInt32    channel         0
+  field MFNode     extraBodySlot   []
+  field MFNode     extraHeadSlot   []
+  field MFNode     extraLeftHandSlot []
+  field MFNode     extraRightHandSlot []
+  field MFNode     leftFootSlot      []
+  field MFNode     rightFootSlot     []
+]
+{
+  Nao {
+    translation IS translation
+    rotation IS rotation
+    name IS name
+    degreeOfFreedom 25
+    controller IS controller
+    controllerArgs IS controllerArgs
+    window IS window
+    customData IS customData
+    supervisor IS supervisor
+    synchronization IS synchronization
+    selfCollision IS selfCollision
+    cameraWidth IS cameraWidth
+    cameraHeight IS cameraHeight
+    channel IS channel
+    leftFootSlot IS leftFootSlot
+    rightFootSlot IS rightFootSlot
+    bodySlot [
+      # Chest button, over the chest LED, proud of the torso by 4 mm.
+      TouchSensor {
+        translation 0.057 0 0.058
+        name "ChestBoard/Button"
+        boundingObject Box { size 0.004 0.03 0.03 }
+      }
+      Group { children IS extraBodySlot }
+    ]
+    # Head slot frame: the head origin (neck joint) raised 0.05353 m.
+    headSlot [
+      Microphone {
+        translation 0.0206 0.0309 0.04507
+        rotation 0 0 1 0.9828
+        name "Microphone/FrontLeft"
+      }
+      Microphone {
+        translation 0.0206 -0.0309 0.04507
+        rotation 0 0 1 -0.9828
+        name "Microphone/FrontRight"
+      }
+      Microphone {
+        translation -0.0215 0.0558 0.02387
+        rotation 0 0 1 1.9386
+        name "Microphone/RearLeft"
+      }
+      Microphone {
+        translation -0.0215 -0.0558 0.02387
+        rotation 0 0 1 -1.9386
+        name "Microphone/RearRight"
+      }
+      Speaker {
+        translation 0 0.07 0.0015
+        rotation 0 0 1 1.5708
+        name "Speaker/Left"
+      }
+      Speaker {
+        translation 0 -0.07 0.0015
+        rotation 0 0 1 -1.5708
+        name "Speaker/Right"
+      }
+      # Three pads along the crown, 35 degrees apart, 2.5 mm proud of the
+      # head's 0.05 m crown radius.
+      TouchSensor {
+        translation 0.02897 0 0.04284
+        rotation 0 1 0 0.6109
+        name "Head/Touch/Front"
+        boundingObject Box { size 0.02 0.05 0.004 }
+      }
+      TouchSensor {
+        translation 0 0 0.05197
+        name "Head/Touch/Middle"
+        boundingObject Box { size 0.02 0.05 0.004 }
+      }
+      TouchSensor {
+        translation -0.02897 0 0.04284
+        rotation 0 1 0 -0.6109
+        name "Head/Touch/Rear"
+        boundingObject Box { size 0.02 0.05 0.004 }
+      }
+      Group { children IS extraHeadSlot }
+    ]
+    # Hand slot frame: the open hand's frame moved to the first phalanx
+    # anchor (0.069, -0.013, -0.005); +z is the back of the hand.
+    leftHandSlot [
+      TouchSensor {
+        translation -0.019 0.013 0.0315
+        name "LHand/Touch/Back"
+        boundingObject Box { size 0.03 0.03 0.004 }
+      }
+      TouchSensor {
+        translation -0.019 0.044 0.019
+        name "LHand/Touch/Left"
+        boundingObject Box { size 0.025 0.004 0.012 }
+      }
+      TouchSensor {
+        translation -0.019 -0.018 0.019
+        name "LHand/Touch/Right"
+        boundingObject Box { size 0.025 0.004 0.012 }
+      }
+      Group { children IS extraLeftHandSlot }
+    ]
+    rightHandSlot [
+      TouchSensor {
+        translation -0.019 0.013 0.0315
+        name "RHand/Touch/Back"
+        boundingObject Box { size 0.03 0.03 0.004 }
+      }
+      TouchSensor {
+        translation -0.019 0.044 0.019
+        name "RHand/Touch/Left"
+        boundingObject Box { size 0.025 0.004 0.012 }
+      }
+      TouchSensor {
+        translation -0.019 -0.018 0.019
+        name "RHand/Touch/Right"
+        boundingObject Box { size 0.025 0.004 0.012 }
+      }
+      Group { children IS extraRightHandSlot }
+    ]
+  }
+}

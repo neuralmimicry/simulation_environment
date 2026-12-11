@@ -12,6 +12,7 @@ play-area configuration and the rendered fleet.json template all agree.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
@@ -64,6 +65,17 @@ NAO_LED_CHANNELS = [channel for led, kind in NAO_LEDS.items()
 NAO_OUTPUT_DEVICES = NAO_JOINTS + NAO_LED_CHANNELS
 NAO_PROTO = ("https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/"
              "softbank/nao/protos/Nao.proto")
+# Both NAOs are NAO+ bodies: the Webots NAO plus four head microphones, two ear
+# loudspeakers, three head and six hand touch pads and the chest button.
+NAOPLUS_PROTO = ROOT / "webots_world/protos/NaoPlus.proto"
+NAOPLUS_EXTERN = 'EXTERNPROTO "../protos/NaoPlus.proto"'
+HEARING_BINAURAL = ([f"Hearing/ITD/{g}.{d}_leads" for g in ("low", "mid")
+                     for d in ("left", "right", "front", "rear")]
+                    + [f"Hearing/ILD/high.{d}_louder" for d in ("left", "right", "front", "rear")])
+VOICE_MUSCLES = ["Voice/Respiration/Expiration", "Voice/Larynx/Adduction", "Voice/Larynx/Cricothyroid",
+                 "Voice/Larynx/Thyroarytenoid", "Voice/Jaw/Opening", "Voice/Tongue/Front",
+                 "Voice/Tongue/Back", "Voice/Lips/Rounding"]
+MIN_HEARING_BANDS = 8
 
 errors: list[str] = []
 
@@ -87,6 +99,23 @@ def def_translation(text: str, def_name: str) -> list[float] | None:
     return [float(v) for v in match.groups()] if match else None
 
 
+def naoplus_devices() -> dict[str, list[str]]:
+    """The devices NaoPlus.proto adds to the Webots NAO, by node type."""
+    text = NAOPLUS_PROTO.read_text()
+    found: dict[str, list[str]] = {}
+    for node in ("TouchSensor", "Microphone", "Speaker"):
+        found[node] = sorted(re.findall(rf'\b{node} \{{[^{{}}]*?name "([^"]+)"', text))
+    return found
+
+
+def hearing_labels(hearing: dict) -> list[str]:
+    """The hearing channels a label file's hearing block implies, in order."""
+    bands = len(hearing.get("centres_hz", []))
+    width = max(2, len(str(bands - 1)))
+    return [f"{mic['name']}/erb{b:0{width}d}.{kind}" for mic in hearing.get("microphones", [])
+            for b in range(bands) for kind in ("sustained", "onset")] + HEARING_BINAURAL
+
+
 def channel_names(header: str, prefix: str) -> list[str]:
     return re.findall(rf'"({prefix}_\d\d_[a-z_]+)"', (CONTROLLER / header).read_text())
 
@@ -96,7 +125,7 @@ def check_nao(world: str, slot: str, play: dict, binding: dict, senses: list[str
     """Check one NAO body and its binding; return its home position."""
     check(world.count(f'name "{slot}"') == 1, f"world must contain exactly one {slot}")
     nao = node_block(world, slot)
-    check(nao is not None and nao.startswith("Nao {"), f"{slot} must be a Nao node")
+    check(nao is not None and nao.startswith("NaoPlus {"), f"{slot} must be a NaoPlus node")
     position: list[float] = []
     if nao:
         check("supervisor TRUE" in nao, f"{slot} needs supervisor TRUE to right itself")
@@ -148,17 +177,33 @@ def check_label_binding(slot: str, binding: dict) -> None:
     encoder = labels.get("camera_event_encoder", {})
     check(encoder.get("retina_width") == 8 and encoder.get("retina_height") == 6,
           f"{labels_file.name}: the camera event encoder is 8x6 per camera")
+    # The NAO+ body: the Webots NAO's channels, a touch channel per pad, the
+    # hearing channels of every microphone and the vocal muscles that sound
+    # through the ear speakers.
+    plus = naoplus_devices()
+    hearing = labels.get("hearing") or {}
+    voice = labels.get("voice") or {}
+    check(labels.get("naoplus_proto_sha256") == hashlib.sha256(NAOPLUS_PROTO.read_bytes()).hexdigest(),
+          f"{labels_file.name} was not generated from this NaoPlus.proto; regenerate the network")
+    check(sorted(m.get("name") for m in hearing.get("microphones", [])) == plus["Microphone"],
+          f"{labels_file.name} hearing microphones must be NaoPlus.proto's {plus['Microphone']}")
+    check(len(hearing.get("centres_hz", [])) >= MIN_HEARING_BANDS,
+          f"{labels_file.name} needs at least {MIN_HEARING_BANDS} cochlear bands per microphone")
+    check(sorted(s.get("name") for s in voice.get("speakers", [])) == plus["Speaker"],
+          f"{labels_file.name} voice speakers must be NaoPlus.proto's {plus['Speaker']}")
+    sense_devices = NAO_SENSE_DEVICES + plus["TouchSensor"] + hearing_labels(hearing)
+    output_devices = NAO_OUTPUT_DEVICES + (VOICE_MUSCLES if plus["Speaker"] else [])
     # Every label names a device channel of the simulated NAO: nothing is
     # remapped, and a label the body lacked would stay silent.
-    absent = sorted(set(sensory) - set(NAO_SENSE_DEVICES))
-    check(not absent, f"{labels_file.name} sensory labels without a NAO device: {absent}")
-    absent = sorted(set(outputs) - set(NAO_OUTPUT_DEVICES))
-    check(not absent, f"{labels_file.name} output labels without a NAO motor or LED: {absent}")
+    absent = sorted(set(sensory) - set(sense_devices))
+    check(not absent, f"{labels_file.name} sensory labels without a NAO+ device: {absent}")
+    absent = sorted(set(outputs) - set(output_devices))
+    check(not absent, f"{labels_file.name} output labels without a NAO+ actuator: {absent}")
     # ... and every device channel of the body has its neuron.
-    uncovered = sorted(set(NAO_SENSE_DEVICES) - set(sensory))
-    check(not uncovered, f"{labels_file.name} lacks sensory neurons for NAO devices: {uncovered}")
-    uncovered = sorted(set(NAO_OUTPUT_DEVICES) - set(outputs))
-    check(not uncovered, f"{labels_file.name} lacks output neurons for NAO actuators: {uncovered}")
+    uncovered = sorted(set(sense_devices) - set(sensory))
+    check(not uncovered, f"{labels_file.name} lacks sensory neurons for NAO+ devices: {uncovered}")
+    uncovered = sorted(set(output_devices) - set(outputs))
+    check(not uncovered, f"{labels_file.name} lacks output neurons for NAO+ actuators: {uncovered}")
     check(labels.get("led_drive") == NAO_LEDS,
           f"{labels_file.name} led_drive must describe the NAO LEDs as {NAO_LEDS}")
     interval = int(binding.get("camera_interval_ms", 0))
@@ -175,7 +220,12 @@ def main() -> int:
     bound = {slot: b for slot, b in bindings.items() if (b or {}).get("network_id")}
 
     # World: two NAOs with supervisor rights, sharing the play area.
-    check(f'EXTERNPROTO "{NAO_PROTO}"' in world, "world lacks the R2025a Nao EXTERNPROTO")
+    check(NAOPLUS_EXTERN in world, "world lacks the NaoPlus EXTERNPROTO")
+    check(f'EXTERNPROTO "{NAO_PROTO}"' in NAOPLUS_PROTO.read_text(),
+          "NaoPlus.proto must derive from the R2025a Nao EXTERNPROTO")
+    plus = naoplus_devices()
+    check(len(plus["Microphone"]) == 4 and len(plus["Speaker"]) == 2 and len(plus["TouchSensor"]) == 10,
+          f"NaoPlus.proto must add 4 microphones, 2 speakers and 10 touch pads: {plus}")
     check("nao" in capabilities["profiles"], "robot_capabilities lacks the nao profile")
     senses = channel_names("nao_senses.hpp", "nao_s")
     commands = channel_names("nao_effectors.hpp", "nao_o")
@@ -287,10 +337,18 @@ def main() -> int:
     contracts = "; ".join(
         f"{slot} " + ("32 senses / 16 commands" if NAO_CONTRACTS[slot] == "v1" else
                       f"{(bindings.get(slot) or {}).get('expected_sensory')} / "
-                      f"{(bindings.get(slot) or {}).get('expected_outputs')} Nao.proto labels")
+                      f"{(bindings.get(slot) or {}).get('expected_outputs')} NAO+ labels")
         for slot in NAO_SLOTS)
-    print(f"shared world contract OK: two NAOs share the play area ({contracts}); "
+    print(f"shared world contract OK: two NAO+ bodies share the play area ({contracts}); "
           f"bound {summary}; {len(play['objects'])} play objects match the world")
+    # A NAO on the shared SNN's 32/16 contract has no channel for the NAO+
+    # devices; they stay unconnected until the owner approves an expansion.
+    plus = naoplus_devices()
+    for slot in NAO_SLOTS:
+        if NAO_CONTRACTS[slot] == "v1":
+            print(f"pending owner approval: {slot} leaves its NAO+ devices unconnected "
+                  f"({len(plus['TouchSensor'])} touch pads, {len(plus['Microphone'])} microphones, "
+                  f"{len(plus['Speaker'])} speakers; the other NAO devices keep the 32/16 contract)")
     return 0
 
 

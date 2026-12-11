@@ -19,8 +19,11 @@ Scenarios (run one per process; Webots runs headless with --no-rendering):
   speed   Fast-mode simulation speed of a world (no assertions).
   pace    Real-time world clock pace of the shared world (the production
           mode) with the shared NAO alone (--variant shared_only) or with
-          nao_0 bound too, on its Nao.proto label contract, with its cameras
-          rendered every --nao0-camera-ms (no assertions).
+          nao_0 bound too, on its NAO+ label contract, with its cameras
+          rendered every --nao0-camera-ms (no assertions). --babble spikes
+          nao_0's vocal muscles at random; --stub-acoustics feeds each NAO+
+          its own voice at its microphones (stock Webots has no simulated
+          acoustics), so the hearing encoder runs every step.
 
 The activity stub is synthetic: it proves plumbing, body control and world
 interaction, not that the trained network produces these outputs.
@@ -226,7 +229,7 @@ def site_binding(slot=SLOT):
 
 def nao_node_text(world_text):
     lines = world_text.splitlines()
-    start = next(i for i, line in enumerate(lines) if re.match(r"^(DEF \S+ )?Nao \{", line))
+    start = next(i for i, line in enumerate(lines) if re.match(r"^(DEF \S+ )?Nao(Plus)? \{", line))
     end = next(i for i in range(start, len(lines)) if lines[i] == "}")
     return "\n".join(lines[start:end + 1])
 
@@ -238,7 +241,8 @@ def flat_world(nao_text):
                       r'customData "{\\"nm_home\\":{\\"translation\\":[0,0,0.334],\\"yaw\\":0,'
                       r'\\"bounds\\":[-6,6,-6,6]}}"', nao_text, 1)
     header = WORLD.read_text().split("Viewpoint {")[0]
-    externs = "\n".join(line for line in header.splitlines() if "Nao.proto" in line)
+    externs = "\n".join(line for line in header.splitlines()
+                         if "Nao.proto" in line or "NaoPlus.proto" in line)
     world_info = header[header.index("WorldInfo {"):]
     return f"""#VRML_SIM R2025a utf8
 
@@ -779,9 +783,28 @@ def run_pace(args, out):
             nao0["camera_interval_ms"] = args.nao0_camera_ms
         extra[NAO_0_SLOT] = nao0
     plan = {"robot": SLOT, "sample_s": 5.0, "end_s": args.duration or 120.0, "actions": []}
+    phases = [(0, 10000, "silent", [])]
+    if args.babble:
+        # Random vocal-muscle spikes for nao_0 every 0.5 s: breath and
+        # adduction most of the time, pitch, jaw, tongue and lips at random.
+        # Output indices 57..64 are nao_0's muscles; the shared NAO's 16
+        # outputs ignore them.
+        labels = json.loads((ROOT / "webots_world/configs/nao_connectome_labels.json").read_text())
+        voice = [i for i, n in enumerate(labels["output_nodes"]) if n.startswith("Voice/")]
+        rng = __import__("random").Random(11)
+        phases = []
+        for k in range(int((args.duration or 120.0) * 2)):
+            chosen = [voice[0], voice[1]] if rng.random() < 0.7 else []
+            chosen += [c for c in voice[2:] if rng.random() < 0.35]
+            phases.append((k * 0.5, (k + 1) * 0.5, "babble", chosen))
+    extra_env = {"NM_NAO_STUB_ACOUSTICS": "1"} if args.stub_acoustics else None
     load_before = os.getloadavg()[0]
-    stub, trace, code, wall, log = run_world(args, out, shared_world_text(True), binding,
-                                             [(0, 10000, "silent", [])], plan,
+    world_text = shared_world_text(True)
+    if args.body == "nao":
+        # Cost comparison only: both NAOs as the stock Webots NAO.
+        world_text = world_text.replace('EXTERNPROTO "../protos/NaoPlus.proto"', 'EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/softbank/nao/protos/Nao.proto"').replace("\nNaoPlus {\n", "\nNao {\n")
+    stub, trace, code, wall, log = run_world(args, out, world_text, binding,
+                                             phases, plan, extra_env=extra_env,
                                              extra_bindings=extra, mode="realtime")
     ratios = [float(r) for _, _, r in
               re.findall(r"world clock pace sim_seconds=(\S+) wall_seconds=(\S+) ratio=(\S+)x", log)]
@@ -799,16 +822,22 @@ def run_pace(args, out):
               "load_average_1m_before": round(load_before, 1),
               "load_average_1m_after": round(os.getloadavg()[0], 1),
               "connected": re.findall(r"connected robot=(\S+) network=\S+ sensors=(\d+) actuators=(\d+)", log),
-              "nao0_label_channels": re.findall(r"nao label channels[^\n]*", log)}
+              "nao0_label_channels": re.findall(r"nao label channels[^\n]*", log),
+              "naoplus_audio": re.findall(r"nao\+ audio[^\n]*", log),
+              "naoplus_unconnected": re.findall(r"nao\+ devices unconnected[^\n]*", log),
+              "babble": bool(args.babble), "stub_acoustics": bool(args.stub_acoustics),
+              "body": args.body}
     frames = [f for f in stub.injects if f.get("network") == NAO_0_NETWORK]
     if frames:
         labels = json.loads((ROOT / "webots_world/configs/nao_connectome_labels.json").read_text())
         names = labels["sensory_nodes"]
         groups = {"vision": lambda n: ".on.r" in n or ".off.r" in n,
                   "touch": lambda n: "/Bumper/" in n or "Fsr." in n,
+                  "touch_pads": lambda n: "/Touch/" in n or n == "ChestBoard/Button",
+                  "hearing": lambda n: n.startswith(("Microphone/", "Hearing/")),
                   "proximity": lambda n: n.startswith("Sonar/"),
                   "vestibular": lambda n: n.startswith(("accelerometer.", "gyro.", "inertial unit.")),
-                  "proprioception": lambda n: n.endswith("S")}
+                  "proprioception": lambda n: n.endswith("S") and "/" not in n}
         per_group = {}
         for group, member in groups.items():
             indices = {i for i, n in enumerate(names) if member(n)}
@@ -834,6 +863,12 @@ def main():
                                            "both_naos) world variant")
     parser.add_argument("--nao0-camera-ms", type=int, default=0,
                         help="pace: nao_0 camera interval (0 keeps the site binding's)")
+    parser.add_argument("--babble", action="store_true",
+                        help="pace: random spikes on nao_0's vocal muscles")
+    parser.add_argument("--body", choices=["naoplus", "nao"], default="naoplus",
+                        help="pace: NAO+ bodies (the world's) or stock NAOs, for a cost comparison")
+    parser.add_argument("--stub-acoustics", action="store_true",
+                        help="pace: NM_NAO_STUB_ACOUSTICS=1 (each NAO+ hears its own voice)")
     parser.add_argument("--before-ref", default="origin/main",
                         help="git ref of the pre-change world for --variant before")
     parser.add_argument("--out", type=Path, default=ROOT / "target/qa/shared-nao-body")
@@ -847,6 +882,8 @@ def main():
     suffix = f"-{args.variant}" if args.scenario in ("speed", "pace") else ""
     if args.scenario == "pace" and args.nao0_camera_ms:
         suffix += f"-cam{args.nao0_camera_ms}"
+    if args.scenario == "pace":
+        suffix += f"-{args.body}"
     out = args.out / f"{args.scenario}{suffix}-{time.strftime('%Y%m%dT%H%M%S')}"
     out.mkdir(parents=True, exist_ok=True)
     runner = {"flat": run_flat, "shared": run_shared, "speed": run_speed,

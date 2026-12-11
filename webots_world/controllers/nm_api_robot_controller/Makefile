@@ -6,6 +6,9 @@ CXX_SOURCES = nm_api_robot_controller.cpp
 WEBOTS_HOME ?= /usr/local/webots
 AARNN_INCLUDE_ROOT ?= $(realpath $(CURDIR)/../../../../aarnn_rust/include)
 INCLUDE += -I"$(AARNN_INCLUDE_ROOT)"
+# NAO+ microphones have no C++ class in Webots R2025a: nao_audio_io.hpp uses
+# the C API for them (libController is linked below anyway).
+INCLUDE += -I"$(WEBOTS_HOME)/include/controller/c"
 # libController exports an unversioned SHA1 that wb_robot_init calls; OpenSSL's
 # libcrypto (pulled in by libcurl) exports SHA1 too. Link libController ahead
 # of libcurl so the dynamic linker binds Webots' own SHA1; otherwise the
