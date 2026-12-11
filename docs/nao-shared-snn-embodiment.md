@@ -549,7 +549,7 @@ the owner's approval of an expanded contract that keeps indices 0..31 and
   asset cache under the service's `HOME`.
 - **NAO+ needs the DeviceMapper null guard.** R2025a's C++ API returns null
   for a Microphone. aarnn_rust `include/device_mapper.hpp` must skip null
-  devices (neuralmimicry/aarnn_rust, NAO+ PR) before a NAO+ world runs, or
+  devices (neuralmimicry/aarnn_rust#129) before a NAO+ world runs, or
   the controller crashes in `DeviceMapper::discover`. The role copies that
   header from the operator's aarnn_rust checkout, so deploy from a checkout
   that has it. The controller also needs `include/controller/c` (added to
