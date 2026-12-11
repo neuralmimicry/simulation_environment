@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <vector>
 
 namespace nm_webots {
 
@@ -77,6 +78,32 @@ inline NpcWaypoint npc_waypoint(std::uint64_t bucket, const PlayBounds &bounds, 
   waypoint.target.x = std::clamp(waypoint.target.x, min_x, max_x);
   waypoint.target.y = std::clamp(waypoint.target.y, min_y, max_y);
   return waypoint;
+}
+
+// Which resident the rover visits in a visit bucket. With two NAOs sharing the
+// room the rover takes turns between the residents that are inside the pen;
+// a resident that has walked out of the pen is not chased. Returns
+// `candidates` (no visit) when nobody is inside.
+inline std::size_t npc_visit_choice(std::uint64_t bucket, int visit_every,
+                                    const std::vector<bool> &inside_pen) {
+  std::vector<std::size_t> present;
+  for (std::size_t i = 0; i < inside_pen.size(); ++i)
+    if (inside_pen[i])
+      present.push_back(i);
+  if (present.empty())
+    return inside_pen.size();
+  const auto turn = bucket / static_cast<std::uint64_t>(std::max(1, visit_every));
+  return present[static_cast<std::size_t>(turn % present.size())];
+}
+
+// Distance from (x, y) to the nearest robot body. Upkeep, nudges, rearranging
+// and righting keep this clear of every robot, not only the pen's residents:
+// a worm or fly that crossed into the room must not have a block dropped on it.
+inline double nearest_body_distance(const std::vector<PlayPoint> &bodies, double x, double y) {
+  double nearest = std::numeric_limits<double>::infinity();
+  for (const PlayPoint &body : bodies)
+    nearest = std::min(nearest, std::hypot(body.x - x, body.y - y));
+  return nearest;
 }
 
 // Horizontal force that steers a rolling body towards a waypoint at a gentle

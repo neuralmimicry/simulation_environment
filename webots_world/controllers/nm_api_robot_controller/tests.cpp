@@ -473,6 +473,21 @@ void test_nao_fall_recovery() {
   assert(safety.next_reset_allowed_ms() - t <= 15000.0 + 1e-6);
 }
 
+void test_nao_reset_place() {
+  using nm_webots::NaoResetPlace;
+  // A fall is righted where the NAO lies, so two NAOs sharing the play area
+  // are never put back on a pad the other may be standing on; leaving the
+  // reset bounds or dropping through the floor goes home.
+  assert(nm_webots::nao_reset_place(false) == NaoResetPlace::where_it_lies);
+  assert(nm_webots::nao_reset_place(true) == NaoResetPlace::home_pad);
+  // Row-major 3x3 orientations: yaw about +Z.
+  for (const double yaw : {0.0, 1.0, -2.5, 3.14159}) {
+    const double c = std::cos(yaw), s = std::sin(yaw);
+    const double orientation[9]{c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0};
+    assert(std::fabs(nm_webots::nao_yaw_from_orientation(orientation) - yaw) < 1e-9);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -492,6 +507,13 @@ int main() {
   for (std::uint32_t index = 0; index < 8; ++index)
     assert(nm_webots::same_frame_retry_delay(index) ==
            std::chrono::milliseconds(expected_delays[index]));
+
+  // A permanent rejection parks the session: 30 s, doubling to a 10 min cap,
+  // so a network registered or granted later is picked up without a restart.
+  const long parked_s[] = {30, 30, 60, 120, 240, 480, 600, 600, 600};
+  for (std::uint32_t rejections = 0; rejections < 9; ++rejections)
+    assert(nm_webots::parked_session_delay(rejections) ==
+           std::chrono::seconds(parked_s[rejections]));
 
   nm_webots::CoalescedFrameMetrics metrics;
   auto empty = metrics.take_snapshot();
@@ -568,5 +590,6 @@ int main() {
   test_nao_motion_helpers();
   test_nao_senses();
   test_nao_fall_recovery();
+  test_nao_reset_place();
   std::cout << "nm_api_robot_controller tests passed" << std::endl;
 }

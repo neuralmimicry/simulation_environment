@@ -9,6 +9,12 @@ assigns to the `nao` profile. The network keeps its trained I/O contract of
 its sensory frames. While the brain answers a stimulus mirrored from Gail,
 AARNN defers frames, and the NAO stops starting new actions and stands.
 
+A second NAO, slot `AARNN_NETWORK_NAO_0`, shares the play area. Its brain is
+the `nao_0` network: the NAO connectome network (aarnn_rust
+`network_nao.json`) registered in the same distributed AARNN engine, on the
+same 32-sense / 16-command contract and the same AARNN API path. See
+[The second NAO](#the-second-nao).
+
 This replaces the earlier embodiment, which reused a Hexapod and drove 32 of
 its raw sensors and 16 of its 18 motors directly. The channel semantics change
 with the body, but the dimensions do not, so the trained network state still
@@ -175,11 +181,13 @@ self-righting.
   attempts. Before each attempt it eases the limbs into the motion's prone
   first frame over 1 s, because `Motion::play()` would snap every joint there
   at once.
-- **Back falls, side falls, failed stand-ups, and leaving the region.** The
-  supervisor API resets the NAO to its home pad. It places each hinge in the
+- **Back falls, side falls and failed stand-ups.** The supervisor API rights
+  the NAO where it lies, keeping its heading. It places each hinge in the
   stand pose (`setJointPosition`), sets translation and rotation, and calls
-  `resetPhysics()`. A body that drops 0.6 m below its pad, or leaves its
-  region, counts as leaving the region.
+  `resetPhysics()`. With two NAOs in the pen, righting in place never puts one
+  back on a pad the other may be standing on.
+- **Leaving the region.** A body that drops 0.6 m below its pad, or leaves its
+  region, is reset to its home pad instead.
 - **Home pad.** The pad and region come from the robot's `customData`
   (`nm_home`), so they survive world snapshots.
 - **Reset rate limit.** Resets are at least 15 s apart. The interval doubles
@@ -266,6 +274,40 @@ following each step. All of it is non-blocking field I/O.
 
 The button and dock pads are 8 mm high and are not separately sensed. Their
 effects (lamp light, dock glow) reach the NAO through vision.
+
+## The second NAO
+
+| | Shared SNN's NAO | Second NAO |
+|---|---|---|
+| Slot | `AARNN_NETWORK_SHARED_SNN` | `AARNN_NETWORK_NAO_0` |
+| Network | `neuralmimicry-shared-snn` | `nao_0` |
+| Home pad | (0.35, −5.62), facing west | (−1.65, −5.30), facing east |
+| Sampling | fleet-wide 100 ms | 250 ms (`inference_interval_ms`) |
+| Reset region | the pen | the pen |
+
+- **Meeting.** The two home pads are about 2 m apart and face each other, so
+  each NAO starts inside the other's sonar and camera range. They can push,
+  bump and see each other. Neither has a conspecific sense: the other NAO is
+  sonar echoes, retinal events and contact, like any moving object.
+- **Play area.** Both NAOs are play-area `occupants`. The rover takes turns
+  visiting whichever NAO is inside the pen; either NAO's own contact charges
+  the dock; nudges, rearrangement and upkeep keep clear of every robot whose
+  name starts with `AARNN_`.
+- **Brain.** `nao_0` must be granted to the `webots` principal
+  (`simulation_environment_webots_peripheral_input_grants` here and the web
+  UI's `NM_PERIPHERAL_INPUT_GRANTS_JSON` in swarmhpc) and registered in the
+  engine (swarmhpc `continuum_tenant_aarnn` fleet network `nao_0`). The
+  shared SNN's mirror hold is unchanged: Gail's mirror defers only the
+  shared SNN's frames.
+- **Before the brain is there.** The body stands. A missing grant (HTTP 403)
+  parks the input session for 30 s, doubling to 10 min (`input session
+  parked`); a granted but unregistered network (HTTP 503) retries the same
+  frame with backoff (`retrying same sensory frame`). When the grant or the
+  network appears the robot picks it up without a world restart (`input
+  session resumed`).
+- **Cost.** The NAO shares the world's one physics thread. Measured locally
+  (i9-9880H, CPU rendering), a second NAO takes the world from about 0.94x
+  to 0.54-0.66x real time; check `world clock pace` after the deploy.
 
 ## Deployment notes
 

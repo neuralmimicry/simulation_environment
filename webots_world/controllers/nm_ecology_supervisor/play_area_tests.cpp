@@ -4,10 +4,12 @@
 // Licensed under the MIT License. See LICENSE in the project root.
 #include "play_area.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <iostream>
 #include <set>
+#include <vector>
 
 #ifdef NDEBUG
 #error "play_area_tests.cpp relies on assert(); build it without NDEBUG"
@@ -119,6 +121,29 @@ int main() {
   for (std::uint64_t bucket = 0; bucket < 50; ++bucket) {
     const double interval = play_interval(bucket, 7, 45.0, 75.0);
     assert(interval >= 45.0 && interval <= 75.0);
+  }
+  // Two resident NAOs: the rover takes turns visiting those inside the pen,
+  // and does not chase one that has walked out.
+  {
+    std::vector<std::size_t> chosen;
+    for (std::uint64_t bucket = 3; bucket < 40; bucket += 4)
+      chosen.push_back(npc_visit_choice(bucket, 4, {true, true}));
+    assert(std::count(chosen.begin(), chosen.end(), 0u) > 0);
+    assert(std::count(chosen.begin(), chosen.end(), 1u) > 0);
+    for (std::size_t i = 1; i < chosen.size(); ++i)
+      assert(chosen[i] != chosen[i - 1]);  // Alternates visit by visit.
+    for (std::uint64_t bucket = 3; bucket < 40; bucket += 4)
+      assert(npc_visit_choice(bucket, 4, {false, true}) == 1u);
+    assert(npc_visit_choice(7, 4, {false, false}) == 2u);  // Nobody in: no visit.
+    assert(npc_visit_choice(7, 4, {}) == 0u);
+  }
+
+  // Supervisor-made moves keep clear of the nearest robot, resident or not.
+  {
+    const std::vector<PlayPoint> bodies{{0.35, -5.62}, {-1.65, -5.3}, {4.6, -3.2}};
+    assert(std::fabs(nearest_body_distance(bodies, -1.65, -5.0) - 0.3) < 1e-9);
+    assert(std::fabs(nearest_body_distance(bodies, 0.35, -5.62)) < 1e-9);
+    assert(std::isinf(nearest_body_distance({}, 0.0, 0.0)));
   }
   std::cout << "play area tests passed" << std::endl;
 }

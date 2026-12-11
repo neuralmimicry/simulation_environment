@@ -140,7 +140,7 @@
         )
     fail_msg: "Configured fleet networks require a supplied AARNN service token or an existing token file of at least 32 bytes."
 
-- name: Require all eight network bindings when strict binding mode is enabled
+- name: Require a binding for every world slot when strict binding mode is enabled
   ansible.builtin.assert:
     that:
       - >-
@@ -154,9 +154,33 @@
           | map('trim')
           | reject('equalto', '')
           | list
-          | length == 8
+          | length == (simulation_environment_webots_capability_slots | length)
         )
-    fail_msg: "Strict mode requires a network_id for all eight AARNN robots."
+    fail_msg: >-
+      Strict mode requires a network_id for all
+      {{ simulation_environment_webots_capability_slots | length }} AARNN robot slots.
+
+- name: Require each bound network ID to be used by exactly one robot
+  ansible.builtin.assert:
+    that:
+      - >-
+        (simulation_environment_webots_bound_network_ids | length)
+        == (simulation_environment_webots_bound_network_ids | unique | length)
+    fail_msg: >-
+      Two robots would share one AARNN network ({{ simulation_environment_webots_bound_network_ids }});
+      each network embodies one body.
+  vars:
+    simulation_environment_webots_bound_network_ids: >-
+      {{
+        simulation_environment_webots_network_bindings
+        | dict2items
+        | selectattr('value.network_id', 'defined')
+        | map(attribute='value.network_id')
+        | map('string')
+        | map('trim')
+        | reject('equalto', '')
+        | list
+      }}
 
 - name: Create the Webots service identity
   ansible.builtin.user:

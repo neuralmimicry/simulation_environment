@@ -41,10 +41,13 @@ simulation_environment_webots_output_hold_ms: 1500
 # motor_decoder default to "auto": "devices" (raw DeviceMapper channels) for
 # most bodies and, for a NAO, "nao_senses_v1"/"nao_descending_v1" (32 encoded
 # senses and 16 descending commands; raw per-joint mapping is refused).
+# inference_interval_ms (optional) overrides the fleet-wide sampling interval
+# for one robot.
 simulation_environment_webots_network_bindings:
   AARNN_NETWORK_CELEGANS_01: {}
   AARNN_NETWORK_CELEGANS_02: {}
   AARNN_NETWORK_HEXAPOD_01: {}
+  AARNN_NETWORK_NAO_0: {}
   AARNN_NETWORK_SHARED_SNN: {}
   AARNN_SLOT_06: {}
   AARNN_SLOT_07: {}

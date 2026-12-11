@@ -53,6 +53,9 @@ struct Binding {
   std::size_t expected_outputs = 0;
   std::string sensory_encoder = kAutoContract;
   std::string motor_decoder = kAutoContract;
+  // Zero keeps the fleet-wide inference_interval_ms. A slower per-robot
+  // cadence bounds the request rate a body adds to the shared AARNN API.
+  int inference_interval_ms = 0;
 };
 
 struct Frame {
@@ -252,6 +255,8 @@ class InferenceWorker {
       std::chrono::steady_clock::time_point::min();
   bool llm_mirror_seen_ = false;
   bool llm_mirror_active_ = false;
+  // Worker-thread state: rejections since the last admitted frame.
+  std::uint32_t consecutive_rejections_ = 0;
   std::thread thread_;
 
   bool reload_rotated_token() {
@@ -444,20 +449,19 @@ class InferenceWorker {
     }
   }
 
-  void stop_input_session(const char *reason, const Frame &frame,
-                          std::chrono::steady_clock::duration elapsed) {
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      session_stopped_ = true;
-      has_pending_ = false;
-    }
-    condition_.notify_one();
-    std::cerr << "[nm_api_robot] input session stopped robot=" << robot_name_
+  void park_input_session(const Frame &frame) {
+    // The network is ungranted or refuses this frame (HTTP 4xx). Sleep this
+    // worker thread only (the world and the body keep stepping) and retry
+    // with the newest frame later, so a network registered or granted after
+    // the world started is picked up without a restart.
+    ++consecutive_rejections_;
+    const auto delay = nm_webots::parked_session_delay(consecutive_rejections_);
+    not_before_ = std::chrono::steady_clock::now() + delay;
+    std::cerr << "[nm_api_robot] input session parked robot=" << robot_name_
               << " network=" << network_id_ << " session=" << session_id_
-              << " step=" << frame.step << " reason=" << reason
-              << " elapsed_ms="
-              << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
-              << std::endl;
+              << " step=" << frame.step << " reason=permanent injection error"
+              << " rejections=" << consecutive_rejections_
+              << " retry_in_s=" << delay.count() << std::endl;
   }
 
   void expire_input_frame(const Frame &frame,
@@ -584,6 +588,12 @@ class InferenceWorker {
           }
           frame_finished = true;
         } else if (injection_result == nm_webots::InjectionResult::admitted) {
+          if (consecutive_rejections_ > 0) {
+            std::cout << "[nm_api_robot] input session resumed robot=" << robot_name_
+                      << " network=" << network_id_ << " after_rejections="
+                      << consecutive_rejections_ << " step=" << frame.step << std::endl;
+            consecutive_rejections_ = 0;
+          }
           const auto resumed = exploration_gate_.on_admitted(
               elapsed_ms(std::chrono::steady_clock::now()));
           if (resumed.changed) {
@@ -625,8 +635,7 @@ class InferenceWorker {
           }
           frame_finished = true;
         } else if (injection_result == nm_webots::InjectionResult::permanent_failure) {
-          stop_input_session("permanent injection error", frame,
-                             std::chrono::steady_clock::now() - retry_started);
+          park_input_session(frame);
           frame_finished = true;
         } else {
           const auto retry_now = std::chrono::steady_clock::now();
@@ -682,7 +691,8 @@ Binding load_binding(const json &config, const std::string &robot_name) {
           entry.value("expected_sensory", std::size_t{0}),
           entry.value("expected_outputs", std::size_t{0}),
           entry.value("sensory_encoder", std::string(kAutoContract)),
-          entry.value("motor_decoder", std::string(kAutoContract))};
+          entry.value("motor_decoder", std::string(kAutoContract)),
+          entry.value("inference_interval_ms", 0)};
 }
 
 // Resolve "auto" against the body and refuse contracts the body cannot honour.
@@ -802,7 +812,10 @@ int main() {
       std::cout << "[nm_api_robot] connected robot=" << robot_name << " network=" << binding.network_id
                 << " sensors=" << sensor_indices.size() << " actuators=" << actuator_indices.size()
                 << " sensory_encoder=" << binding.sensory_encoder
-                << " motor_decoder=" << binding.motor_decoder << "\n";
+                << " motor_decoder=" << binding.motor_decoder << " inference_interval_ms="
+                << (binding.inference_interval_ms > 0 ? binding.inference_interval_ms
+                                                      : config.value("inference_interval_ms", 1000))
+                << "\n";
       if (nao) {
         nao->set_network(binding.network_id);
         nao->set_bound(true);
@@ -824,8 +837,9 @@ int main() {
     std::cerr << "[nm_api_robot] binding disabled for " << robot_name << ": " << error.what() << "\n";
   }
 
-  const auto interval = std::chrono::milliseconds(
-      std::max(20, config.value("inference_interval_ms", 1000)));
+  const auto interval = std::chrono::milliseconds(std::max(
+      20, binding.inference_interval_ms > 0 ? binding.inference_interval_ms
+                                            : config.value("inference_interval_ms", 1000)));
   const auto output_hold = std::chrono::milliseconds(
       std::max(20, config.value("output_hold_ms", 1500)));
   auto next_inference = std::chrono::steady_clock::now();
