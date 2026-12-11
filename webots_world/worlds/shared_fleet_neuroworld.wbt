@@ -496,8 +496,8 @@ Nao {
   cameraWidth 80
   cameraHeight 60
 }
-# A second NAO, embodying the nao_0 network (the NAO connectome network,
-# aarnn_rust network_nao.json), shares the play area. It starts about 2 m west
+# A second NAO, embodying the nao_0 network (the full-body NAO network,
+# aarnn_rust nao_webots_body.network.json), shares the play area. It starts about 2 m west
 # of the shared SNN's NAO and faces it, inside both NAOs' sonar and camera
 # range, so the two can meet, push and sense each other. Same reset region.
 Nao {

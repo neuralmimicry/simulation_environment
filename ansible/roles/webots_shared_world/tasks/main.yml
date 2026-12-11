@@ -52,17 +52,24 @@
     - item.value.network_id is defined
     - item.value.network_id | string | trim | length > 0
 
-- name: Validate NAO bindings against the fixed 32-sense / 16-command contract
+- name: Validate NAO bindings against a NAO contract
   ansible.builtin.assert:
     that:
-      - item.value.expected_sensory | int == 32
-      - item.value.expected_outputs | int == 16
-      - item.value.sensory_encoder | default('auto') in ['auto', 'nao_senses_v1']
-      - item.value.motor_decoder | default('auto') in ['auto', 'nao_descending_v1']
+      - >-
+        (item.value.sensory_encoder | default('auto') in ['auto', 'nao_senses_v1']
+         and item.value.motor_decoder | default('auto') in ['auto', 'nao_descending_v1']
+         and item.value.expected_sensory | int == 32
+         and item.value.expected_outputs | int == 16)
+        or
+        (item.value.sensory_encoder | default('') == 'nao_proto_labels_v1'
+         and item.value.motor_decoder | default('') == 'nao_proto_joints_v1'
+         and item.value.channel_labels | default('') | string | length > 0)
     fail_msg: >-
-      {{ item.key }} binds a NAO body. The controller encodes 32 senses and decodes
-      16 descending commands (nao_senses_v1 / nao_descending_v1); raw per-joint
-      mapping would fold the biped.
+      {{ item.key }} binds a NAO body. Use nao_senses_v1 / nao_descending_v1
+      (32 encoded senses, 16 descending commands) or, for a network generated
+      from the Nao.proto device labels, nao_proto_labels_v1 /
+      nao_proto_joints_v1 with channel_labels. Raw DeviceMapper mapping of
+      every joint would fold the biped.
   loop: "{{ simulation_environment_webots_network_bindings | dict2items }}"
   loop_control:
     label: "{{ item.key }}"
@@ -70,6 +77,33 @@
     - item.value.network_id is defined
     - item.value.network_id | string | trim | length > 0
     - item.value.robot_profile | default('') == 'nao'
+
+- name: Read the channel labels of label-contract NAO bindings
+  delegate_to: localhost
+  become: false
+  ansible.builtin.slurp:
+    src: "{{ simulation_environment_webots_local_repo }}/webots_world/configs/{{ item.value.channel_labels }}"
+  register: simulation_environment_webots_channel_labels_raw
+  loop: "{{ simulation_environment_webots_network_bindings | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when:
+    - item.value.network_id is defined
+    - item.value.network_id | string | trim | length > 0
+    - item.value.sensory_encoder | default('') == 'nao_proto_labels_v1'
+
+- name: Require the label file to match the binding's expected channel counts
+  ansible.builtin.assert:
+    that:
+      - (item.content | b64decode | from_json).sensory_nodes | length == item.item.value.expected_sensory | int
+      - (item.content | b64decode | from_json).output_nodes | length == item.item.value.expected_outputs | int
+    fail_msg: >-
+      {{ item.item.key }}: {{ item.item.value.channel_labels }} must list
+      {{ item.item.value.expected_sensory }} sensory and
+      {{ item.item.value.expected_outputs }} output labels.
+  loop: "{{ simulation_environment_webots_channel_labels_raw.results | selectattr('content', 'defined') | list }}"
+  loop_control:
+    label: "{{ item.item.key }}"
 
 - name: Check the reused AARNN device mapper header on the control node
   delegate_to: localhost

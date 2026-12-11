@@ -9,6 +9,8 @@
 // file reads devices, plays motion primitives and writes joint targets.
 
 #include "nao_effectors.hpp"
+#include "nao_joint_drive.hpp"
+#include "nao_led_drive.hpp"
 #include "nao_safety.hpp"
 #include "nao_senses.hpp"
 
@@ -196,7 +198,103 @@ class NaoBody {
       effectors_.observe(channel, sim_ms);
   }
 
-  void set_exploration_paused(bool paused) { effectors_.set_paused(paused); }
+  void set_exploration_paused(bool paused) {
+    effectors_.set_paused(paused);
+    joint_drive_.set_paused(paused);
+    led_drive_.set_paused(paused);
+  }
+
+  // LED outputs of a full-body network: output labels naming a channel of an
+  // LED in `kinds` (the label file's led_drive) light that LED. Call before
+  // use_joint_drive, which then leaves those labels alone. Returns the LED
+  // labels this body has no LED for; they stay silent.
+  std::vector<std::string> use_led_drive(const std::vector<std::string> &labels,
+                                         const std::map<std::string, std::string> &kinds) {
+    led_claimed_ = led_drive_.configure(labels, kinds);
+    leds_.clear();
+    network_eyes_ = false;
+    std::vector<std::string> missing;
+    for (std::size_t i = 0; i < led_drive_.size(); ++i) {
+      const auto &led = led_drive_.led(i);
+      auto *device_led = dynamic_cast<webots::LED *>(device(led.name));
+      if (!device_led) {
+        for (int channel : led.channel)
+          if (channel >= 0)
+            missing.push_back(labels[static_cast<std::size_t>(channel)]);
+        continue;
+      }
+      const bool eye = device_led == eye_left_ || device_led == eye_right_;
+      network_eyes_ = network_eyes_ || eye;
+      leds_.push_back({i, device_led, eye, -1});
+    }
+    return missing;
+  }
+
+  std::size_t driven_leds() const { return leds_.size(); }
+
+  // Motor contract nao_proto_joints_v1: output neuron k drives the motor named
+  // by labels[k] (see nao_joint_drive.hpp) instead of descending commands.
+  // Returns the labels this body has no motor for; they stay silent.
+  std::vector<std::string> use_joint_drive(const std::vector<std::string> &labels) {
+    const auto &stand = nao_stand_pose();
+    std::vector<NaoJointSpec> specs;
+    std::vector<std::string> missing;
+    stand_channel_.fill(-1);
+    extra_joints_.clear();
+    for (std::size_t k = 0; k < labels.size(); ++k) {
+      const bool led_channel = k < led_claimed_.size() && led_claimed_[k];
+      auto *motor = led_channel ? nullptr : dynamic_cast<webots::Motor *>(device(labels[k]));
+      NaoJointSpec spec;
+      spec.label = labels[k];
+      spec.present = motor != nullptr;
+      if (!motor) {
+        if (!led_channel)
+          missing.push_back(labels[k]);
+        specs.push_back(spec);
+        continue;
+      }
+      spec.min_position = motor->getMinPosition();
+      spec.max_position = motor->getMaxPosition();
+      int stand_index = -1;
+      for (std::size_t j = 0; j < kNaoStandJoints; ++j)
+        if (labels[k] == stand[j].joint)
+          stand_index = static_cast<int>(j);
+      if (stand_index >= 0) {
+        spec.rest = stand[static_cast<std::size_t>(stand_index)].position;
+        stand_channel_[static_cast<std::size_t>(stand_index)] = static_cast<int>(k);
+      } else {
+        // Joints outside the standing pose (the fingers) rest at zero: open.
+        extra_joints_.push_back({k, motor, 0.0, false});
+      }
+      specs.push_back(spec);
+    }
+    joint_drive_.configure(specs);
+    for (auto &extra : extra_joints_)
+      extra.last = joint_drive_.channel(extra.channel).rest;
+    joint_mode_ = true;
+    return missing;
+  }
+
+  void command_joint_spikes(const std::vector<std::size_t> &outputs, double sim_ms) {
+    for (std::size_t output : outputs) {
+      joint_drive_.observe(output, sim_ms);
+      led_drive_.observe(output, sim_ms);
+    }
+  }
+
+  bool joint_mode() const { return joint_mode_; }
+  const NaoJointDrive &joint_drive() const { return joint_drive_; }
+  const NaoLedDrive &led_drive() const { return led_drive_; }
+
+  // Update only the posture estimate the safety layer uses. Under the label
+  // contract the sensory frame comes from the labelled devices instead of the
+  // 32 encoded senses, so those are not computed.
+  void observe_posture(double sim_ms) {
+    const double dt_ms = has_sensed_ ? std::max(0.0, sim_ms - last_sense_ms_) : timestep_ms_;
+    last_sense_ms_ = sim_ms;
+    has_sensed_ = true;
+    update_up_vector(dt_ms);
+  }
 
   // Advance safety, primitive selection and posture by one control step.
   void step(double sim_ms) {
@@ -279,6 +377,7 @@ class NaoBody {
 
     write_joint_targets(sim_ms, dt_ms);
     update_eyes();
+    write_leds(sim_ms);
   }
 
   // Joints currently moved by neural commands: those owned by a brain-chosen
@@ -535,6 +634,8 @@ class NaoBody {
       self_->resetPhysics();
     up_body_ = {0.0, 0.0, 1.0};
     effectors_.clear();
+    joint_drive_.clear();
+    led_drive_.clear();
     safety_.on_reset();
     bounds_reported_ = false;
     std::cout << "[nm_api_robot] nao reset robot=" << robot_name_ << " reason=" << reason
@@ -559,7 +660,10 @@ class NaoBody {
     std::size_t commanded = 0;
     for (std::size_t j = 0; j < kNaoStandJoints; ++j) {
       target[j] = stand[j].position;
-      if (j == nao_joint::head_yaw)
+      if (joint_mode_) {
+        if (stand_channel_[j] >= 0)
+          target[j] = joint_drive_.target(static_cast<std::size_t>(stand_channel_[j]), sim_ms);
+      } else if (j == nao_joint::head_yaw)
         target[j] = posture.head_yaw;
       else if (j == nao_joint::head_pitch)
         target[j] = posture.head_pitch;
@@ -599,18 +703,45 @@ class NaoBody {
       }
       last_command_[j] = next[j];
     }
+    if (joint_mode_) {
+      // Finger joints: no primitive or recovery pose owns them, so they follow
+      // the drive except while a primitive runs or the body is being righted.
+      const bool free = current_ == NaoPrimitive::none && stand_up_play_at_ms_ < 0.0 &&
+                        sim_ms >= hold_pose_until_ms_;
+      for (auto &extra : extra_joints_) {
+        const auto &channel = joint_drive_.channel(extra.channel);
+        const double goal = free ? joint_drive_.target(extra.channel, sim_ms) : channel.rest;
+        double next_position = slew_toward(extra.last, goal, max_delta);
+        next_position = std::clamp(next_position, extra.motor->getMinPosition(),
+                                   extra.motor->getMaxPosition());
+        if (std::fabs(next_position - extra.last) > 1e-5 || !extra.written) {
+          extra.motor->setPosition(next_position);
+          extra.written = true;
+        }
+        extra.last = next_position;
+        if (std::fabs(goal - channel.rest) > 0.02)
+          ++commanded;
+      }
+    }
     commanded_joints_ = commanded;
   }
 
   void update_eyes() {
     // Visible state for stream viewers: blue exploring, amber paused while the
-    // brain answers Gail, red when fallen or self-righting, grey unbound.
+    // brain answers Gail, red when fallen or self-righting, grey unbound. A
+    // full-body network has its own eye LED neurons: they light the eyes
+    // while it explores, and the status colours take over otherwise.
     int colour = 0x303030;
+    eyes_status_ = true;
     if (safety_.fallen() || safety_.recovering())
       colour = 0xff2000;
-    else if (bound_ && effectors_.paused())
+    else if (bound_ && (joint_mode_ ? joint_drive_.paused() : effectors_.paused()))
       colour = 0xffa000;
-    else if (bound_)
+    else if (bound_ && network_eyes_) {
+      eyes_status_ = false;
+      eye_colour_ = -1;
+      return;
+    } else if (bound_)
       colour = 0x1e90ff;
     if (colour == eye_colour_)
       return;
@@ -618,6 +749,20 @@ class NaoBody {
     for (auto *eye : {eye_left_, eye_right_})
       if (eye)
         eye->set(colour);
+  }
+
+  void write_leds(double sim_ms) {
+    for (auto &out : leds_) {
+      if (out.eye && eyes_status_) {
+        out.last = -1;  // Rewrite when the network gets the eyes back.
+        continue;
+      }
+      const int value = led_drive_.value(out.led, sim_ms);
+      if (value == out.last)
+        continue;
+      out.last = value;
+      out.device->set(value);
+    }
   }
 
   static constexpr double kPostureSlewRadPerS = 1.5;
@@ -674,6 +819,31 @@ class NaoBody {
   bool up_initialized_ = false;
   NaoSenses senses_;
   NaoEffectors effectors_;
+  // nao_proto_joints_v1 state: output channel per standing-pose joint (-1 if
+  // the network has no output for it) and the joints outside that pose.
+  struct ExtraJoint {
+    std::size_t channel;
+    webots::Motor *motor;
+    double last;
+    bool written;
+  };
+  bool joint_mode_ = false;
+  NaoJointDrive joint_drive_;
+  // LED outputs (full-body networks): the drive's LED index, its device,
+  // whether it is an eye (shared with the status colours) and the last value.
+  struct LedOut {
+    std::size_t led;
+    webots::LED *device;
+    bool eye;
+    int last;
+  };
+  NaoLedDrive led_drive_;
+  std::vector<bool> led_claimed_;
+  std::vector<LedOut> leds_;
+  bool network_eyes_ = false;
+  bool eyes_status_ = true;
+  std::array<int, kNaoStandJoints> stand_channel_{};
+  std::vector<ExtraJoint> extra_joints_;
   NaoSafety safety_;
   bool seeded_ = false;
   bool has_sensed_ = false;

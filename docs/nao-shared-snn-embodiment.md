@@ -10,10 +10,12 @@ its sensory frames. While the brain answers a stimulus mirrored from Gail,
 AARNN defers frames, and the NAO stops starting new actions and stands.
 
 A second NAO, slot `AARNN_NETWORK_NAO_0`, shares the play area. Its brain is
-the `nao_0` network: the NAO connectome network (aarnn_rust
-`network_nao.json`) registered in the same distributed AARNN engine, on the
-same 32-sense / 16-command contract and the same AARNN API path. See
-[The second NAO](#the-second-nao).
+the `nao_0` network: the full-body NAO network (aarnn_rust
+`configs/networks/nao_webots_body.network.json`) registered in the same
+distributed AARNN engine and reached through the same AARNN API path. That
+network has a neuron for every physical sensor and actuator of the NAO
+(253 in, 57 out), and the body drives it through those labelled channels.
+See [The second NAO](#the-second-nao).
 
 This replaces the earlier embodiment, which reused a Hexapod and drove 32 of
 its raw sensors and 16 of its 18 motors directly. The channel semantics change
@@ -283,6 +285,8 @@ effects (lamp light, dock glow) reach the NAO through vision.
 | Network | `neuralmimicry-shared-snn` | `nao_0` |
 | Home pad | (0.35, −5.62), facing west | (−1.65, −5.30), facing east |
 | Sampling | fleet-wide 100 ms | 250 ms (`inference_interval_ms`) |
+| Contract | `nao_senses_v1` / `nao_descending_v1` (32 / 16) | `nao_proto_labels_v1` / `nao_proto_joints_v1` (253 / 57) |
+| Cameras | CameraTop, 16x12 retina pooled to 6 channels, 64 ms | both, 8x6 ON/OFF cells each, `camera_interval_ms` |
 | Reset region | the pen | the pen |
 
 - **Meeting.** The two home pads are about 2 m apart and face each other, so
@@ -299,6 +303,7 @@ effects (lamp light, dock glow) reach the NAO through vision.
   engine (swarmhpc `continuum_tenant_aarnn` fleet network `nao_0`). The
   shared SNN's mirror hold is unchanged: Gail's mirror defers only the
   shared SNN's frames.
+- **I/O.** See [nao_0's channels](#nao_0s-channels-one-neuron-per-device).
 - **Before the brain is there.** The body stands. A missing grant (HTTP 403)
   parks the input session for 30 s, doubling to 10 min (`input session
   parked`); a granted but unregistered network (HTTP 503) retries the same
@@ -306,8 +311,72 @@ effects (lamp light, dock glow) reach the NAO through vision.
   network appears the robot picks it up without a world restart (`input
   session resumed`).
 - **Cost.** The NAO shares the world's one physics thread. Measured locally
-  (i9-9880H, CPU rendering), a second NAO takes the world from about 0.94x
-  to 0.54-0.66x real time; check `world clock pace` after the deploy.
+  in real-time mode (i9-9880H, software rendering, load average 30–35 from
+  other work, so only the ratios carry over):
+
+  | World | CPU-s per sim-s | Pace |
+  |---|---|---|
+  | Shared NAO alone | 8.1 | 0.21x |
+  | Both NAOs, nao_0 cameras every 64 ms | 17.1 | 0.07x |
+  | Both NAOs, cameras every 256 ms (site binding) | 12.1 | 0.12x |
+  | Both NAOs, cameras every 1024 ms | 11.0 | 0.14x |
+
+  The second body and its controller cost about 3 CPU-s per sim-s. Its
+  cameras cost about 1 at 256 ms and 6 at 64 ms. nao_0 samples every 250 ms,
+  so faster cameras add cost without more vision input: mean vision spikes
+  per frame were 1.15 at 64 ms and 1.31 at 256 ms. Check `world clock pace`
+  on sm00 after the deploy.
+
+### nao_0's channels: one neuron per device
+
+Owner rule (11 Dec): a NAO network has at least one sensory or motor neuron
+for every physical sensor and actuator of the robot. No device is dropped or
+merged to fit, and channels are never aligned by position. `nao_0`'s network
+is generated from the Webots R2025a `Nao.proto` by aarnn_rust
+`scripts/build_nao_network_json.py --body-io webots_body`. It names each
+neuron after its device channel, and
+`webots_world/configs/nao_connectome_labels.json` carries those names in
+network order (`scripts/export_nao_channel_labels.py` writes and checks it).
+The controller matches channels by name (`nao_label_contract.hpp`): frame
+index *i* is label *i*, and output *j* drives the motor or LED channel named by
+label *j*. A label with no device on the body stays silent and is reported in
+the startup log. `scripts/check_shared_world_contract.py` fails if any device
+channel of the simulated NAO lacks a neuron.
+
+| Webots device (104 enumerated) | Neurons | Encoding |
+|---|---|---|
+| CameraTop, CameraBottom (80x60) | 192 in | DeviceMapper camera event encoder, 8x6 ON/OFF cells per camera; events held for the frame |
+| 40 joint PositionSensors (`<joint>S`, incl. L/RPhalanx1-8S) | 40 in | DeviceMapper angle scale (−π..π → 0..1) |
+| 4 foot bumpers | 4 in | 0/1, events held for the frame |
+| LFsr, RFsr (3-axis force) | 6 in | ±100 N → 0..1 |
+| Sonar/Left, Sonar/Right | 2 in | range, nearer is higher |
+| accelerometer, gyro | 6 in | ±20 m/s², ±10 rad/s; `gyro.z` reads NaN (disabled in the proto) and stays silent |
+| inertial unit | 3 in | roll, pitch, yaw on the angle scale; roll reads +π/2 when upright (the unit is mounted rotated) |
+| 40 RotationalMotors (incl. phalanges) | 40 out | joint drive below |
+| 7 LEDs (chest, eyes, feet RGB; ears single colour) | 17 out | one channel per colour component; brightness follows a decaying spike trace (600 ms) |
+
+GPS and the radio emitter/receiver have no NAO V6 counterpart and get no
+neurons. Nao.proto R2025a models no microphones, loudspeakers, head or hand
+touch sensors, or chest button. The network records them, so a body that has
+them can add neurons for them.
+
+**Joint drive (`nao_joint_drive.hpp`).** Each joint output is a muscle that
+moves its joint away from rest, towards the side with more room. A spike adds
+to a decaying trace (600 ms, capped at 3 spikes). The target is the rest pose
+plus the joint's excursion times trace/3. Excursion caps keep the biped
+upright: legs ±0.10 rad, head and arms 0.6, wrists 0.8, and the fingers their
+full range. The safety layer is unchanged: fall detection, self-righting,
+resets and bounds. A silent network stands. While AARNN holds `nao_0`, the
+traces clear and the body rests at the stand pose.
+
+**LED drive (`nao_led_drive.hpp`).** The network lights the chest, ear and
+foot LEDs. It lights the eyes while it explores. The status colours take the
+eyes back while the robot is fallen or self-righting (red), held (amber) or
+unbound (grey).
+
+**Sampling.** Contact and range sensors are read every 32 ms, the IMU every
+control step and the cameras every `camera_interval_ms` (site binding). The
+camera cost is in [Cost](#the-second-nao).
 
 ## Deployment notes
 
@@ -324,7 +393,9 @@ effects (lamp light, dock glow) reach the NAO through vision.
   `sensory_encoder`/`motor_decoder`.
 - **Role checks.** The role asserts the NAO motion files exist under
   `simulation_environment_webots_nao_motions_dir` before it builds. It also
-  validates that a NAO binding keeps 32/16 and the NAO contracts.
+  validates that the shared SNN's NAO binding keeps 32/16 and the
+  `nao_senses_v1` / `nao_descending_v1` contracts. A label-contract binding
+  (`nao_0`) must have counts equal to its label file's.
 - **First-start fetch.** The NAO model is an R2025a `EXTERNPROTO` URL. The
   first start on a host fetches it into the Webots asset cache under the
   service's `HOME`.
@@ -338,7 +409,11 @@ effects (lamp light, dock glow) reach the NAO through vision.
 
 `scripts/qa/probe_shared_nao_body.py --scenario flat|shared|fall|speed`
 runs Webots headless (`--batch --mode=fast --no-rendering`) against a scripted
-local AARNN stub, one scenario per process. The stub returns plain 2xx for
+local AARNN stub, one scenario per process. `--scenario pace --variant
+shared_only|both_naos [--nao0-camera-ms N]` runs the shared world in real-time
+mode instead and reports the world clock pace, CPU seconds per simulated
+second, and nao_0's input spikes per modality (results in
+[the second NAO's cost](#the-second-nao)). The stub returns plain 2xx for
 admitted frames, 202 deferrals, and chosen output indices. That proves
 plumbing, body control and world interaction, not trained-network behaviour.
 

@@ -28,8 +28,40 @@ DEFAULTS = ROOT / "ansible/roles/webots_shared_world/defaults/main.yml"
 FLEET_TEMPLATE = ROOT / "ansible/roles/webots_shared_world/templates/fleet.json.j2"
 CONTROLLER = ROOT / "webots_world/controllers/nm_api_robot_controller"
 SLOT = "AARNN_NETWORK_SHARED_SNN"
+NAO_0_SLOT = "AARNN_NETWORK_NAO_0"
 # Both NAOs share the room habitat's play area, so they can meet and interact.
-NAO_SLOTS = (SLOT, "AARNN_NETWORK_NAO_0")
+NAO_SLOTS = (SLOT, NAO_0_SLOT)
+# The contract each NAO's network is built for: the shared SNN's trained
+# 32 senses / 16 descending commands, and nao_0's own Nao.proto device labels.
+NAO_CONTRACTS = {SLOT: "v1", NAO_0_SLOT: "labels"}
+LABELS_DIR = ROOT / "webots_world/configs"
+# Webots R2025a Nao.proto (degreeOfFreedom 25): the channel names of every
+# physical sensor and actuator of the simulated NAO (104 devices enumerated in
+# Webots; GPS and the radio emitter/receiver have no NAO V6 counterpart). The
+# gyro's z axis is disabled in the proto (zAxis FALSE); its label exists but
+# reads NaN. Owner rule (11 Dec): a NAO network has a neuron for every one of
+# them; none is dropped, merged or aligned by position.
+NAO_JOINTS = ["HeadPitch", "HeadYaw"] + [
+    f"{side}{joint}" for side in "LR" for joint in (
+        "AnklePitch", "AnkleRoll", "ElbowRoll", "ElbowYaw", "HipPitch", "HipRoll",
+        "HipYawPitch", "KneePitch", *[f"Phalanx{i}" for i in range(1, 9)],
+        "ShoulderPitch", "ShoulderRoll", "WristYaw")]
+NAO_SENSE_DEVICES = (
+    [f"{camera}.{polarity}.r{row:02d}c{col:02d}" for camera in ("CameraBottom", "CameraTop")
+     for row in range(6) for col in range(8) for polarity in ("on", "off")]
+    + [f"{joint}S" for joint in NAO_JOINTS]
+    + [f"{side}Foot/Bumper/{edge}" for side in "LR" for edge in ("Left", "Right")]
+    + [f"{side}Fsr.{axis}" for side in "LR" for axis in "xyz"]
+    + ["Sonar/Left", "Sonar/Right"]
+    + [f"{device}.{axis}" for device in ("accelerometer", "gyro") for axis in "xyz"]
+    + [f"inertial unit.{axis}" for axis in ("roll", "pitch", "yaw")])
+# LEDs and how Webots LED::set takes them (gradual, empty colour list: RGB;
+# gradual, one colour: intensity).
+NAO_LEDS = {"ChestBoard/Led": "rgb", "Ears/Led/Left": "intensity", "Ears/Led/Right": "intensity",
+            "Face/Led/Left": "rgb", "Face/Led/Right": "rgb", "LFoot/Led": "rgb", "RFoot/Led": "rgb"}
+NAO_LED_CHANNELS = [channel for led, kind in NAO_LEDS.items()
+                    for channel in ([f"{led}.{c}" for c in "rgb"] if kind == "rgb" else [led])]
+NAO_OUTPUT_DEVICES = NAO_JOINTS + NAO_LED_CHANNELS
 NAO_PROTO = ("https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/"
              "softbank/nao/protos/Nao.proto")
 
@@ -84,6 +116,9 @@ def check_nao(world: str, slot: str, play: dict, binding: dict, senses: list[str
               f"{slot} home pad must be inside the play area")
     check(bool(binding.get("network_id")), f"{slot} binding needs a network_id")
     check(binding.get("robot_profile") == "nao", f"{slot} binding robot_profile must be nao")
+    if NAO_CONTRACTS[slot] == "labels":
+        check_label_binding(slot, binding)
+        return position
     check(binding.get("sensory_encoder") == "nao_senses_v1", f"{slot} binding sensory_encoder")
     check(binding.get("motor_decoder") == "nao_descending_v1", f"{slot} binding motor_decoder")
     check(binding.get("expected_sensory") == 32 and binding.get("expected_outputs") == 16,
@@ -93,6 +128,42 @@ def check_nao(world: str, slot: str, play: dict, binding: dict, senses: list[str
     check(sum(bool(re.fullmatch(binding.get("actuator_regex", "$^"), n)) for n in commands) == 16,
           f"{slot} actuator_regex must select all 16 NAO commands")
     return position
+
+
+def check_label_binding(slot: str, binding: dict) -> None:
+    """A NAO driven through its network's own Nao.proto device labels."""
+    check(binding.get("sensory_encoder") == "nao_proto_labels_v1", f"{slot} binding sensory_encoder")
+    check(binding.get("motor_decoder") == "nao_proto_joints_v1", f"{slot} binding motor_decoder")
+    labels_file = LABELS_DIR / str(binding.get("channel_labels", ""))
+    check(labels_file.is_file(), f"{slot} channel_labels file {labels_file.name} is missing")
+    if not labels_file.is_file():
+        return
+    labels = json.loads(labels_file.read_text())
+    sensory, outputs = labels.get("sensory_nodes", []), labels.get("output_nodes", [])
+    check(labels.get("label_mode") == "proto_exact", f"{labels_file.name} must be proto_exact labels")
+    check(len(set(sensory)) == len(sensory) and len(set(outputs)) == len(outputs),
+          f"{labels_file.name} repeats a label")
+    check(binding.get("expected_sensory") == len(sensory) and binding.get("expected_outputs") == len(outputs),
+          f"{slot}: expected_sensory/outputs must equal the {len(sensory)}/{len(outputs)} labels")
+    encoder = labels.get("camera_event_encoder", {})
+    check(encoder.get("retina_width") == 8 and encoder.get("retina_height") == 6,
+          f"{labels_file.name}: the camera event encoder is 8x6 per camera")
+    # Every label names a device channel of the simulated NAO: nothing is
+    # remapped, and a label the body lacked would stay silent.
+    absent = sorted(set(sensory) - set(NAO_SENSE_DEVICES))
+    check(not absent, f"{labels_file.name} sensory labels without a NAO device: {absent}")
+    absent = sorted(set(outputs) - set(NAO_OUTPUT_DEVICES))
+    check(not absent, f"{labels_file.name} output labels without a NAO motor or LED: {absent}")
+    # ... and every device channel of the body has its neuron.
+    uncovered = sorted(set(NAO_SENSE_DEVICES) - set(sensory))
+    check(not uncovered, f"{labels_file.name} lacks sensory neurons for NAO devices: {uncovered}")
+    uncovered = sorted(set(NAO_OUTPUT_DEVICES) - set(outputs))
+    check(not uncovered, f"{labels_file.name} lacks output neurons for NAO actuators: {uncovered}")
+    check(labels.get("led_drive") == NAO_LEDS,
+          f"{labels_file.name} led_drive must describe the NAO LEDs as {NAO_LEDS}")
+    interval = int(binding.get("camera_interval_ms", 0))
+    check(interval == 0 or interval >= 64,
+          f"{slot} camera_interval_ms {interval} renders the cameras too often for the world pace")
 
 
 def main() -> int:
@@ -187,13 +258,14 @@ def main() -> int:
         context.update({
             "simulation_environment_webots_api_base": "https://example.invalid/api",
             "simulation_environment_webots_access_token_file": "/etc/token",
-            "simulation_environment_webots_nao_motions_dir": "/usr/local/webots/motions"})
+            "simulation_environment_webots_nao_motions_dir": "/usr/local/webots/motions",
+            "simulation_environment_webots_repo_path": "/opt/neuralmimicry/simulation_environment"})
         fleet = json.loads(env.from_string(FLEET_TEMPLATE.read_text()).render(**context))
         for slot, binding in bound.items():
             rendered = fleet["robots"].get(slot, {})
             for key in ("network_id", "robot_profile", "sensor_regex", "actuator_regex",
                         "expected_sensory", "expected_outputs", "sensory_encoder",
-                        "motor_decoder"):
+                        "motor_decoder", "camera_interval_ms"):
                 # Keys a binding leaves out take the template's defaults.
                 if key not in binding:
                     continue
@@ -201,6 +273,10 @@ def main() -> int:
                       f"rendered fleet.json {slot} {key} differs")
             check(rendered.get("inference_interval_ms") == int(binding.get("inference_interval_ms", 0)),
                   f"rendered fleet.json {slot} inference_interval_ms differs")
+            if binding.get("channel_labels"):
+                check(str(rendered.get("channel_labels", "")).endswith(
+                          "/webots_world/configs/" + binding["channel_labels"]),
+                      f"rendered fleet.json {slot} channel_labels must point into webots_world/configs")
         check(fleet.get("nao_motions_dir"), "rendered fleet.json lacks nao_motions_dir")
 
     if errors:
@@ -208,9 +284,13 @@ def main() -> int:
             print(f"FAIL: {message}")
         return 1
     summary = ", ".join(f"{slot}={b['network_id']}" for slot, b in sorted(bound.items()))
-    print(f"shared world contract OK: {' and '.join(NAO_SLOTS)} are NAOs with 32 senses / "
-          f"16 commands sharing the play area; bound {summary}; "
-          f"{len(play['objects'])} play objects match the world")
+    contracts = "; ".join(
+        f"{slot} " + ("32 senses / 16 commands" if NAO_CONTRACTS[slot] == "v1" else
+                      f"{(bindings.get(slot) or {}).get('expected_sensory')} / "
+                      f"{(bindings.get(slot) or {}).get('expected_outputs')} Nao.proto labels")
+        for slot in NAO_SLOTS)
+    print(f"shared world contract OK: two NAOs share the play area ({contracts}); "
+          f"bound {summary}; {len(play['objects'])} play objects match the world")
     return 0
 
 
