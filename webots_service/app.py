@@ -483,7 +483,7 @@ STREAM_VIEWER_TEMPLATE = """
       webots-view { display: block; width: 100%; height: calc(100% - 52px); }
       webots-view canvas { width: 100%; height: 100%; }
     </style>
-    <script type="module" src="https://cyberbotics.com/wwi/R2025a/WebotsView.js"></script>
+    <script type="module" src="https://cyberbotics.com/wwi/R2027a/WebotsView.js"></script>
   </head>
   <body>
     <header class="bar">

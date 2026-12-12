@@ -21,7 +21,12 @@ env:
   # The controllers reuse AARNN's public DeviceMapper and response headers.
   AARNN_RUST_REPOSITORY: https://github.com/neuralmimicry/aarnn_rust.git
   AARNN_RUST_REF: main
-  WEBOTS_VERSION: R2025a
+  WEBOTS_VERSION: R2027a
+  # Interim: the stock Cyberbotics R2027a release. Once the neuralmimicry fork
+  # publishes release nm-r2027a-acoustics-1, switch both values to its
+  # webots-nm-R2027a-x86_64.tar.xz asset and that asset's .sha256.
+  WEBOTS_TARBALL_URL: https://github.com/cyberbotics/webots/releases/download/R2027a/webots-R2027a-x86-64.tar.bz2
+  WEBOTS_TARBALL_SHA256: 4212cf2f548e1299337bc861d1034bcdf8aca75b6e7600842f82446b7cf2be53
 
 jobs:
   logic-tests:
@@ -55,7 +60,7 @@ jobs:
           "$RUNNER_TEMP/play_area_tests"
 
   webots-build:
-    name: Build Webots controllers (R2025a)
+    name: Webots R2027a controllers build and worlds load
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -63,7 +68,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends g++ make libcurl4-openssl-dev \
-            nlohmann-json3-dev bzip2
+            nlohmann-json3-dev bzip2 xz-utils
       - name: Fetch the AARNN controller headers
         run: |
           git clone --depth 1 --branch "$AARNN_RUST_REF" --filter=blob:none --sparse \
@@ -74,13 +79,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/webots
-          key: webots-${{ env.WEBOTS_VERSION }}-x86-64
+          key: webots-${{ env.WEBOTS_VERSION }}-${{ env.WEBOTS_TARBALL_SHA256 }}
       - name: Download Webots
         if: steps.webots-cache.outputs.cache-hit != 'true'
         run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/webots.tar.bz2" \
-            "https://github.com/cyberbotics/webots/releases/download/${WEBOTS_VERSION}/webots-${WEBOTS_VERSION}-x86-64.tar.bz2"
-          tar -xjf "$RUNNER_TEMP/webots.tar.bz2" -C "$RUNNER_TEMP"
+          archive="$RUNNER_TEMP/$(basename "$WEBOTS_TARBALL_URL")"
+          curl -fsSL --retry 3 -o "$archive" "$WEBOTS_TARBALL_URL"
+          echo "$WEBOTS_TARBALL_SHA256  $archive" | sha256sum -c -
+          tar -xf "$archive" -C "$RUNNER_TEMP"
+          rm -f "$archive"
+          grep -qx "$WEBOTS_VERSION" "$RUNNER_TEMP/webots/resources/version.txt"
       - name: Build nm_api_robot_controller and nm_ecology_supervisor
         run: |
           for controller in nm_api_robot_controller nm_ecology_supervisor; do
@@ -93,6 +101,23 @@ jobs:
             | awk '/NEEDED/ {print $5; exit}')"
           echo "first NEEDED library: $first"
           test "$first" = "[libController.so]"
+      - name: Install the Webots runtime libraries
+        # Ubuntu list from upstream scripts/install/linux_runtime_dependencies.sh,
+        # plus the xcb libraries Qt's xcb platform plugin links that a fresh
+        # runner lacks. Any library the plugin still cannot find fails here.
+        run: |
+          sudo apt-get install -y --no-install-recommends libavcodec-extra libglu1-mesa libegl1 \
+            libsndio7.0 libxkbcommon-x11-0 libxcb-keysyms1 libxcb-image0 libxcb-icccm4 \
+            libxcb-randr0 libxcb-render-util0 libxcb-xinerama0 libxcomposite1 libxtst6 libnss3 \
+            libxcb-cursor0 libxcb-shape0 libxcb-xkb1 libxcb-xinput0 libxcb-sync1 libxcb-xfixes0 \
+            libxcb-shm0 libxcb-render0 libxcb-util1 xvfb
+          plugin="$(find "$RUNNER_TEMP/webots" -name libqxcb.so -print -quit)"
+          missing="$(LD_LIBRARY_PATH="$RUNNER_TEMP/webots/lib/webots" ldd "$plugin" | grep 'not found' || true)"
+          if [ -n "$missing" ]; then echo "$plugin is missing:"; echo "$missing"; exit 1; fi
+      - name: Every world loads without warnings
+        run: |
+          python3 scripts/qa/check_worlds_load.py --webots "$RUNNER_TEMP/webots/webots" \
+            --known-warnings scripts/qa/world_load_known_warnings.txt webots_world/worlds/*.wbt
 
   content-and-config:
     name: World, config and Ansible checks
@@ -109,6 +134,10 @@ jobs:
           ansible-galaxy collection install ansible.posix community.general kubernetes.core
       - name: Shared world NAO and play-area contract
         run: python scripts/check_shared_world_contract.py
+      - name: Worlds and PROTOs are R2027a content
+        run: |
+          python scripts/webots_content_upgrade.py --check webots_world/worlds/*.wbt \
+            webots_world/worlds/.*.wbproj webots_world/protos/*.proto
       - name: Habitat PROTOs match the content generator
         run: python scripts/sim_content.py --check --webots-only
       - name: Python scripts compile

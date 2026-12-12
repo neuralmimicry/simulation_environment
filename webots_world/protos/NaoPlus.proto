@@ -1,5 +1,6 @@
-#VRML_SIM R2025a utf8
-# NAO+: NeuralMimicry's NAO body template. It is the Webots R2025a Nao model
+#VRML_SIM R2027a utf8
+# NAO+: NeuralMimicry's NAO body template. It is the Webots R2027a Nao model
+# (unchanged from R2025a apart from its header)
 # (Cyberbotics Ltd., fetched unmodified from the URL below and used under its
 # own licence, "Licensed for use only with Webots") plus the NAO V6 devices
 # that model lacks, added through Nao's own extension slots:
@@ -15,9 +16,9 @@
 #
 # Simulation notes:
 #   - Hearing and voice use the standard Microphone and Speaker devices. Stock
-#     Webots R2025a returns no microphone audio and its Speaker plays files
-#     or text only; NeuralMimicry's Webots build (neuralmimicry/webots,
-#     feat/simulated-acoustics) propagates sound to the microphones as PCM
+#     Webots R2027a returns no microphone audio and its Speaker plays files
+#     or text only; NeuralMimicry's Webots build (neuralmimicry/webots
+#     release nm-r2027a-acoustics-1) propagates sound to the microphones as PCM
 #     (default 16 kHz int16, which the controller expects) and streams
 #     controller PCM through the speakers. Its fields (sampleRate,
 #     sampleFormat, polarPattern, selfNoise) are left at their defaults so
@@ -26,9 +27,9 @@
 #     controller encodes the microphone PCM with a cochlea-like filterbank
 #     (nao_hearing.hpp) and synthesises the voice from motor neurons
 #     (nao_voice.hpp).
-#   - Nao R2025a puts the hand slot on the first finger phalanx, so the hand
-#     pads sit on the back of the open hand and move with that finger when
-#     the hand closes.
+#   - Nao (R2025a to R2027a) puts the hand slot on the first finger phalanx,
+#     so the hand pads sit on the back of the open hand and move with that
+#     finger when the hand closes.
 #   - extraBodySlot, extraHeadSlot, extraLeftHandSlot and extraRightHandSlot
 #     add nodes next to these devices in Nao's slots.
 #   - The speaker and pad positions are placed on this model's head, hand
@@ -37,7 +38,7 @@
 # not a SoftBank or Aldebaran product.
 # Hand-authored for the shared fleet world.
 
-EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/softbank/nao/protos/Nao.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/robots/softbank/nao/protos/Nao.proto"
 
 PROTO NaoPlus [
   field SFVec3f    translation     0 0 0.334

@@ -60,7 +60,7 @@ namespace nm_webots {
 // 30     gait_efference             a locomotor primitive is executing
 // 31     posture_alarm              torso > 45 deg from upright, or self-righting
 //
-// R2025a Nao.proto has no head or hand touch sensors and its gyro has no z
+// The Webots Nao.proto has no head or hand touch sensors and its gyro has no z
 // axis, so yaw rate comes from the torso heading supplied by the controller.
 inline constexpr std::size_t kNaoSenseChannels = 32;
 inline constexpr double kPi = 3.14159265358979323846;

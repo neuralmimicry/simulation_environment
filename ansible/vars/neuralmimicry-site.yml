@@ -65,7 +65,7 @@ simulation_environment_webots_network_bindings:
     expected_outputs: 16
   # A second NAO in the same play area, so the two can meet, push, hear and
   # sense each other. Both NAOs are NAO+ bodies (webots_world/protos/
-  # NaoPlus.proto: the Webots R2025a NAO plus four head microphones, two ear
+  # NaoPlus.proto: the Webots R2027a NAO plus four head microphones, two ear
   # speakers, three head and six hand touch pads and the chest button). Its
   # brain is the nao_0 network: the NAO+ body network (aarnn_rust
   # configs/networks/nao_plus_body.network.json) registered in the same
