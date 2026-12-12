@@ -179,7 +179,7 @@ class NaoBody {
       raw.pitch_rate = rates[1];
     }
     if (self_) {
-      // The R2025a NAO gyro has no z axis and its inertial unit omits the
+      // The Webots NAO gyro has no z axis and its inertial unit omits the
       // vertical axis, so the supervisor's torso heading stands in for the
       // semicircular-canal yaw signal.
       const double *orientation = self_->getOrientation();

@@ -121,7 +121,7 @@ inline const char *nao_primitive_name(NaoPrimitive primitive) {
   }
 }
 
-// Motion files shipped with Webots R2025a in
+// Motion files shipped with Webots (R2025a and R2027a alike) in
 // $WEBOTS_HOME/projects/robots/softbank/nao/motions. The short Forwards and
 // 40-degree turns keep decision points a few seconds apart.
 inline const char *nao_primitive_motion_file(NaoPrimitive primitive) {
@@ -178,7 +178,8 @@ struct NaoJointTarget {
 // Standing posture shared by the first and last frames of the Webots NAO
 // walking motions (bent knees, arms relaxed at the sides). Holding it makes
 // every primitive start from, and end near, the pose it was recorded from.
-// Limits are the R2025a Nao.proto motor ranges discovered in Webots.
+// Limits are the Nao.proto motor ranges discovered in Webots R2025a; the model
+// is unchanged in R2027a.
 inline constexpr std::size_t kNaoStandJoints = 24;
 inline const std::array<NaoJointTarget, kNaoStandJoints> &nao_stand_pose() {
   static const std::array<NaoJointTarget, kNaoStandJoints> pose{{

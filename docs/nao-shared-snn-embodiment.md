@@ -108,8 +108,8 @@ Device facts were measured in Webots R2025a, not assumed:
 
 ### 16 descending commands (`nao_descending_v1`)
 
-The brain issues descending commands. Pattern generators (the Webots R2025a
-NAO motion files) and postural control execute them. Each output spike adds
+The brain issues descending commands. Pattern generators (the Webots NAO
+motion files) and postural control execute them. Each output spike adds
 one unit to a leaky trace for its channel. Traces saturate at 3 units, so a
 long burst stops driving the body within a few seconds of the network
 falling silent.
@@ -364,7 +364,7 @@ effects (lamp light, dock glow) reach the NAO through vision.
 Owner rule (11 Dec): a NAO network has at least one sensory or motor neuron
 for every physical sensor and actuator of the robot. No device is dropped or
 merged to fit, and channels are never aligned by position. `nao_0`'s network
-is generated from the Webots R2025a `Nao.proto` and `NaoPlus.proto` by
+is generated from the Webots R2027a `Nao.proto` and `NaoPlus.proto` by
 aarnn_rust `scripts/build_nao_network_json.py --body-io naoplus`. Its first
 253 inputs and 57 outputs are the stock NAO's (bit-identical to the earlier
 `--body-io webots_body` network); the NAO+ channels follow. It names each
@@ -422,7 +422,7 @@ camera cost is in [Cost](#the-second-nao).
 ## NAO+: NeuralMimicry's NAO
 
 `webots_world/protos/NaoPlus.proto` is our own NAO body template. It derives
-from the Webots R2025a `Nao` PROTO through `EXTERNPROTO` and Nao's extension
+from the Webots R2027a `Nao` PROTO through `EXTERNPROTO` and Nao's extension
 slots and copies nothing from it (Nao.proto is "Licensed for use only with
 Webots"; NaoPlus.proto itself is MIT). NAO is a trademark of its owner; NAO+
 is a simulation model, not a SoftBank or Aldebaran product. Every device of
@@ -436,21 +436,21 @@ the stock NAO is kept. NAO+ adds the NAO V6 devices the Webots model lacks:
 | 3 TouchSensors per hand | `LHand/Touch/Back`, `Left`, `Right`; `RHand/...` | back and sides of the hand |
 | chest button | `ChestBoard/Button` | over the chest LED |
 
-Nao R2025a puts its hand slot on the first finger phalanx, so the hand pads
+Nao (R2025a and R2027a alike) puts its hand slot on the first finger phalanx, so the hand pads
 sit on the back of the open hand and move with that finger as it closes. The
 pad and speaker positions are placed on the model's surfaces where the V6 has
 them, so they are approximate. `extraBodySlot`, `extraHeadSlot`,
 `extraLeftHandSlot` and `extraRightHandSlot` keep the slots usable.
 
 **Sound in the world.** Hearing and voice use the standard Microphone and
-Speaker devices. Stock Webots R2025a returns no microphone audio and plays
+Speaker devices. Stock Webots R2027a returns no microphone audio and plays
 only files or text through a Speaker. NeuralMimicry's Webots build
 (neuralmimicry/webots, `feat/simulated-acoustics`) propagates sound to
 microphones as PCM, with delay, attenuation, directivity, occlusion and
 reverb, and streams controller PCM through speakers. The controller is
 written against its interface:
 
-- Microphones (C API; R2025a's C++ API has no Microphone class, so
+- Microphones (C API; R2027a's C++ API has no Microphone class, so
   `getDeviceByIndex` returns null for them and every device loop skips
   nulls). Enabled every 32 ms, each delivers all samples since the previous
   delivery: mono, 16 kHz int16 by default (`wb_microphone_get_sample_size` is
@@ -544,10 +544,10 @@ the owner's approval of an expanded contract that keeps indices 0..31 and
   validates that the shared SNN's NAO binding keeps 32/16 and the
   `nao_senses_v1` / `nao_descending_v1` contracts. A label-contract binding
   (`nao_0`) must have counts equal to its label file's.
-- **First-start fetch.** The NAO model is an R2025a `EXTERNPROTO` URL (inside
+- **First-start fetch.** The NAO model is an R2027a `EXTERNPROTO` URL (inside
   `NaoPlus.proto`). The first start on a host fetches it into the Webots
   asset cache under the service's `HOME`.
-- **NAO+ needs the DeviceMapper null guard.** R2025a's C++ API returns null
+- **NAO+ needs the DeviceMapper null guard.** R2027a's C++ API returns null
   for a Microphone. aarnn_rust `include/device_mapper.hpp` must skip null
   devices (neuralmimicry/aarnn_rust#129) before a NAO+ world runs, or
   the controller crashes in `DeviceMapper::discover`. The role copies that
