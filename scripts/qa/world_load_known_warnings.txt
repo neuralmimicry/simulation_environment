@@ -17,11 +17,3 @@
 shared_fleet_neuroworld.wbt	The mass ratio between the heaviest solid .* and the lightest solid .* is huge
 shared_fleet_neuroworld.wbt	: heaviest solid$
 shared_fleet_neuroworld.wbt	: lightest solid$
-#
-# Found before the R2027a conversion; it happens in R2025a as well. The
-# NmHabitat* PROTOs wrap their Solids in a Transform whose scale is a PROTO
-# field. The shared world places four of them with a non-unit scale, so Webots
-# may refuse every Solid inside them; the check reports how many children each
-# habitat keeps. The owner decides the fix: scale the habitat contents in
-# scripts/sim_content.py, or drop the four instances.
-shared_fleet_neuroworld.wbt	Cannot insert Solid node in 'children' field of Transform node: a Transform node cannot contain Solid nodes

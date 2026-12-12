@@ -157,27 +157,31 @@ nothing. Generators import `WORLD_HEADER`, `UPSTREAM_ASSETS`,
 and converted content agree. Each regenerated file was checked to be
 byte-identical to the tool's conversion of its R2025a output.
 
-## Known issue: habitats in the shared world
+## Found while converting
 
-This issue was found while converting, and R2025a has it too. The
-`NmHabitat*` PROTOs wrap their Solids in a `Transform` whose `scale` is a PROTO
-field. `shared_fleet_neuroworld.wbt` places four habitats with a non-unit
-scale, so Webots refuses every Solid in them, logs a warning for each, and the
-habitats do not appear. The world-load check in CI accepts exactly these
-warnings, as listed in `scripts/qa/world_load_known_warnings.txt`.
-
-There are two ways to fix it, and the owner chooses:
-
-- scale the habitat contents in `scripts/sim_content.py`, which adds real
-  geometry and collisions next to the NAO play pen;
-- drop the four instances, which leaves the loaded scene as it is today.
+- **The zebrafish world never loaded.** Its water `ContactProperties` gave
+  `coulombFriction 0.05 0.05 0.05` without brackets, which is a syntax error
+  for an MFFloat field. Webots R2025a and R2027a both refused the file. The
+  generator (`sim_content.py`) now writes `coulombFriction 0.05`, which is the
+  same symmetric friction.
+- **The shared world's mass ratio.** Webots warns that the ratio between the
+  1.2 kg hexapod and the 1e-05 kg zebrafish jaw solid is a source of physics
+  instability. The conversion changes no mass. The warning is accepted in
+  `scripts/qa/world_load_known_warnings.txt` until the owner decides on the
+  fish's smallest masses.
+- **Habitats.** The `NmHabitat*` PROTOs place their Solids inside a
+  `Transform` that carries a PROTO `scale`. In R2027a, Webots keeps every one
+  of them, with no warning. The world-load report counts the kept children:
+  Terrain 106, Orchard 118, Room 89 and Stream 146, the same as the PROTOs
+  define.
 
 ## Checks
 
 - `scripts/qa/check_worlds_load.py` loads every world headless in the CI
   Webots build. It sets the robot controllers to `<none>`, so the check covers
   parsing, PROTO expansion and node validation. It fails on any warning or
-  error that is not listed as known.
+  error that is not listed as known, and reports how many children each
+  habitat instance keeps.
 - `scripts/webots_content_upgrade.py --check` (see above).
 - `scripts/check_shared_world_contract.py` checks the NAO+ bodies, which must
   derive from the R2027a `Nao` `EXTERNPROTO`.

@@ -161,7 +161,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("worlds", nargs="+", type=Path)
     parser.add_argument("--webots", default="webots", help="Webots launcher to run")
-    parser.add_argument("--timeout", type=float, default=300.0, help="seconds per world")
+    # A world that fails to parse leaves Webots running without it, so the
+    # timeout is what ends that case.
+    parser.add_argument("--timeout", type=float, default=180.0, help="seconds per world")
     parser.add_argument("--known-warnings", type=Path, help="accepted warnings file")
     args = parser.parse_args()
     accepted = known_warnings(args.known_warnings)
