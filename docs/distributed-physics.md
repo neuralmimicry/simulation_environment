@@ -1,7 +1,10 @@
 # Distributed physics for the shared Webots world
 
 Status: design and prototype, December 2026. Nothing here is deployed. The
-production world (`nm-webots-shared-world` on sm00) is unchanged.
+production world (`nm-webots-shared-world` on sm00) is unchanged. The R2027a
+port, the balancer and restart safety (12 December) are described in
+[R2027a, balancing and restart safety](#r2027a-balancing-and-restart-safety-12-december),
+and the phase 2 deployment in [dphys-deployment.md](dphys-deployment.md).
 
 ## Summary
 
@@ -400,10 +403,12 @@ Ghosts never take part in contact that matters, because any two bodies that
 could touch are in one group and therefore in one worker. Avatars are named
 `NM_GHOST_*`, and the merger drops them from the merged view.
 
-Ghosts are never removed. When a worker adopts an entity, or the entity
-leaves its view, the worker parks the ghost 100 m below the floor and
-reuses it later. Removing a runtime-imported ghost Solid crashed stock
-R2025a on the next step every time; see
+On R2025a ghosts are never removed. When a worker adopts an entity, or
+the entity leaves its view, the worker parks the ghost 100 m below the
+floor and reuses it later. On R2027a it removes them instead (see
+[Ghost removal on R2027a](#ghost-removal-on-r2027a)). Removing a
+runtime-imported ghost Solid crashed stock R2025a on the next step every
+time; see
 [Handoffs, contact and failure](#handoffs-contact-and-failure). The worker
 also applies at most one scene-tree import per simulation step, and it
 reads a new node only after a step.
@@ -519,9 +524,9 @@ shared memory.
 
 | Failure | Effect | Handling |
 |---|---|---|
-| A worker dies or hangs | Its entities stop updating | The coordinator marks it dead after 3 s and drops it from the clock window. It fences the worker first (SIGKILL of its process group and Webots, locally or over ssh, confirmed through `/proc`), then re-adopts its entities on the least-loaded live workers from the last checkpoint (every 1 s) |
+| A worker dies or hangs | Its entities stop updating | The coordinator marks it dead after 3 s and drops it from the clock window. It fences the worker first (SIGKILL of its process group and Webots, locally or over ssh, confirmed through `/proc`), then re-adopts its entities from the last checkpoint (every 1 s), spread over the live workers by the balancer (the least-loaded worker with `--placement static`) |
 | A worker is cut off but keeps running (stall that resumes, partition) | Its bodies could exist twice | Lease: a worker that hears nothing from the coordinator for 2.5 s (29.5 s while busy) kills its own Webots and exits, before the coordinator's 3 s limit; the coordinator refuses its re-hello and logs any state it still sends (`zombie_state`, `duplicate_body`). See [Fencing dead workers](#fencing-dead-workers) |
-| The coordinator dies | No handoffs, no gates | With fencing on (the default), every worker's lease expires after 2.5 s and the workers stop, so no worker runs on without the coordinator's ownership (by design; not yet tested by killing a coordinator). systemd restarts the coordinator and the workers, which rebuild from the last checkpoints. With `--no-fence`, workers release their gates after 2 s and run free, and the coordinator rebuilds ownership from their reports on restart |
+| The coordinator dies | No handoffs, no gates | With fencing on (the default), every worker's lease expires after 2.5 s and the workers stop, so no worker runs on without the coordinator's ownership (by design; not yet tested by killing a coordinator). systemd restarts the coordinator and the workers; with `--state-file` the restarted coordinator reloads ownership and checkpoints, and fresh workers import their bodies from them. With `--no-fence`, workers release their gates after 2 s and run free, and the coordinator rebuilds ownership from their reports on restart |
 | The merger dies | The viewer loses the stream | No effect on physics; systemd restarts it; viewers reconnect |
 | A handoff fails mid-way (export or import error, either worker dies) | The entity is in neither worker, or in one | Aborted handoffs release the holds; the exported string is kept as a checkpoint and re-adopted |
 | Split brain (two workers report the same entity) | The merger would show two | The merger keeps one owner per entity and logs it; the coordinator is the only writer of ownership |
@@ -564,11 +569,13 @@ Apache-2.0 licence and attribution. They are listed in order of value.
 5. **Thread count from the command line.** The
    `General/numberOfThreads` preference is only reachable through the
    preferences file. It is not needed by this design.
-6. **Removing a runtime-imported Solid crashes.** Reproduce the
-   ghost-removal segfault (see
-   [Handoffs, contact and failure](#handoffs-contact-and-failure)) under a
-   debug build, fix it, and offer the fix upstream. The prototype avoids it
-   by parking ghosts.
+6. **Removing a runtime-imported Solid crashes.** This was the
+   ghost-removal segfault on R2025a (see
+   [Handoffs, contact and failure](#handoffs-contact-and-failure)).
+   Upstream #7080 and #7023, both in R2027a, fix the likely cause. The
+   R2027a worker removes ghosts by default, and
+   `scripts/dphys/ghost_repro/` checks the fix (see
+   [Ghost removal on R2027a](#ghost-removal-on-r2027a)).
 
 ### Assumed physics cost (fleet-pace prototypes)
 
@@ -1335,8 +1342,10 @@ What this shows:
   on the hosts. Cross-host pace was measured on two hosts at a time only:
   sm01 with the laptop, and qc05 with qc00. Hand-overs, contact and fencing
   were not re-run on aarch64.
-- **Ghost-removal crash.** It is worked around by parking ghosts, but not
-  fixed in Webots.
+- **Ghost-removal crash.** On R2025a it is worked around by parking
+  ghosts. R2027a fixes it upstream. The repro passed on the fork's arm64
+  build (see [Ghost removal on R2027a](#ghost-removal-on-r2027a)); amd64 is
+  not yet tested.
 
 
 ### aarch64 (qc00-qc05)
@@ -1435,6 +1444,194 @@ position to five decimals (z 0.33357 m).
 
 The qc pool can now host physics workers, on nodes that can run the image.
 
+## R2027a, balancing and restart safety (12 December)
+
+Branch `feat/webots-r2027a-dphys` is phase 1 of the R2027a rollout. It
+ports the prototype to the neuralmimicry Webots fork, R2027a with engine
+acoustics, build `r2027a-acoustics-1`. It also replaces the static cell map
+with a balancer. The phase 2 deployment design is in
+[dphys-deployment.md](dphys-deployment.md).
+
+### R2027a worlds
+
+- **Conversion.** The fleet world, the dphys worlds and the PROTOs were
+  converted with `scripts/webots_content_upgrade.py`, the #10 tool:
+  - `Transform` becomes `Pose`;
+  - light intensities are squared;
+  - headers and URLs are R2027a.
+
+  `make_worker_world.py` worker worlds also import the NAO+ bodies, which
+  the fleet's NAOs use.
+- **CI.** CI generates the 8- and 16-worker worlds and loads them, with the
+  ghost-repro and calibration worlds, in the R2027a world-load check. The
+  dphys unit tests run in CI too.
+- **One build for all workers.** Every worker must run the same fork build.
+  R2027a changed the controller wire format, so one world cannot mix R2025a
+  and R2027a workers.
+
+### Ghost removal on R2027a
+
+R2025a crashed on the step after a runtime-imported ghost Solid was
+removed, so the worker parks ghosts. Two upstream fixes are first in the
+R2027a tag:
+- #7080 fixes crashes on supervisor field requests for deleted nodes;
+- #7023 purges the controller's pose cache when a node is deleted.
+
+The worker now chooses with `NM_DPHYS_GHOST_REMOVAL`:
+- `auto`, the default, removes unused ghosts on R2027a or later and parks
+  them on older releases. It reads the release from `WEBOTS_VERSION`, which
+  Webots exports to controllers;
+- `remove` and `park` force either behaviour.
+
+A removal is queued as a scene change of its own (`unghost`), and it waits
+for a step in which the agent did not touch the ghost. On a worker that
+removes nodes, the coordinator drops replicas unused for 120 s
+(`--replica-ttl-s`, auto). Elsewhere it keeps them, as before.
+
+`scripts/dphys/ghost_repro/` is a minimal repro with one control and four
+removal patterns, 60 cycles each:
+- `park`, the control;
+- `remove_after_step`;
+- `set_then_remove`;
+- `cross_supervisor`, in which a second supervisor keeps setting fields of
+  a removed ghost;
+- `replica_remove`, a NAO replica.
+
+`run_repro.sh` prints a verdict: SAFE, CRASH, HANG or ERROR.
+`slurm_repro.sh` runs it on a qc node at low priority, and it yields to
+`mn-*` and `gail-*` jobs.
+
+**Result on 12 December.** The repro ran the fork build on qc04 (arm64),
+in the worker image, under Slurm. It was SAFE twice:
+- 60 cycles per variant: 300 cycles in 57 s;
+- 200 cycles per variant: 1,000 cycles in 200 s.
+
+Webots exited with status 0 both times. In the longer run, the second
+supervisor set 48,324 fields through 536 handles, including handles of
+ghosts already removed. 34 times, a node it had found by DEF was deleted
+before it read the node's field. Each time R2027a returned no field instead
+of crashing, which is the #7080 behaviour. The amd64 build has not been
+tested yet, because its tarball is not available.
+
+The runs also showed three pitfalls:
+- **PROTO downloads.** R2027a fetches the official PROTOs a world names by
+  R2027a URL from GitHub into its asset cache. The fork does not map them
+  to its own `projects/` tree, so containers need the network once, or a
+  seeded cache.
+- **`xvfb-run` as PID 1.** In a container, `xvfb-run` hangs as PID 1, so
+  containers run with `--init` or `--pid=host`.
+- **No `WEBOTS_VERSION`.** Webots exports `WEBOTS_VERSION` to MATLAB
+  controllers only, so the agent reads `resources/version.txt`.
+
+### Balanced placement
+
+`--placement balanced`, the default, places islands with
+`scripts/dphys/balancer.py`. An island is an interaction group or a single
+body. `--placement static` keeps the cell map for the earlier trials.
+
+- **Registration.** A worker's hello carries:
+  - its architecture and CPUs, from cgroup limits, so a container's
+    `--cpus` counts;
+  - its memory;
+  - its Webots release and whether it removes nodes;
+  - its calibrated step rate.
+
+  `launch_worker.sh` calibrates the host first, unless
+  `NM_DPHYS_STEP_RATE` is set or `NM_DPHYS_CALIBRATE=0`. The calibration
+  runs `calibration/calibrate_worker.sh`: one waving NAO, 20 s of sim at an
+  8 ms step, headless, cached per host, architecture and build for a week.
+  It skips releases before R2027a.
+- **Cost model.** A body costs its reference wall ms per physics step on
+  an sm01 core (NAO 4.4, fly 20, worm 4, fish 1.5, prop 0.05). Costs can
+  be overridden per kind or per body in the config. A worker's speed is its
+  step rate over the reference rate (2.2), times a correction learnt from
+  the step times it reports (wall ms inside Webots' step, sampled once its
+  bodies have been unchanged for 10 s). Its load is
+  `(overhead + sum of costs) / (step * speed)`, in wall seconds per sim
+  second. The world runs at about 1 / max load.
+- **Rule.** Each round (every 2 s, never during a handoff), the balancer
+  does three things:
+  1. it places islands that have no usable worker (dead, disabled,
+     drained, too little memory, or a step the island cannot use),
+     heaviest first;
+  2. it sheds islands from hosts over their `max_share`;
+  3. it makes at most one improvement move off the most loaded worker, if
+     the move lowers the maximum by more than 15 % and by at least 0.5 ms.
+
+  An island that moved within the last 30 s stays put. Rounds are
+  deterministic.
+- **Sticky regions.** Cells keep owners, which change only past the same
+  hysteresis. They seed placement and break ties (0.25 ms affinity), but
+  crossing a cell edge alone hands nothing over.
+- **Handoffs.** A planned move waits up to 10 s for its replica to be
+  pre-built on the destination, so the handoff is a state swap. Contact
+  merges never wait.
+- **Recovery.** A fenced worker's bodies go where the balancer places them,
+  spread over the live workers, instead of all onto the least loaded one.
+- **Hosts.** sm01 (Gail) is disabled unless the config's `hosts` enables
+  it. A host's `max_share` caps its share of the world's physics cost.
+  `pins` keep a body on a worker.
+- **Single-island bound.** When the bottleneck worker holds one island,
+  `/status` names it (`bound_by`) rather than moving things around.
+
+### Status endpoint and restart safety
+
+- **Endpoint.** `--status-listen`, default `127.0.0.1:47393`, serves three
+  GET paths:
+  - `GET /status`, JSON: per-worker registration, load, predicted ms,
+    speed, correction and bodies; islands with costs and planned targets;
+    region owners; host and architecture shares; handoffs in flight;
+    pending adoptions; checkpoints; counters;
+  - `GET /metrics`, the Prometheus text format;
+  - `GET /healthz`, 200 while the control loop ticks.
+
+  `POST /drain?worker=ID` and `POST /undrain?worker=ID`, from the
+  coordinator's host only, move a worker's islands off or let them back,
+  for quiet host maintenance. The endpoint has no authentication; bind it
+  to loopback.
+- **State file.** With `--state-file`, the coordinator saves the owner map,
+  every body's latest checkpoint, the sticky regions and the speed
+  corrections. Each save is atomic (temporary file, fsync, rename,
+  directory fsync). It saves every 2 s and on SIGTERM.
+- **Restart.** After a restart, fresh workers drop the saved bodies from
+  their world file and import them from the checkpoints. A worker that kept
+  running (`--no-fence`) claims what it holds.
+- **Seeded checkpoints.** A fresh worker first exports every body in its
+  world file. Any body can then be imported elsewhere, even one whose
+  worker never connects. Such a body is adopted from its checkpoint after
+  `--startup-grace-s`, 120 s by default. A seed never overwrites the
+  owner's checkpoint.
+- **Restarted workers.** A worker restarted by its unit is accepted once
+  its old instance is fenced. It starts empty, and the balancer refills it.
+
+The unit tests are in `scripts/dphys/tests/`: the balancer, the runtime
+helpers and the coordinator. The coordinator tests cover placement,
+recovery, drains, replica TTL, state round trip, restore, seeds, resume
+and HTTP. They need no Webots.
+
+### Worker images
+
+`scripts/dphys/images/Containerfile.runtime` builds the fork tarball into
+one image per architecture:
+- the `runtime` target, tagged
+  `localhost/webots-nm-runtime:r2027a-acoustics-1-{amd64,arm64}`;
+- the `devel` target, which adds a C++ toolchain to build the controllers
+  against the image's libController.
+
+It uses the fork runtime's package list. `build_runtime.sh` checks the
+tarball's checksum, builds natively and runs a library smoke test.
+`slurm_build.sh` builds on a qc node.
+
+The arm64 image was built on qc04 by a Slurm job (4 CPUs, 6 GB, about
+6 minutes):
+- tag `localhost/webots-nm-runtime:r2027a-acoustics-1-arm64`, image
+  `5963c45b5ae9`, 1.86 GB;
+- every library resolves.
+
+A calibration in that image on qc04 (2 CPUs) gave a step rate of 1.63 sim
+seconds per wall second. The reference is 2.2: sm01, native R2025a. The
+amd64 image waits for the fork's x86_64 tarball.
+
 ## Production rollout plan
 
 Nothing below is done yet. Every step is a separate PR and a separate
@@ -1458,7 +1655,8 @@ the balancer can use it.
    - Agent, coordinator and merger move under `webots_world/controllers/`
      and a `distributed_physics/` package.
    - The coordinator gets a small HTTP endpoint (`/status`, `/metrics`) and
-     a config file. The trial drives are removed.
+     a config file (done on `feat/webots-r2027a-dphys`, with `/healthz`
+     and drains). The trial drives are removed.
    - Rewrite the merger and the coordinator in Rust, the estate default. The
      agent stays a Webots supervisor; a C++ version is preferred over Python,
      because it runs inside every worker's step.
@@ -1499,8 +1697,8 @@ the balancer can use it.
      cover recovery imports, so a worker importing recovered bodies is not
      fenced by mistake.
 
-   Recovery after a worker loss should also spread its imports over the
-   live workers rather than one.
+   Recovery after a worker loss spreads its imports over the live workers
+   (done with the balancer).
 6. **Contract check.** `check_shared_world_contract.py` must also check:
    - the cell layout covers the ground;
    - every bound robot has a cost and a merge radius;
@@ -1549,9 +1747,10 @@ coordinator is the sensor; NMC is the actuator.
   Tracey scrapes these with its fleet telemetry and alerts on pace below 0.9
   for 5 minutes, a dead worker, or a handoff storm.
 - **Rebalance first (seconds).** Inside the current pool, the coordinator
-  moves whole cells, and splits or joins cells, from the slowest to the
-  least-loaded worker. It uses the per-entity costs (bin packing), with a
-  30 s cooldown per cell.
+  moves islands from the slowest to the least-loaded worker. It uses the
+  per-entity costs and the workers' calibrated speeds, with hysteresis and
+  a 30 s cooldown per island. This is done:
+  [Balanced placement](#balanced-placement).
 - **Scale out (minutes).** World pace below the target (0.95) for 2 minutes
   while the bottleneck worker holds more than one group means more workers
   would help:
