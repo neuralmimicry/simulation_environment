@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Warnings scripts/qa/check_worlds_load.py accepts, one per line:
+# <world file name><TAB><regular expression>. Give every entry its reason and
+# remove it once the cause is fixed.
+#
+# Found before the R2027a conversion; it happens in R2025a as well. The
+# NmHabitat* PROTOs wrap their Solids in a Transform whose scale is a PROTO
+# field. The shared world places four of them with a non-unit scale, so Webots
+# refuses every Solid inside them and the habitats never appear. The owner
+# decides the fix: scale the habitat contents in scripts/sim_content.py, or
+# drop the four instances.
+shared_fleet_neuroworld.wbt	Cannot insert Solid node in 'children' field of Transform node: a Transform node cannot contain Solid nodes
