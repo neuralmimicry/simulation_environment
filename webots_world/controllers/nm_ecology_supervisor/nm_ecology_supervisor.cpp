@@ -7,6 +7,7 @@
 #include <webots/Supervisor.hpp>
 #include <nlohmann/json.hpp>
 #include "habitat_policy.hpp"
+#include "light_response.hpp"
 #include "play_area_runtime.hpp"
 
 #include <array>
@@ -276,6 +277,8 @@ int main() {
   Node *daylight = supervisor.getFromDef("NM_DAYLIGHT");
   Field *light_intensity = daylight ? daylight->getField("intensity") : nullptr;
   Field *light_color = daylight ? daylight->getField("color") : nullptr;
+  // The cycle below is tuned for R2025a lighting; see light_response.hpp.
+  const bool linear_lights = nm_webots::linear_pbr_lighting();
 
   struct TrackedNpc {
     const Npc *motion;
@@ -334,7 +337,8 @@ int main() {
     const double day = kTau * t / 720.0;
     const double season = kTau * t / 14400.0;
     if (light_intensity)
-      light_intensity->setSFFloat(0.20 + 0.80 * (0.5 + 0.5 * std::sin(day - 1.1)));
+      light_intensity->setSFFloat(nm_webots::pbr_light_intensity(
+          0.20 + 0.80 * (0.5 + 0.5 * std::sin(day - 1.1)), linear_lights));
     if (light_color) {
       const double warmth = 0.06 * (0.5 + 0.5 * std::sin(season));
       const double color[3]{1.0, 0.91 + warmth, 0.78 + warmth};

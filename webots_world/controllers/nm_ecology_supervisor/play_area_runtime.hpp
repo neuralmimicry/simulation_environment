@@ -11,6 +11,7 @@
 // lamp and the dock charge live in scene fields, so the supervisor's periodic
 // world snapshot persists them with the rest of the world.
 
+#include "light_response.hpp"
 #include "play_area.hpp"
 
 #include <webots/Field.hpp>
@@ -468,7 +469,7 @@ class PlayAreaRuntime {
       dock_bar_scale_->setSFVec3f(scale);
     }
     if (dock_light_intensity_)
-      dock_light_intensity_->setSFFloat(0.05 + 0.6 * charge);
+      dock_light_intensity_->setSFFloat(pbr_light_intensity(0.05 + 0.6 * charge, linear_lights_));
     if (dock_glow_) {
       const double glow[3]{flicker ? 0.25 : 0.0, 0.05 + 0.6 * charge, 0.06 + 0.5 * charge};
       dock_glow_->setSFColor(glow);
@@ -651,6 +652,8 @@ class PlayAreaRuntime {
   webots::Field *dock_glow_ = nullptr;
   webots::Field *dock_bar_scale_ = nullptr;
   webots::Field *dock_light_intensity_ = nullptr;
+  // The beacon ramp is tuned for R2025a lighting; see light_response.hpp.
+  const bool linear_lights_ = linear_pbr_lighting();
   DockCharge dock_{0.0, 20.0, 600.0};
   double shown_charge_ = -1.0;
   bool dock_touched_ = false;

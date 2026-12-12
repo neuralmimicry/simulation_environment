@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Licensed under the MIT License. See LICENSE in the project root.
+#include "light_response.hpp"
 #include "play_area.hpp"
 
 #include <algorithm>
@@ -144,6 +145,23 @@ int main() {
     assert(std::fabs(nearest_body_distance(bodies, -1.65, -5.0) - 0.3) < 1e-9);
     assert(std::fabs(nearest_body_distance(bodies, 0.35, -5.62)) < 1e-9);
     assert(std::isinf(nearest_body_distance({}, 0.0, 0.0)));
+  }
+  // Run-time light intensities: R2025a values are squared on engines that
+  // light PBR materials linearly (R2025b on), and kept on R2025a and older.
+  {
+    assert(!linear_pbr_lighting("R2025a"));
+    assert(!linear_pbr_lighting("R2023b"));
+    assert(linear_pbr_lighting("R2025b"));
+    assert(linear_pbr_lighting("R2027a"));
+    assert(linear_pbr_lighting("R2030a revision 1"));
+    assert(linear_pbr_lighting(nullptr));  // Unset: the targeted R2027a.
+    assert(linear_pbr_lighting(""));
+    assert(linear_pbr_lighting("R20"));
+    assert(linear_pbr_lighting("nightly"));
+    assert(std::fabs(pbr_light_intensity(0.6, true) - 0.36) < 1e-12);
+    assert(std::fabs(pbr_light_intensity(0.6, false) - 0.6) < 1e-12);
+    assert(pbr_light_intensity(1.0, true) == 1.0);
+    assert(pbr_light_intensity(0.0, true) == 0.0);
   }
   std::cout << "play area tests passed" << std::endl;
 }
