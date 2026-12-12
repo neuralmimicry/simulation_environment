@@ -38,7 +38,7 @@ DEF NM_REPRO_BALL_0 Solid {
   ]
   name "nm_repro_ball_0"
   boundingObject USE NM_REPRO_BALL_GEOMETRY
-  physics Physics { mass 0.2 }
+  physics Physics { density -1 mass 0.2 }
 }
 DEF NM_REPRO_BALL_1 Solid {
   translation 0.8 0.6 0.1
@@ -50,7 +50,7 @@ DEF NM_REPRO_BALL_1 Solid {
   ]
   name "nm_repro_ball_1"
   boundingObject USE NM_REPRO_BALL_GEOMETRY
-  physics Physics { mass 0.2 }
+  physics Physics { density -1 mass 0.2 }
 }
 # The remover is the dphys worker agent's stand-in: it imports, moves and
 # removes the ghosts and replicas. Its distance sensor looks along +x through
