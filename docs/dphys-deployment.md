@@ -261,14 +261,29 @@ coordinator-extra.json`, both written from the role's variables:
 
 - `kind_costs_ms` must be measured again on R2027a. Run one body per
   worker (`NM_DPHYS_OWN`) on sm00 and on qc04.
-- **Speed.** An interleaved A/B on idle qc05 found no version effect on
-  speed: 8 pairs of `nao_active` (`--cpus=2`, nice 10, `--mode=fast`),
-  R2027a fork over R2025a 0.999 (2.080x against 2.083x), with identical
-  NAO end positions. The 1.63 calibration on qc04 and the 1.36x smoke run
-  reflect qc04's load (load average about 30 of 46, plus ollama), not
-  R2027a. A calibration is not a per-core figure for the release: the
-  balancer's learnt speed correction absorbs host load. The amd64 A/B
-  (sm01) is pending.
+- **Speed.** Interleaved A/B runs found no meaningful per-core regression
+  on either architecture. Both used `nao_active` with `--cpus=2`, nice 10
+  and `--mode=fast`, and the NAO end positions were identical:
+  - arm64, idle qc05, 8 pairs: R2027a fork over R2025a 0.999 (2.080x
+    against 2.083x);
+  - amd64, sm01 (Slurm job 5368), 3 interleaved rounds:
+
+    | Run | Speed |
+    |---|---|
+    | A: native R2025a deb | 2.100x |
+    | B: R2027a CI runtime image | 1.990x |
+    | C: R2025a tree in the same Ubuntu 24.04 image | 2.050x |
+
+    B/C (the release, container against container) is 0.97, or 0.99
+    without round 1, which ran under higher load. The container costs
+    about 2-3 % against native (C/A). `nao_fast` is equal at about 50-51x.
+  - The 1.63 calibration on qc04 and the 1.36x smoke run reflect qc04's
+    load (load average about 30 of 46, plus ollama), not R2027a. A
+    calibration is not a per-core figure for the release: the balancer's
+    learnt speed correction absorbs host load.
+  - Real-time pacing (upstream #6898) is not covered by these fast-mode
+    runs. It stays the open measurement for the soak (step 4 of "Before
+    the soak").
 - The pin keeps the shared NAO on sm00 for the first weeks: no handoffs of
   the shared-brain body, and no change to its AARNN link latency. Remove
   the pin once handoffs of real controllers have soaked.
@@ -738,8 +753,9 @@ A failed criterion stops the cut-over. Fix it, then run the soak again.
   laptop afterwards. Calibration on the real amd64 hosts waits for the
   soak.
 - **Blocked or open:**
-  - the amd64 fast-mode A/B (queued on sm01). On arm64 it gave 0.999;
-  - the real-time pacing A/B (step 4 above);
+  - the real-time pacing A/B (step 4 above). The fast-mode A/B is done:
+    no meaningful per-core regression on arm64 (0.999) or amd64 (0.97,
+    0.99 without the loaded first round), under "Configuration";
   - R2027a per-body costs on both architectures;
   - the soak itself, which needs a 24 h window on qc03, qc04 and sm01,
     agreed with Gail's schedule;
