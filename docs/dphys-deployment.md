@@ -7,6 +7,9 @@ Status: December 2026. Nothing here is deployed, and
 - **Phase 2** is `feat/webots-r2027a-dphys-phase2` (#13). It holds the
   coordinator's lease hold, `merge_checkpoints.py` and the soak tools.
   The swarmhpc role is neuralmimicry/swarmhpc#398.
+- The fork release is out: neuralmimicry/webots `nm-r2027a-acoustics-1`
+  (merge commit 2ee9256c, release run 48983263487). The role pins its
+  tarballs.
 - The soak below has not started. Current status: last section.
 
 This document covers phase 2: running the distributed world for the shared
@@ -29,7 +32,7 @@ What users see does not change:
 | sm00 | amd64, 32 cores, 90 GB | world host: coordinator, merger, worker `w0` (scenery, ecology supervisor), one or two more workers | production Webots host today |
 | qc04 | arm64, 46 cores, 32 GB, 64k pages | workers | AARNN warm copies use about 19 GB: two workers |
 | qc03 | arm64, 46 cores, 64 GB, 64k pages | workers | needs a container runtime first (no podman today): three workers |
-| sm01 | amd64 | none | Gail's host; disabled in the balancer by default (`DEFAULT_HOSTS`) |
+| sm01 | amd64 | none in production; two workers in the soak | Gail's host; disabled in the balancer by default (`DEFAULT_HOSTS`) |
 
 Rules this design keeps:
 - Every worker runs the same fork build (`r2027a-acoustics-1`), because
@@ -151,7 +154,7 @@ world by `make_trial_config.py`, with a cell layout file (`--layout`), the
 host policies, balancer settings, pins and costs (`--extra`) and the bodies
 the world leaves out (`--exclude`).
 
-### Worker hosts (qc04, qc03; the laptop in the soak)
+### Worker hosts (qc04, qc03; sm01 in the soak)
 
 - Worker units as above, with the arm64 or amd64 runtime image, and
   `--memory=3g` per worker on the qc nodes.
@@ -204,14 +207,28 @@ the world leaves out (`--exclude`).
 - **arm64.** Built on qc04 in phase 1: image `5963c45b5ae9`, 1.86 GB. It was
   also saved to `~/dphys-images/webots-nm-runtime-r2027a-acoustics-1-arm64.tar`
   on qc04, so qc03 can `podman load` it.
-- **amd64.** To be built on the laptop from the x86_64 tarball of CI run
-  48973758364, under `systemd-run --user --scope -p MemoryMax=8G nice -n 10`,
-  then the ghost repro. Not built yet: see "Status after phase 2" below.
+- **amd64.** To be built on the laptop from the release's x86_64 tarball,
+  under `systemd-run --user --scope -p MemoryMax=8G nice -n 10`, then the
+  ghost repro. Not built yet: see "Status after phase 2" below.
+- **Release tarballs.** neuralmimicry/webots `nm-r2027a-acoustics-1`
+  (merge commit 2ee9256c, release run 48983263487). These are fresh builds,
+  so they differ from the CI-run artifacts that phase 1 and the smoke test
+  used.
+
+  | Asset | sha256 |
+  |---|---|
+  | `webots-nm-R2027a-x86_64.tar.xz` (Ubuntu 24.04, the image base) | `270a0877e5ebc18ebb706b2255758b605eabf2124aeb102476a6e9a5fbc258d0` |
+  | `webots-nm-R2027a-aarch64.tar.xz` | `4218aca5b1d457c52a76e607bb94913a94b263f1be945733ec5e75e01c0bbe13` |
+  | `webots-nm-R2027a-x86_64-ubuntu26.04.tar.xz` (native install on sm00, swarmhpc#397) | `478f6c4a1e4215a225f1c4bdfe6af56cf87b076acb8799197008876f918b2f7b` |
+
+  The images use the Ubuntu 24.04 x86_64 tarball whatever the host runs,
+  because the image base is Ubuntu 24.04.
 - **Deployment.** The role builds each host's images itself, from the fork
-  tarball of its architecture, pinned by name and sha256
-  (`webots_dphys_webots_tarballs`). It copies the tarball from a controller
-  directory, or downloads it from a URL base, then runs `build_runtime.sh`
-  as the service user at idle priority, inside a 6 GB scope.
+  tarball of its architecture, pinned by name, release URL and sha256
+  (`webots_dphys_webots_tarballs`). Each host downloads its tarball from the
+  public release (or the role copies it from a controller directory with
+  `webots_dphys_webots_artifact_dir`), then runs `build_runtime.sh` as the
+  service user at idle priority, inside a 6 GB scope.
   - An image is rebuilt only when its `tarball-sha256` label differs from
     the pinned value.
   - Swapping in the tagged fork release means changing the name, the sha256
@@ -336,7 +353,7 @@ Prerequisites:
 1. **Flag off.** Run `webots_distributed_physics_site.yml` with
    `webots_dphys_enable: false` (the default): nothing is installed or
    started. Verify that the production world is unchanged.
-2. **Soak.** See "Soak plan" below. It runs on qc03, qc04 and the laptop,
+2. **Soak.** See "Soak plan" below. It runs on qc03, qc04 and sm01,
    with synthetic controllers.
    - A parallel run with the fleet's own bindings is not possible while the
      production world runs: both worlds would feed the same AARNN networks.
@@ -412,8 +429,9 @@ Prerequisites:
   that; check `GAIL_AUDIT_AARNN_MIRROR_RESPONSE ... accepted=true` across a
   handoff before unpinning.
 - **Gail** talks to the AARNN shared brain, not to Webots, so dphys does not
-  touch that path. Nothing runs on sm01: the balancer disables the host by
-  default, and no unit is installed there.
+  touch that path. In production nothing runs on sm01: the balancer
+  disables the host by default, and no unit is installed there. The soak
+  runs two low-weight, memory-capped workers there (see "Soak plan").
 
 ## swarmhpc role
 
@@ -428,13 +446,13 @@ neuralmimicry/swarmhpc#398 (draft; not run against any host).
     needs `webots_dphys_production_ack`.
   - The check covers the whole topology, so a run limited to qc03 with the
     production topology is refused too.
-  - sm01 is not in the topology and is disabled in the coordinator's
-    policy.
+  - sm01 is not in the production topology and is disabled in the
+    coordinator's policy there. The soak enables it for its amd64 workers.
 - **Inventories.**
   - `inventory/hosts.ini` `[webots_dphys]` (sm00, qc04, qc03) with the
     production topology in the role defaults;
-  - `inventory/webots-dphys-soak` (qc03, qc04, cortex) with the soak
-    topology below.
+  - `inventory/webots-dphys-soak` (qc03, qc04, sm01) with the soak
+    topology below, and sm01's memory cap in `host_vars/sm01.yml`.
 - **Tasks:**
   - podman and its helpers where missing, plus `acl` for Ansible's become;
   - the `nm-dphys` user with fixed subordinate ids, and linger;
@@ -454,9 +472,10 @@ neuralmimicry/swarmhpc#398 (draft; not run against any host).
   - w0: left for a quiet window.
 - **Tests.** `tests/webots-dphys-template.yml` covers the defaults, 11
   refused topologies, the soak topology per host and the rendered units.
-  CI runs it and syntax-checks the play against both inventories. A
-  `--check --diff --limit qc04` run on the soak inventory changed nothing.
-  It showed that the role would install `acl`, create the user, add the
+  CI runs it and syntax-checks the play against both inventories.
+  `--check --diff` runs on the soak inventory, limited to qc04 and to sm01,
+  changed nothing. They showed that the role would install `acl` (sm01, on
+  Ubuntu 26.04, has every other package), create the user, add the
   subordinate ids and enable linger.
 - **Not in the role yet:**
   - the cut-over;
@@ -480,19 +499,47 @@ without touching production, and show five things:
 |---|---|---|---|
 | qc03 | arm64, 46 cores, 64 GB | coordinator, merger, w0 (scenery, ecology supervisor), w1, w2 | 2 CPUs and 3 GB per worker; slice 17G at CPUWeight 10 |
 | qc04 | arm64, 46 cores, 32 GB | w3, w4 | 2 CPUs and 3 GB per worker; slice 12G |
-| cortex (the laptop) | amd64, 16 cores, 60 GB | w5, w6 | 2 CPUs and 3 GB per worker; no slice (the role runs unprivileged there) |
+| sm01 (Gail's host) | amd64, 32 cores, 76 GB, Ubuntu 26.04 | w5, w6 | 2 CPUs and 3 GB per worker; slice 10G at CPUWeight 10; at most 40 % of the world's physics cost |
 
 - **World.** The shared fleet world without the shared NAO and the unbound
   slots. Every robot runs `nm_dphys_load`, a synthetic gait that also casts
   sensor rays. There is no `fleet.json` and no token.
-- **Untouched:** sm00 (`nm-webots-shared-world`, `aarnn-node`), sm01, the
-  k8s `aarnn` namespace and every AARNN network.
+- **Untouched:** sm00 (`nm-webots-shared-world`, `aarnn-node`), sm01's
+  services (Gail's Slurm jobs, llama-cpp, ollama, `aarnn-node`), the k8s
+  `aarnn` namespace and every AARNN network. The owner's workstation (the
+  laptop) is not part of the soak.
+- **sm01's share.** Gail's Slurm jobs, llama-cpp, ollama and sm01's
+  `aarnn-node` run in `system.slice`. The workers' slice has `CPUWeight=10`
+  against its 100, so under contention Gail gets about ten times the
+  workers' CPU, and the balancer moves islands to qc03 and qc04. The
+  coordinator's policy also holds sm01 to at most 40 % of the world's
+  physics cost.
+- **sm01's memory cap: 10 GiB for the slice** (swarmhpc
+  `inventory/webots-dphys-soak/host_vars/sm01.yml`).
+  - sm01 has about 40 GB available with a Gail job running. On 12 Dec at
+    15:12 UTC: 76 GB total, a Gail job holding a 40 GiB allocation, the
+    kernel reporting 57 GB available, `aarnn-node` at 8.4 GB, llama-cpp at
+    about 10 GB.
+  - `aarnn-node` has `MemoryMax=20G` (`MemoryHigh=16G`). Growing to its cap
+    takes about 12 GB more, which leaves about 28 GB.
+  - The slice takes at most 10 GiB of that: the two workers' 3 GiB caps,
+    plus 4 GiB for the user manager, conmon and Podman. That leaves at
+    least 18 GB for a model load or the next Gail job.
+  - The role builds the images before it starts the workers, so the
+    build's own 6 GiB scope does not overlap them (the soak never changes
+    the tarball). That is why the cap is below the role's default of 12
+    (workers plus 6 GiB build headroom).
+  - The kernel enforces the cap. If the slice overruns it, the OOM killer
+    picks a process inside `nm-dphys.slice`: a worker, which the
+    coordinator fences, and whose islands move. Never `aarnn-node` or Gail.
+  - Stop rule: if sm01's `MemAvailable` drops below 8 GB, or `aarnn-node`
+    reaches its `MemoryHigh`, drain w5 and w6 and stop them.
 - **Coordinator settings.**
   - Balanced placement (as in production), real-time mode, 64 ms window,
     fencing on.
   - Ghost removal `auto` on arm64. On amd64, `park` for the first 12 h,
     then `auto` if the amd64 ghost repro passed.
-  - The host policy disables sm00 and sm01.
+  - The host policy disables sm00 and enables sm01 with `max_share: 0.4`.
 - **Ports on qc03:** coordinator 47491, status 127.0.0.1:47493, merger
   47492. Workers use 43101-43107.
 - **Inventory:** swarmhpc `inventory/webots-dphys-soak`. The role refuses
@@ -502,10 +549,11 @@ without touching production, and show five things:
 
 1. **Reviews.** simulation_environment#13 and swarmhpc#398 are reviewed.
    Note the simulation_environment commit to deploy as `SE_COMMIT`.
-2. **Tarballs.** Both CI tarballs (run 48973758364), each with its
-   `.sha256`, are in one durable controller directory, for example
-   `~/dphys-artifacts/ci-run-48973758364/` (hard links from the download
-   are enough). Check them with `sha256sum -c *.sha256`.
+2. **Tarballs.** The role pins the release `nm-r2027a-acoustics-1`
+   assets, with their URLs and sha256 digests (table under "Images"). Each
+   host downloads its own, so nothing needs to be on the controller. Check
+   that the pins still match the release:
+   `gh release view nm-r2027a-acoustics-1 --repo neuralmimicry/webots --json assets --jq '.assets[] | [.name, .digest] | @tsv'`.
 3. **amd64 image.** The image is built and its ghost repro is SAFE (status
    below). Otherwise keep `x86_64: park` for the whole soak.
 4. **Real-time pacing A/B, R2027a against R2025a.**
@@ -525,19 +573,20 @@ without touching production, and show five things:
      compensate. The soak repeats the overrun on the coordinator-driven
      world (schedule below).
 5. **Hosts.**
-   - qc03 and qc04 each have at least 10 GB free on `/`; the images take
-     about 4 GB per host.
-   - `squeue -w qc03,qc04` shows the `mn-*` and `gail-*` schedule. Agree
-     the 24 h window: the workers yield by weight, and a host can be
+   - qc03, qc04 and sm01 each have at least 10 GB free on `/`; the images
+     take about 4 GB per host.
+   - `squeue -w qc03,qc04,sm01` shows the `mn-*` and `gail-*` schedule.
+     Agree the 24 h window: the workers yield by weight, and a host can be
      drained for an `mn-*` job.
-6. **Laptop.**
-   - The soak is its one heavy job for 24 h, with no other heavy job of
-     ours alongside. If that is not possible, move w5 and w6 to sm01 with
-     Gail's agreement: enable sm01 in the soak's host policy and topology.
-   - After the start, check that qc03 can reach the laptop's workers:
-     `nc -zv 192.168.1.70 43106` from qc03.
+6. **sm01.**
+   - Gail's owner agrees to the window. sm01 shows at least 30 GB
+     available (`free -g`) with Gail's job running, and `aarnn-node` is
+     below its `MemoryHigh`
+     (`systemctl show aarnn-node -p MemoryCurrent -p MemoryHigh`).
+   - After the start, check that qc03 can reach sm01's workers:
+     `nc -zv 192.168.1.68 43106` from qc03.
 7. **Dry run.** Run `--check --diff` per host first: `--limit qc04`, then
-   `qc03`, then `cortex`. On a fresh host the check stops after the host
+   `qc03`, then `sm01`. On a fresh host the check stops after the host
    preparation, by design.
 
 ### Start (t = 0)
@@ -546,15 +595,13 @@ without touching production, and show five things:
 cd swarmhpc/swarmhpc/ansible
 export ANSIBLE_CONFIG=$PWD/ansible.cfg ANSIBLE_LOG_PATH=/dev/null
 /usr/bin/ansible-playbook -i inventory/webots-dphys-soak webots_distributed_physics_site.yml \
-  -e webots_dphys_enable=true -e webots_dphys_source_ref="$SE_COMMIT" \
-  -e webots_dphys_webots_artifact_dir="$HOME/dphys-artifacts/ci-run-48973758364"
+  -e webots_dphys_enable=true -e webots_dphys_source_ref="$SE_COMMIT"
 ```
 
 - **First run.** It builds the images (tens of minutes per qc host at idle
   priority) and the controllers. Then it starts the units: the coordinator
-  and the merger, then w0-w2 on qc03, w3-w4 on qc04 and w5-w6 on the
-  laptop. Each worker calibrates its host first, which takes about a
-  minute.
+  and the merger, then w0-w2 on qc03, w3-w4 on qc04 and w5-w6 on sm01.
+  Each worker calibrates its host first, which takes about a minute.
 - **t = 0** is when `curl -s http://127.0.0.1:47493/status` on qc03 shows
   all seven workers `alive` and `reported`.
 - **Start the driver** on qc03, in tmux, as the operator:
@@ -574,9 +621,9 @@ ghost-removal switch. It logs each perturbation to
 | every 2 h at +15 min (12 times) | `systemctl --user restart nm-dphys-coordinator` as `nm-dphys` (SIGTERM, lease hold) | coordinator restart without a world restart |
 | h 12:45 | `podman kill --signal KILL nm-dphys-coordinator` as `nm-dphys` | crash path: fencing, restore from the state file, adoption |
 | h 6:40 and h 18:40 | stop w3's Webots for 2 s (`kill -STOP`, `kill -CONT`) | overrun behaviour under the coordinator |
-| hourly at :50 | from the laptop, `python3 scripts/dphys/check_merged_view.py ws://192.168.1.63:47492 60 > views/$(date +%H%M).json` | ghosts, avatars shown twice, unknown update ids |
-| hourly | `podman stats --no-stream` as `nm-dphys` on each host, plus `free -m` and `uptime` | memory growth, host load |
-| h 12 | only if the amd64 repro is SAFE: rerun the play with `--limit cortex -e webots_dphys_restart=true -e '{"webots_dphys_ghost_removal": {"aarch64": "auto", "x86_64": "auto"}}'` | ghost removal on amd64 |
+| hourly at :50 | on qc03, in the merger's container (it has the `websockets` the checker needs): `sudo -u nm-dphys env XDG_RUNTIME_DIR=/run/user/$(id -u nm-dphys) podman exec nm-dphys-merger python3 /opt/nm-dphys/project/scripts/dphys/check_merged_view.py ws://127.0.0.1:47492 60 > ~/dphys-soak/views/$(date +%H%M).json` | ghosts, avatars shown twice, unknown update ids |
+| hourly | `podman stats --no-stream` as `nm-dphys` on each host, plus `free -m` and `uptime`; on sm01 also `systemctl show aarnn-node -p MemoryCurrent` and `squeue -w sm01` | memory growth, host load, the stop rule on sm01 |
+| h 12 | only if the amd64 repro is SAFE: rerun the play with `--limit sm01 -e webots_dphys_restart=true -e '{"webots_dphys_ghost_removal": {"aarch64": "auto", "x86_64": "auto"}}'` | ghost removal on amd64 |
 
 The driver never starts a drain within 5 min of a coordinator restart, nor
 in the hour after the kill. It undrains on exit.
@@ -635,7 +682,7 @@ every criterion passes.
 | coordinator restarts | at least 10 planned restarts. In each, no worker's Webots restarts (same PIDs) and the world pauses at most 30 s. The only unplanned restart is the deliberate kill, after which every body is hosted again |
 | fencing | fences only after the deliberate kill; no adoption timeout |
 | memory | each worker's memory at h 23 within 20 % of h 2, and below its 3 GB cap |
-| neighbours | no `mn-*` or `gail-*` job on qc03 or qc04 slower than usual by more than its normal spread |
+| neighbours | no `mn-*` or `gail-*` job on qc03, qc04 or sm01 slower than usual by more than its normal spread; sm01's stop rule never fired; `aarnn-node` on sm01 never reached its `MemoryHigh` |
 | overruns | recorded, not pass or fail. If R2027a never catches up after a stall while R2025a does, decide before the cut-over whether the coordinator should compensate (for example by pacing the window to wall time) |
 
 A failed criterion stops the cut-over. Fix it, then run the soak again.
@@ -647,9 +694,10 @@ A failed criterion stops the cut-over. Fix it, then run the soak again.
    workers, the merger and the coordinator, in that order, and removes the
    units. Images, projects and state stay for the analysis and for
    `merge_checkpoints.py`.
-3. On the laptop, remove the images when done:
-   `podman rmi localhost/webots-nm-runtime:r2027a-acoustics-1-amd64{,-devel}`.
-   Laptop disk is about 92 % full.
+3. Images stay on qc03, qc04 and sm01 for a rerun or the cut-over. When
+   they are no longer needed, remove them as `nm-dphys`:
+   `podman rmi localhost/webots-nm-runtime:r2027a-acoustics-1-<arch>{,-devel,-tools}`
+   (the tools image exists only on qc03).
 
 ## Status after phase 2, and what is still blocked
 
@@ -661,33 +709,40 @@ A failed criterion stops the cut-over. Fix it, then run the soak again.
   - `soak_driver.sh` and `soak_summary.py`.
 
   80 unit tests pass.
-- **Role (swarmhpc#398, draft):** written and tested on the controller; a
-  `--check` run on qc04 changed nothing. Not run against any host.
+- **Fork release:** neuralmimicry/webots `nm-r2027a-acoustics-1` (merge
+  commit 2ee9256c, release run 48983263487). swarmhpc#398 pins its
+  x86_64 and aarch64 tarballs (release URL plus sha256) for the role's
+  image builds. swarmhpc#397 pins its Ubuntu 26.04 tarball for sm00's
+  shared world, but still selects R2025a there: the sm00 cut-over is a
+  separate, announced step.
+- **Role (swarmhpc#398, draft):** written and tested on the controller.
+  `--check` runs on qc04 and sm01 changed nothing. Not run against any
+  host.
 - **arm64:** image `5963c45b5ae9` on qc04, ghost repro SAFE (two runs),
   calibration 1.63 under qc04's load. qc03 gets podman from the role.
 - **amd64:** not built yet. The build needs the laptop to itself, and it was
   never free during phase 2: other test runs and two virus scans kept it
-  busy. When it is free, run, one after the other:
+  busy. When it is free, download the release's x86_64 tarball, write its
+  pinned `.sha256` next to it, then run, one after the other:
 
   ```bash
   systemd-run --user --scope -p MemoryMax=8G nice -n 10 \
-    scripts/dphys/images/build_runtime.sh --commit ci-run-48973758364 \
+    scripts/dphys/images/build_runtime.sh --commit nm-r2027a-acoustics-1@2ee9256c14b1 \
     <dir>/webots-nm-R2027a-x86_64.tar.xz
   NM_GHOST_REPRO_CYCLES=200 systemd-run --user --scope -p MemoryMax=8G nice -n 10 \
     scripts/dphys/ghost_repro/run_repro.sh \
     --image localhost/webots-nm-runtime:r2027a-acoustics-1-amd64 --out <dir>/repro-amd64
   ```
 
-  Soak step 3 waits for these. Calibration on the real amd64 hosts waits
-  for the soak.
+  Soak step 3 waits for these. Remove the image and the tarball from the
+  laptop afterwards. Calibration on the real amd64 hosts waits for the
+  soak.
 - **Blocked or open:**
-  - the fork release tag, held on PR #4: an arm64 `tests/physics`
-    determinism crash and a speed question. The A/B answered the speed
-    question for fast mode (0.999); the amd64 A/B is queued on sm01;
+  - the amd64 fast-mode A/B (queued on sm01). On arm64 it gave 0.999;
   - the real-time pacing A/B (step 4 above);
   - R2027a per-body costs on both architectures;
-  - the soak itself, which needs a 24 h window on qc03, qc04 and the
-    laptop;
+  - the soak itself, which needs a 24 h window on qc03, qc04 and sm01,
+    agreed with Gail's schedule;
   - the cut-over change to the role, remote ssh fencing, the state-file
     backup timer and the Slurm memory reservation;
   - a quiet window of about 1 h for the cut-over.
