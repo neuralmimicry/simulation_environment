@@ -131,6 +131,8 @@ def scan_entities():
 lease = {"fence": False, "dead_s": None, "busy_dead_s": 30.0, "margin_s": 0.5,
          "busy": False, "reported": False}
 _fencing = threading.Lock()
+# A planned coordinator restart suspends the lease (dphys_runtime.LeaseHold).
+hold = dphys_runtime.LeaseHold()
 
 
 def dump_backtrace(pid, why):
@@ -180,6 +182,8 @@ def lease_watchdog():
         time.sleep(0.1)
         if not (lease["fence"] and lease["dead_s"] and link.ever):
             continue
+        if hold.active(time.monotonic()):
+            continue
         limit = (lease["dead_s"] if (lease["reported"] and not lease["busy"])
                  else lease["busy_dead_s"]) - lease["margin_s"]
         silent = time.monotonic() - link.last_rx
@@ -196,6 +200,7 @@ class Link:
         self.last_rx = 0.0
         self.next_try = 0.0
         self.ever = False  # connected once: from then on the lease applies
+        self.generation = 0  # connections made so far
 
     def connected(self):
         return self.sock is not None
@@ -209,6 +214,7 @@ class Link:
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             s.setblocking(False)
             self.sock = s
+            self.generation += 1
             self.last_rx = time.monotonic()
             # The coordinator fences a dead worker by these: Webots is this
             # agent's parent, and the launcher gives each worker its own
@@ -229,10 +235,12 @@ class Link:
             self.next_try = time.monotonic() + 1.0
 
     def drop(self, why):
-        if self.sock and lease["fence"]:
+        holding = hold.active(time.monotonic())
+        if self.sock and lease["fence"] and not holding:
             fence_self(f"coordinator link lost ({why})")
         if self.sock:
-            log(f"coordinator link lost ({why}); running free")
+            log(f"coordinator link lost ({why}); "
+                + ("holding at the clock gate for the coordinator's restart" if holding else "running free"))
             try:
                 self.sock.close()
             except OSError:
@@ -856,6 +864,11 @@ def handle(msg):
         for k in ("fence", "dead_s", "busy_dead_s", "margin_s"):
             if k in msg:
                 lease[k] = msg[k]
+        if hold.on_lease(link.generation):
+            log("coordinator is back; lease hold over")
+    elif kind == "hold":
+        if hold.start(msg.get("s", 0), link.generation, time.monotonic()):
+            log(f"lease hold for {float(msg['s']):.0f} s: the coordinator is restarting")
     elif kind == "fenced":
         fence_self("the coordinator has declared this worker dead")
     elif kind == "gate":
@@ -1220,8 +1233,15 @@ while True:
             state["contacts"] = {n: robot_contacts(n, cache) for n in watch_contacts if n in owned}
         link.send(state)
     # Clock window: block (so Webots waits) until the coordinator lets this
-    # worker past the gate. A silent coordinator releases the gate.
-    while link.connected() and sim * 1000.0 >= gate_ms:
+    # worker past the gate. A silent coordinator releases the gate, except
+    # during a lease hold: then the worker waits at its gate, reconnecting,
+    # until the restarted coordinator answers (or the hold runs out).
+    while (link.connected() or hold.active(time.monotonic())) and sim * 1000.0 >= gate_ms:
+        if not link.connected():
+            link.ensure()
+            if not link.connected():
+                time.sleep(0.05)
+            continue
         for msg in link.poll(0.05):
             handle(msg)
         if (after_step or pending_own is not None

@@ -1,12 +1,13 @@
 # Distributed physics on R2027a: phase 2 deployment design
 
-Status: design only, December 2026. Nothing here is deployed.
-`nm-webots-shared-world` on sm00 is unchanged. Phase 1 is the
-`feat/webots-r2027a-dphys` branch. It holds:
-- the R2027a worlds;
-- the balancer;
-- restart safety;
-- the worker images.
+Status: December 2026. Nothing here is deployed, and
+`nm-webots-shared-world` on sm00 is unchanged.
+- **Phase 1** is the `feat/webots-r2027a-dphys` branch (#12). It holds the
+  R2027a worlds, the balancer, restart safety and the worker images.
+- **Phase 2** is `feat/webots-r2027a-dphys-phase2` (#13). It holds the
+  coordinator's lease hold, `merge_checkpoints.py` and the soak tools.
+  The swarmhpc role is neuralmimicry/swarmhpc#398.
+- The soak below has not started. Current status: last section.
 
 This document covers phase 2: running the distributed world for the shared
 fleet on sm00, qc03 and qc04. The design, the prototype and the measurements
@@ -89,66 +90,110 @@ In short:
 ## Units per host
 
 All units run as a dedicated service user (`nm-dphys`, lingering enabled)
-with rootless podman. Linger is required. Without it, the user's runtime
+with rootless podman. The swarmhpc role `webots_distributed_physics`
+installs them (below). Linger is required. Without it, the user's runtime
 directory (`/run/user/UID`) and systemd user manager exist only while a
 login session is open. Rootless podman then fails, or the container is
-killed when the last session closes. Phase 1 saw both under Slurm on qc04. Each unit is a Quadlet `.container` file under
-`~nm-dphys/.config/containers/systemd/`, or a plain systemd unit running
-`podman run --rm --replace`. Each container mounts the following read-only:
-- the repo checkout, pinned to the deployed commit;
-- `fleet.json`;
-- the AARNN access token file.
+killed when the last session closes. Phase 1 saw both under Slurm on qc04.
 
-The token is mounted, never copied into an image or an environment
-variable. Every Webots container also needs two more things:
-- `--init` (Quadlet `RunInit=true`). `xvfb-run` must not be PID 1, because
-  it waits for Xvfb's ready signal, which PID 1 can miss; it then hangs
-  for ever. This was seen in phase 1.
-- `--uts=host --pid=host`, so the agent reports the host's name and the
+Each unit is a Quadlet `.container` file under
+`~nm-dphys/.config/containers/systemd/`. Each container mounts the
+following:
+- the project directory: the deployed commit's `scripts/dphys` and
+  `webots_world`, with the generated worker world and the controllers built
+  for that commit and Webots tarball;
+- the state directory (coordinator state file, events, per-worker files,
+  the host's calibration cache);
+- with the AARNN link only (production), `fleet.json` and the AARNN access
+  token file, read-only. The token is mounted, never copied into an image
+  or an environment variable.
+
+A Webots container also needs:
+- **xvfb-run not as PID 1.** As PID 1 it waits for Xvfb's ready signal,
+  which PID 1 can miss, and then hangs for ever (seen in phase 1). Either
+  `--pid=host`, or `--init` (Quadlet `RunInit=true`). Podman refuses the
+  two together ("cannot add init binary as PID 1 (PID namespace isn't
+  private)"), so the workers use `--pid=host`.
+- **`--uts=host --pid=host`**, so the agent reports the host's name and the
   Webots PID as the host sees it.
   - The coordinator's host policies (sm01 off, `max_share`) and the
     calibration cache use the name. `NM_DPHYS_HOST` overrides it when
     `--uts=host` is not wanted.
-  - Fencing kills by PID, locally or over ssh, as the service user. In a
-    private PID namespace that kill misses, and fencing falls back to the
-    worker's lease: still safe, but slower (4 s, or 31 s while busy).
-  - With `--pid=host`, `xvfb-run` is not PID 1 either.
-- A persistent Webots asset cache at
+  - The coordinator also runs with `--pid=host`, so it can kill a worker on
+    its own host by PID. A worker on another host is fenced by ssh, which
+    needs an ssh client and keys between the service users. The role sets
+    up neither, so remote workers are fenced by their lease: still safe,
+    but slower (4 s, or 31 s while busy).
+- **A persistent Webots asset cache** at
   `/root/.cache/Cyberbotics/Webots/assets`, shared by the host's workers.
   R2027a downloads the official PROTOs a world names, such as `Nao` and
   `RectangleArena`, from `raw.githubusercontent.com` at the R2027a tag on
   first use. The fork build does not map them to its own `projects/`
   tree. Either seed the cache once per host, or let the first start reach
-  GitHub. State lives in `/var/lib/nm-dphys` (sm00) and `~nm-dphys/state`
-(qc nodes).
+  GitHub.
 
-### sm00
+Everything lives in `/var/lib/nm-dphys`, the service user's home.
 
-| Unit | Container | Notes |
+### World host (sm00 in production, qc03 in the soak)
+
+| Unit | Image and command | Notes |
 |---|---|---|
-| `nm-dphys-coordinator.service` | runtime image, `python3 scripts/dphys/coordinator.py --config /etc/nm-dphys/coordinator.json --state-file /var/lib/nm-dphys/coordinator-state.json --status-listen 127.0.0.1:47393 --events /var/lib/nm-dphys/events.jsonl` | `--network=host`; `Restart=on-failure`; `TimeoutStopSec=20` (SIGTERM saves the state file) |
-| `nm-dphys-merger.service` | runtime image, `python3 scripts/dphys/w3d_merger.py --listen 0.0.0.0:1234 --coordinator 127.0.0.1:47391 ws://sm00:43101 ...` | takes port 1234 behind the existing stream firewall at cut-over |
-| `nm-dphys-controllers@amd64.service` | `-devel` image, oneshot | copies `webots_world/` to `/var/lib/nm-dphys/project-amd64/` and builds the C++ controllers there against the image's libController |
-| `nm-dphys-worker@w0.service` ... | runtime image, `scripts/dphys/launch_worker.sh wN PORT WORLD fast` | `Requires=nm-dphys-controllers@amd64.service`; `--cpus=2 --memory=4g`; the same environment as `nm-webots-shared-world.service` (camera periods, fleet config, capabilities, play area) plus `NM_DPHYS_COORD=sm00:47391`, `NM_DPHYS_STATE_DIR`, `NM_DPHYS_WORLD_HOST_WORKER=w0` |
+| `nm-dphys-coordinator.service` | `-tools` image: `coordinator.py --config .../etc/coordinator.json --listen 0.0.0.0:PORT --status-listen 127.0.0.1:STATUS --state-file .../state/coordinator-state.json --events .../state/events.jsonl --exit-hold-s 30 --exit-drain-s 15` | `--network=host --uts=host --pid=host`; `Restart=on-failure`; `StopTimeout=25`, `TimeoutStopSec=30` (SIGTERM drains handoffs, holds the workers and saves the state file) |
+| `nm-dphys-merger.service` | `-tools` image: `w3d_merger.py --listen 0.0.0.0:PORT --coordinator 127.0.0.1:PORT ws://IP:43101 ...` (every worker, in id order) | `--init`; restarting it has no physics impact. It takes port 1234 only at the cut-over, which the role does not do |
+| `nm-dphys-worker-w0.service` ... | runtime image: `launch_worker.sh wN PORT WORLD realtime` | real-time mode, like the single-process world (the soak checks R2027a's real-time timer); `--cpus=2 --memory=4g`; `NM_DPHYS_COORD`, `NM_DPHYS_STATE_DIR`, `NM_DPHYS_WORLD_HOST_WORKER=w0`, `NM_DPHYS_GHOST_REMOVAL` per architecture; with the AARNN link, the environment of `nm-webots-shared-world.service` (camera periods, fleet config, capabilities, play area) |
 
-### qc04 and qc03
+Ports: the parallel run and the soak use coordinator 47491, status 47493
+(loopback) and merger 47492; production would use 47391 and 47393, and the
+merger 1234 after the cut-over. The role refuses the production ports.
 
-- `nm-dphys-controllers@arm64.service` and `nm-dphys-worker@wN.service`,
-  as on sm00, with the arm64 image.
-- `CPUWeight=50` and `Nice=5`, so the AARNN warm copies and Slurm jobs win
-  any contention.
-- `--memory=3g` per worker.
-- The qc nodes are also Slurm nodes, and the `mn-*` experiments are timing
-  sensitive. Before an `mn-*` job lands on a qc node, NMC drains that
-  node's workers (see quiet restarts below); it undrains them afterwards.
+The coordinator configuration is rendered on the world host from the worker
+world by `make_trial_config.py`, with a cell layout file (`--layout`), the
+host policies, balancer settings, pins and costs (`--extra`) and the bodies
+the world leaves out (`--exclude`).
+
+### Worker hosts (qc04, qc03; the laptop in the soak)
+
+- Worker units as above, with the arm64 or amd64 runtime image, and
+  `--memory=3g` per worker on the qc nodes.
+- The controllers are built once per project directory, in the `-devel`
+  image of the same tarball (an Ansible step, not a unit):
+  `nm_ecology_supervisor`, plus `nm_api_robot_controller` with the AARNN
+  link.
+- **Priority: a cgroup weight, not Slurm.**
+  - The service user's systemd instance runs in a top-level
+    `nm-dphys.slice` with `CPUWeight=10` and `IOWeight=10`, against 100 for
+    `system.slice`. On the qc nodes, Slurm job steps run in `system.slice`
+    (`proctrack/linuxproc`, under `slurmstepd.scope`), so the weight must
+    sit at the top level. Inside `user.slice` it would only compete with
+    other users' processes, including the rootless containers that
+    Slurm jobs start.
+  - Under full contention, jobs get about ten times the workers' CPU. The
+    workers slow down, and the balancer's learnt speed correction moves
+    islands to less loaded workers.
+  - The per-container `--cpus` and `--memory` caps, and `MemoryMax` on the
+    slice, bound the footprint in any case.
+  - Why not run the workers as Slurm jobs, preempted or suspended by
+    `mn-*` and `gail-*`: a suspended worker stalls the whole world (every
+    worker waits at the clock window) until it is fenced. A weight
+    degrades gracefully instead.
+  - Why not `CPUWeight=idle`: a starved worker is eventually fenced too.
+  - The timing-sensitive `mn-*` experiments still get a drain. Before a job
+    lands on a qc node, NMC drains that node's workers (quiet restarts,
+    below) and undrains them afterwards.
+  - Slurm does not know about the workers' memory. Lower `RealMemory` or
+    set `MemSpecLimit` on qc03 and qc04 by the slice's `MemoryMax` before
+    production. The role does not change the Slurm configuration.
 
 ## Images
 
 - **Build.** `scripts/dphys/images/build_runtime.sh TARBALL` builds
   natively, at low priority.
   - It checks `TARBALL.sha256` and tags
-    `localhost/webots-nm-runtime:r2027a-acoustics-1-<arch>` (`-devel` for
-    the toolchain target).
+    `localhost/webots-nm-runtime:r2027a-acoustics-1-<arch>`, with `-devel`
+    for the toolchain target and `-tools` for the target with the Python
+    `websockets` library the merger needs (Ubuntu 24.04's
+    `python3-websockets` 10.4 lacks the asyncio server API). The
+    coordinator and the merger run from `-tools`.
   - Then it runs a smoke test: every Webots and controller library
     resolves, and Webots reports its version.
   - On qc nodes, use `images/slurm_build.sh` under Slurm (`--nice=10000`,
@@ -159,9 +204,21 @@ variable. Every Webots container also needs two more things:
 - **arm64.** Built on qc04 in phase 1: image `5963c45b5ae9`, 1.86 GB. It was
   also saved to `~/dphys-images/webots-nm-runtime-r2027a-acoustics-1-arm64.tar`
   on qc04, so qc03 can `podman load` it.
-- **amd64.** This needs the fork's x86_64 tarball from CI run 48973758364,
-  or the laptop recipe in that run's notes. Build it on sm00 at
-  `nice 10` with `--memory` capped.
+- **amd64.** To be built on the laptop from the x86_64 tarball of CI run
+  48973758364, under `systemd-run --user --scope -p MemoryMax=8G nice -n 10`,
+  then the ghost repro. Not built yet: see "Status after phase 2" below.
+- **Deployment.** The role builds each host's images itself, from the fork
+  tarball of its architecture, pinned by name and sha256
+  (`webots_dphys_webots_tarballs`). It copies the tarball from a controller
+  directory, or downloads it from a URL base, then runs `build_runtime.sh`
+  as the service user at idle priority, inside a 6 GB scope.
+  - An image is rebuilt only when its `tarball-sha256` label differs from
+    the pinned value.
+  - Swapping in the tagged fork release means changing the name, the sha256
+    and the source only.
+  - No registry and no registry credential are involved. That beats GHCR
+    here: the build is native per architecture and needs only the tarball,
+    and nothing has to be pushed or pulled with a token.
 - **Multi-arch name.** The units reference the per-arch tags. Once a
   registry is chosen, one manifest list names both:
   `podman manifest create localhost/webots-nm-runtime:r2027a-acoustics-1`,
@@ -171,8 +228,9 @@ variable. Every Webots container also needs two more things:
 
 ## Configuration
 
-`/etc/nm-dphys/coordinator.json` is rendered from the site vars. It has the
-same shape as `make_trial_config.py` output, plus:
+`/var/lib/nm-dphys/etc/coordinator.json` is rendered on the world host by
+`make_trial_config.py --layout coordinator-layout.json --extra
+coordinator-extra.json`, both written from the role's variables:
 
 ```json
 {
@@ -186,6 +244,14 @@ same shape as `make_trial_config.py` output, plus:
 
 - `kind_costs_ms` must be measured again on R2027a. Run one body per
   worker (`NM_DPHYS_OWN`) on sm00 and on qc04.
+- **Speed.** An interleaved A/B on idle qc05 found no version effect on
+  speed: 8 pairs of `nao_active` (`--cpus=2`, nice 10, `--mode=fast`),
+  R2027a fork over R2025a 0.999 (2.080x against 2.083x), with identical
+  NAO end positions. The 1.63 calibration on qc04 and the 1.36x smoke run
+  reflect qc04's load (load average about 30 of 46, plus ollama), not
+  R2027a. A calibration is not a per-core figure for the release: the
+  balancer's learnt speed correction absorbs host load. The amd64 A/B
+  (sm01) is pending.
 - The pin keeps the shared NAO on sm00 for the first weeks: no handoffs of
   the shared-brain body, and no change to its AARNN link latency. Remove
   the pin once handoffs of real controllers have soaked.
@@ -193,7 +259,7 @@ same shape as `make_trial_config.py` output, plus:
   - set it to `auto` (removal on R2027a) only after the ghost repro has
     passed on the deployed fork build on both architectures. arm64 passed
     in phase 1 (two SAFE runs on qc04, 1,300 cycles); amd64 waits for its
-    tarball;
+    repro (status below);
   - until then, set it to `park` on amd64 workers;
   - the coordinator's replica TTL follows the workers' registrations
     automatically.
@@ -202,7 +268,7 @@ same shape as `make_trial_config.py` output, plus:
 
 | Check | Healthy | Action |
 |---|---|---|
-| `GET /healthz` (coordinator) | 200: the control loop ticked within 5 s | systemd watchdog script restarts the coordinator; this costs a world restart (below) |
+| `GET /healthz` (coordinator) | 200: the control loop ticked within 5 s | systemd watchdog script restarts the coordinator: a lease hold if the loop still handles SIGTERM, otherwise a world restart (quiet restarts, below) |
 | `GET /status` | every configured worker `alive` and `reported`; `placement.unhosted` empty; `world_pace` at least 0.9 | alert (Tracey); drain a slow host |
 | `/metrics` | `dphys_world_pace`, `dphys_worker_*`, `dphys_max_load`, `dphys_arch_share`, `dphys_moves_total` | Tracey scrapes it through an sm00-local exporter (the endpoint binds to loopback) |
 | merger | TCP 1234 open; merged entity count equals the bound robots plus props | restart the merger (no physics impact) |
@@ -229,20 +295,30 @@ back to it.
      cooldown.
 
   The world keeps running throughout.
-- **Coordinator:**
-  - A restart costs a world restart. With fencing on, every worker stops
-    when its coordinator link drops; that is deliberate, so no body runs
-    twice.
-  - SIGTERM saves the state file: the owner map, a checkpoint of every body
-    (at most 1 s old), sticky regions and speed corrections. The units
-    restart the workers, and fresh workers import their bodies from those
-    checkpoints.
-  - Expect about a minute: Webots start, world load and imports. Measure it
-    in phase 2. Do this only in a quiet window.
-  - The coordinator already supports workers that keep running across its
-    restart (`own_applied` in the hello, `resume_claim`). A later "lease
-    hold" message would let a planned coordinator restart skip the world
-    restart.
+- **Coordinator (lease hold):**
+  - `systemctl restart nm-dphys-coordinator` sends SIGTERM. The
+    coordinator stops adopting and balancing, and waits up to
+    `--exit-drain-s` (15 s) for in-flight handoffs and adoptions.
+  - It then sends every live worker `{"type": "hold", "s": 30}`
+    (`--exit-hold-s`), saves the state file and exits. The `exit_hold`
+    event lists the held workers and any handoff still in flight.
+  - A held worker waits at its clock gate, does not fence when its link
+    drops, and keeps reconnecting. The first lease on the new connection
+    ends the hold. The restarted coordinator resumes each worker from its
+    hello (`own_applied`, `t_ms`): bodies stay where they are, and no
+    Webots restarts. The world pauses for the restart, a few seconds, and
+    the merged view freezes for that time.
+  - If the coordinator is not back within 30 s, each worker fences, as
+    after a crash. The units restart the workers, and fresh workers import
+    their bodies from the state file's checkpoints (at most 1 s old).
+    Expect about a minute for that path: Webots start, world load and
+    imports.
+  - A crash, SIGKILL or a wedged event loop that misses SIGTERM still
+    fences every worker, deliberately, so no body runs twice.
+    `TimeoutStopSec=30` leaves room for the drain and the save.
+  - The coordinator refuses to start unless `--startup-grace-s` (120)
+    exceeds `--exit-hold-s` plus `--busy-dead-s`: a held worker must be
+    back before the coordinator adopts its bodies elsewhere.
 - **sm00:** a restart of the whole world (world host, coordinator, merger)
   is a quiet-window operation, as today.
 
@@ -251,27 +327,29 @@ back to it.
 Prerequisites:
 - the single-process world already runs on R2027a on sm00 (#10 and #11
   rolled out), so both rollback targets exist;
-- both images are built;
-- the ghost repro has passed on both architectures, or the workers run
-  with `park`;
+- the soak below has passed;
+- the ghost repro has passed on both architectures, or the amd64 workers
+  run with `park`;
 - `make_worker_world.py` worlds pass the CI world-load check;
-- qc03 has podman.
+- qc03 has podman (the role installs it).
 
-1. **Flag off.** Deploy the units with
-   `simulation_environment_webots_distributed_physics: false`: the files
-   are in place and nothing is started. Verify that the production world is
-   unchanged.
-2. **Parallel run.** Run the distributed world for a day:
-   - on test ports: coordinator 47491, merger 47492, workers 4320x;
-   - with the fleet's own bindings, but never `AARNN_NETWORK_SHARED_SNN`,
-     whose AARNN link stays on the production world;
-   - watch `/status`, handoffs, pace and the controllers' sensory frames.
+1. **Flag off.** Run `webots_distributed_physics_site.yml` with
+   `webots_dphys_enable: false` (the default): nothing is installed or
+   started. Verify that the production world is unchanged.
+2. **Soak.** See "Soak plan" below. It runs on qc03, qc04 and the laptop,
+   with synthetic controllers.
+   - A parallel run with the fleet's own bindings is not possible while the
+     production world runs: both worlds would feed the same AARNN networks.
+     So the AARNN link is tested only at the cut-over. The role refuses
+     `webots_dphys_aarnn_link` without `webots_dphys_production_ack`.
 3. **Quiet window:**
    1. save the production world (`NM_WEBOTS_RUNTIME_WORLD_FILE`);
    2. generate the worker worlds from that save;
    3. stop `nm-webots-shared-world`;
    4. start the coordinator with an empty state file, then the workers,
-      then the merger on 1234.
+      then the merger on 1234. This step needs a cut-over change to the
+      role (production ports, the merger behind the stream firewall). That
+      change is not written yet.
 4. **Checks within 10 minutes**, or roll back:
    - every robot admitted;
    - the Gail mirror audit accepted;
@@ -281,14 +359,37 @@ Prerequisites:
 
 ## Rollback
 
-- **To the single-process R2027a world** (one flag, one restart):
-  1. set the flag false and deploy;
-  2. the role stops the dphys units and starts `nm-webots-shared-world`
-     from the last single-process save.
+- **To the single-process R2027a world** (one flag, one restart). Set the
+  flag false and deploy. In the quiet window the role then:
+  1. stops the merger, the workers and the coordinator (its SIGTERM writes
+     the final state file; the workers fence when their hold expires);
+  2. merges the coordinator's checkpoints into the last single-process
+     save, so robot poses survive:
 
-  Phase 2 adds `merge_checkpoints.py`, which writes the coordinator's
-  per-body checkpoints into one world file, so robot poses survive the
-  rollback.
+     ```
+     python3 scripts/dphys/merge_checkpoints.py \
+       --state /var/lib/nm-dphys/state/coordinator-state.json \
+       --world "$NM_WEBOTS_RUNTIME_WORLD_FILE" \
+       --protos-from /var/lib/nm-dphys/projects/<project>/webots_world/worlds/<worker world> \
+       --out /var/lib/nm-dphys/rollback.wbt
+     ```
+
+  3. starts `nm-webots-shared-world` on `rollback.wbt`, keeping the
+     previous save next to it. If the merge fails, it starts from the
+     previous save, as before phase 2.
+
+  How the merge works:
+  - Robots are matched by name and props by DEF. Each matched node is
+    replaced by its checkpoint, with the pose, joint positions and
+    velocities its owner exported. Everything else in the save is kept
+    byte for byte.
+  - Bodies missing from the save are appended. Their PROTOs must be
+    declared in the save or in `--protos-from`, or the tool exits 2 and
+    writes nothing.
+  - The JSON summary lists `replaced`, `appended` and `kept` bodies.
+    `--check` reports without writing.
+  - CI merges a world from checkpoints and loads it in the fork on every
+    change (`scripts/dphys/tests/rollback_fixture.py`).
 - **To R2025a:** the #11 install keeps the R2025a tree next to the fork.
   1. Flip `/opt/webots-nm/current` back to R2025a.
   2. Check out the last R2025a world tag.
@@ -314,45 +415,279 @@ Prerequisites:
   touch that path. Nothing runs on sm01: the balancer disables the host by
   default, and no unit is installed there.
 
-## swarmhpc role (to write in phase 2; no change in phase 1)
+## swarmhpc role
 
-`webots_distributed_physics`:
-- **Inventory.** `dphys_world_host` (sm00) and `dphys_workers` (sm00, qc03,
-  qc04). Host vars hold each host's workers (`id`, W3D port, step) and its
-  `max_share`.
+`webots_distributed_physics` with `webots_distributed_physics_site.yml`, in
+neuralmimicry/swarmhpc#398 (draft; not run against any host).
+- **Switch.** `webots_dphys_enable: false` by default. A disabled run only
+  stops and removes units that an earlier run installed. The role never
+  touches `nm-webots-shared-world`, and never takes the production ports
+  (1234, 47391-47393).
+- **Guards.**
+  - sm00 is a protected host. A topology that names it, or an AARNN link,
+    needs `webots_dphys_production_ack`.
+  - The check covers the whole topology, so a run limited to qc03 with the
+    production topology is refused too.
+  - sm01 is not in the topology and is disabled in the coordinator's
+    policy.
+- **Inventories.**
+  - `inventory/hosts.ini` `[webots_dphys]` (sm00, qc04, qc03) with the
+    production topology in the role defaults;
+  - `inventory/webots-dphys-soak` (qc03, qc04, cortex) with the soak
+    topology below.
 - **Tasks:**
-  - podman on qc03;
-  - the service user with linger;
-  - a pinned repo checkout;
-  - image load (`podman load` of the saved tar from the artifact store, or
-    a GHCR pull once images are pushed);
-  - the controller build oneshot per arch;
-  - the rendered `coordinator.json`;
-  - Quadlet units;
-  - firewall: 47391 and the worker W3D ports reachable from sm00 only, and
-    47393 on loopback;
-  - a timer that copies `coordinator-state.json` into the owner-backup
-    path.
-- **Flag.** `simulation_environment_webots_distributed_physics: false` by
-  default. When true, the role stops `nm-webots-shared-world` and enables
-  the dphys units, in the quiet window only.
-- **Handlers.** They never restart a running world. Changed units are
-  staged, and a restart needs `-e dphys_restart=true`, one host at a time,
-  with the drain hooks above.
+  - podman and its helpers where missing, plus `acl` for Ansible's become;
+  - the `nm-dphys` user with fixed subordinate ids, and linger;
+  - the top-level slice;
+  - narrow UFW rules if UFW is present;
+  - the deployed commit unpacked by `git archive` into a project directory;
+  - the worker world and the coordinator configuration generated there;
+  - the images built from the pinned tarball;
+  - the controllers built in the devel image;
+  - Quadlet units, started in topology order.
+- **Restarts.** Changed units of running services are staged, never
+  restarted unattended. `-e webots_dphys_restart=true` applies them one
+  host at a time:
+  - workers: drain, wait until the worker owns nothing, restart, undrain;
+  - the coordinator: a lease hold;
+  - the merger: a plain restart;
+  - w0: left for a quiet window.
+- **Tests.** `tests/webots-dphys-template.yml` covers the defaults, 11
+  refused topologies, the soak topology per host and the rendered units.
+  CI runs it and syntax-checks the play against both inventories. A
+  `--check --diff --limit qc04` run on the soak inventory changed nothing.
+  It showed that the role would install `acl`, create the user, add the
+  subordinate ids and enable linger.
+- **Not in the role yet:**
+  - the cut-over;
+  - ssh fencing between the service users;
+  - a timer that copies `coordinator-state.json` to the owner-backup path;
+  - a Slurm memory reservation on qc03 and qc04.
 
-## What phase 2 needs
+## Soak plan (about 24 h; not started)
 
-- **amd64.** The x86_64 fork tarball and its image, then the ghost repro
-  and a calibration on sm00.
-- **arm64.** The image loaded on qc03, which needs podman. The ghost repro
-  (SAFE) and a calibration (1.63) are done on qc04.
-- **Costs.** Per-body costs on R2027a on both architectures, to replace the
-  R2025a reference costs in `balancer.py`.
-- **Windows.**
-  - a quiet window for the cut-over, about 1 h with the checks;
-  - a day for the parallel run;
-  - qc04 and qc03 time outside `mn-*` runs.
-- **Code:**
-  - `merge_checkpoints.py` (rollback with poses);
-  - the lease-hold message (coordinator restart without a world restart);
-  - the swarmhpc role above.
+**Goal.** Run the distributed world for one day on both architectures
+without touching production, and show five things:
+- real-time pace;
+- handoffs both ways between arm64 and amd64 workers;
+- no ghost or duplicate bodies;
+- coordinator restarts that pause the world without restarting it;
+- how R2027a's real-time timer behaves when a step overruns.
+
+### Setup
+
+| Host | Arch | Units | Caps |
+|---|---|---|---|
+| qc03 | arm64, 46 cores, 64 GB | coordinator, merger, w0 (scenery, ecology supervisor), w1, w2 | 2 CPUs and 3 GB per worker; slice 17G at CPUWeight 10 |
+| qc04 | arm64, 46 cores, 32 GB | w3, w4 | 2 CPUs and 3 GB per worker; slice 12G |
+| cortex (the laptop) | amd64, 16 cores, 60 GB | w5, w6 | 2 CPUs and 3 GB per worker; no slice (the role runs unprivileged there) |
+
+- **World.** The shared fleet world without the shared NAO and the unbound
+  slots. Every robot runs `nm_dphys_load`, a synthetic gait that also casts
+  sensor rays. There is no `fleet.json` and no token.
+- **Untouched:** sm00 (`nm-webots-shared-world`, `aarnn-node`), sm01, the
+  k8s `aarnn` namespace and every AARNN network.
+- **Coordinator settings.**
+  - Balanced placement (as in production), real-time mode, 64 ms window,
+    fencing on.
+  - Ghost removal `auto` on arm64. On amd64, `park` for the first 12 h,
+    then `auto` if the amd64 ghost repro passed.
+  - The host policy disables sm00 and sm01.
+- **Ports on qc03:** coordinator 47491, status 127.0.0.1:47493, merger
+  47492. Workers use 43101-43107.
+- **Inventory:** swarmhpc `inventory/webots-dphys-soak`. The role refuses
+  sm00 and any AARNN link without `webots_dphys_production_ack`.
+
+### Before the soak (go/no-go)
+
+1. **Reviews.** simulation_environment#13 and swarmhpc#398 are reviewed.
+   Note the simulation_environment commit to deploy as `SE_COMMIT`.
+2. **Tarballs.** Both CI tarballs (run 48973758364), each with its
+   `.sha256`, are in one durable controller directory, for example
+   `~/dphys-artifacts/ci-run-48973758364/` (hard links from the download
+   are enough). Check them with `sha256sum -c *.sha256`.
+3. **amd64 image.** The image is built and its ghost repro is SAFE (status
+   below). Otherwise keep `x86_64: park` for the whole soak.
+4. **Real-time pacing A/B, R2027a against R2025a.**
+   - Why: upstream #6898 replaced the adaptive real-time sleep with a
+     fixed `Qt::PreciseTimer` at `basicTimeStep`. That affects real-time
+     mode only, which the live world uses; all earlier A/B runs were
+     `--mode=fast`.
+   - Where: idle qc05 (arm64), and sm01 (amd64) when Gail allows, with the
+     existing A/B harness switched to `--mode=realtime` and interleaved
+     pairs.
+   - Measure the clock ratio (simulated over wall time across 5 min).
+   - Measure the response to a 2 s overrun: `kill -STOP` the Webots
+     process, wait 2 s, `kill -CONT`, then read the clock deficit 10 s and
+     60 s later.
+   - R2025a's adaptive sleep may catch up after an overrun; the fixed timer
+     is not expected to. The result decides whether the coordinator must
+     compensate. The soak repeats the overrun on the coordinator-driven
+     world (schedule below).
+5. **Hosts.**
+   - qc03 and qc04 each have at least 10 GB free on `/`; the images take
+     about 4 GB per host.
+   - `squeue -w qc03,qc04` shows the `mn-*` and `gail-*` schedule. Agree
+     the 24 h window: the workers yield by weight, and a host can be
+     drained for an `mn-*` job.
+6. **Laptop.**
+   - The soak is its one heavy job for 24 h, with no other heavy job of
+     ours alongside. If that is not possible, move w5 and w6 to sm01 with
+     Gail's agreement: enable sm01 in the soak's host policy and topology.
+   - After the start, check that qc03 can reach the laptop's workers:
+     `nc -zv 192.168.1.70 43106` from qc03.
+7. **Dry run.** Run `--check --diff` per host first: `--limit qc04`, then
+   `qc03`, then `cortex`. On a fresh host the check stops after the host
+   preparation, by design.
+
+### Start (t = 0)
+
+```
+cd swarmhpc/swarmhpc/ansible
+export ANSIBLE_CONFIG=$PWD/ansible.cfg ANSIBLE_LOG_PATH=/dev/null
+/usr/bin/ansible-playbook -i inventory/webots-dphys-soak webots_distributed_physics_site.yml \
+  -e webots_dphys_enable=true -e webots_dphys_source_ref="$SE_COMMIT" \
+  -e webots_dphys_webots_artifact_dir="$HOME/dphys-artifacts/ci-run-48973758364"
+```
+
+- **First run.** It builds the images (tens of minutes per qc host at idle
+  priority) and the controllers. Then it starts the units: the coordinator
+  and the merger, then w0-w2 on qc03, w3-w4 on qc04 and w5-w6 on the
+  laptop. Each worker calibrates its host first, which takes about a
+  minute.
+- **t = 0** is when `curl -s http://127.0.0.1:47493/status` on qc03 shows
+  all seven workers `alive` and `reported`.
+- **Start the driver** on qc03, in tmux, as the operator:
+  `scripts/dphys/soak_driver.sh --hours 24` from the deployed project
+  directory (`/var/lib/nm-dphys/projects/<project>/`). Try `--dry-run`
+  first.
+
+### Schedule
+
+`soak_driver.sh` runs everything below except the hourly checks and the
+ghost-removal switch. It logs each perturbation to
+`~/dphys-soak/perturbations.jsonl`.
+
+| When | Action | Exercises |
+|---|---|---|
+| every 30 min | drain the next worker in w3, w5, w1, w4, w6, w2 for 10 min (`POST /drain`), then undrain | handoffs both ways between architectures; swap handoffs, and import for the worm |
+| every 2 h at +15 min (12 times) | `systemctl --user restart nm-dphys-coordinator` as `nm-dphys` (SIGTERM, lease hold) | coordinator restart without a world restart |
+| h 12:45 | `podman kill --signal KILL nm-dphys-coordinator` as `nm-dphys` | crash path: fencing, restore from the state file, adoption |
+| h 6:40 and h 18:40 | stop w3's Webots for 2 s (`kill -STOP`, `kill -CONT`) | overrun behaviour under the coordinator |
+| hourly at :50 | from the laptop, `python3 scripts/dphys/check_merged_view.py ws://192.168.1.63:47492 60 > views/$(date +%H%M).json` | ghosts, avatars shown twice, unknown update ids |
+| hourly | `podman stats --no-stream` as `nm-dphys` on each host, plus `free -m` and `uptime` | memory growth, host load |
+| h 12 | only if the amd64 repro is SAFE: rerun the play with `--limit cortex -e webots_dphys_restart=true -e '{"webots_dphys_ghost_removal": {"aarch64": "auto", "x86_64": "auto"}}'` | ghost removal on amd64 |
+
+The driver never starts a drain within 5 min of a coordinator restart, nor
+in the hour after the kill. It undrains on exit.
+
+### What to measure
+
+At the end, copy `/var/lib/nm-dphys/state/events.jsonl` and the driver's
+log from qc03, then run:
+
+```
+python3 scripts/dphys/soak_summary.py --events events.jsonl \
+  --perturbations perturbations.jsonl --views views/
+```
+
+It prints the metrics and a verdict per criterion. It exits 0 only when
+every criterion passes.
+
+- **Pace.**
+  - World pace from the coordinator's reports (every 5 s): median, 5th
+    percentile and hourly means.
+  - The share of reports at 0.9 or above, leaving out the 60 s after each
+    perturbation.
+  - Per-worker pace and step times, in the same reports.
+- **Handoffs.**
+  - Completed and aborted, by architecture pair and by body kind (NAO,
+    worm, prop).
+  - Wall times (median and p95).
+- **Ghosts.**
+  - From the merged-view checks: ghost nodes, a robot shown twice, and
+    unknown update ids.
+  - From the coordinator: `duplicate_body` events.
+- **Coordinator restarts.**
+  - Planned (with an `exit_hold`) against unplanned.
+  - The world pause, from the hold to the first report with a moving
+    clock.
+  - Whether any worker's Webots PID changed across a planned restart.
+- **Overruns.** The clock deficit 10 s and 60 s after each 2 s stall,
+  compared with the A/B in step 4.
+- **Also:**
+  - fences (reason and method);
+  - Webots restarts;
+  - adoption timeouts;
+  - worker memory per hour from `podman stats`;
+  - host load;
+  - any `mn-*` or `gail-*` job that ran beside the soak, and its wall time
+    against its usual.
+
+### Pass criteria
+
+| Criterion | Pass |
+|---|---|
+| duration | at least 22 h of coordinator events |
+| pace | median world pace at least 0.98; at least 95 % of reports at 0.9 or above outside the 60 s after a perturbation; every full hour's mean at least 0.9 |
+| handoffs | at least 50 arm64-to-amd64 and 50 amd64-to-arm64; at least 3 worm handoffs (export/import); aborts at most 2 %; p95 wall time at most 2 s |
+| ghosts | no ghost node and no robot shown twice in any hourly view check; no `duplicate_body` event |
+| coordinator restarts | at least 10 planned restarts. In each, no worker's Webots restarts (same PIDs) and the world pauses at most 30 s. The only unplanned restart is the deliberate kill, after which every body is hosted again |
+| fencing | fences only after the deliberate kill; no adoption timeout |
+| memory | each worker's memory at h 23 within 20 % of h 2, and below its 3 GB cap |
+| neighbours | no `mn-*` or `gail-*` job on qc03 or qc04 slower than usual by more than its normal spread |
+| overruns | recorded, not pass or fail. If R2027a never catches up after a stall while R2025a does, decide before the cut-over whether the coordinator should compensate (for example by pacing the window to wall time) |
+
+A failed criterion stops the cut-over. Fix it, then run the soak again.
+
+### Stop and clean up
+
+1. Stop the driver with Ctrl-C (it undrains).
+2. Rerun the play with `-e webots_dphys_enable=false`: it stops the
+   workers, the merger and the coordinator, in that order, and removes the
+   units. Images, projects and state stay for the analysis and for
+   `merge_checkpoints.py`.
+3. On the laptop, remove the images when done:
+   `podman rmi localhost/webots-nm-runtime:r2027a-acoustics-1-amd64{,-devel}`.
+   Laptop disk is about 92 % full.
+
+## Status after phase 2, and what is still blocked
+
+- **Code (simulation_environment#13):**
+  - the lease hold;
+  - `merge_checkpoints.py`, with CI loading a merged rollback world;
+  - `make_trial_config.py --layout/--extra/--exclude`;
+  - the `tools` image target;
+  - `soak_driver.sh` and `soak_summary.py`.
+
+  80 unit tests pass.
+- **Role (swarmhpc#398, draft):** written and tested on the controller; a
+  `--check` run on qc04 changed nothing. Not run against any host.
+- **arm64:** image `5963c45b5ae9` on qc04, ghost repro SAFE (two runs),
+  calibration 1.63 under qc04's load. qc03 gets podman from the role.
+- **amd64:** not built yet. The build needs the laptop to itself, and it was
+  never free during phase 2: other test runs and two virus scans kept it
+  busy. When it is free, run, one after the other:
+
+  ```bash
+  systemd-run --user --scope -p MemoryMax=8G nice -n 10 \
+    scripts/dphys/images/build_runtime.sh --commit ci-run-48973758364 \
+    <dir>/webots-nm-R2027a-x86_64.tar.xz
+  NM_GHOST_REPRO_CYCLES=200 systemd-run --user --scope -p MemoryMax=8G nice -n 10 \
+    scripts/dphys/ghost_repro/run_repro.sh \
+    --image localhost/webots-nm-runtime:r2027a-acoustics-1-amd64 --out <dir>/repro-amd64
+  ```
+
+  Soak step 3 waits for these. Calibration on the real amd64 hosts waits
+  for the soak.
+- **Blocked or open:**
+  - the fork release tag, held on PR #4: an arm64 `tests/physics`
+    determinism crash and a speed question. The A/B answered the speed
+    question for fast mode (0.999); the amd64 A/B is queued on sm01;
+  - the real-time pacing A/B (step 4 above);
+  - R2027a per-body costs on both architectures;
+  - the soak itself, which needs a 24 h window on qc03, qc04 and the
+    laptop;
+  - the cut-over change to the role, remote ssh fencing, the state-file
+    backup timer and the Slurm memory reservation;
+  - a quiet window of about 1 h for the cut-over.
