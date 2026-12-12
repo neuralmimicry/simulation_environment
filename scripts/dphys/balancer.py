@@ -1,0 +1,448 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+"""Arch-aware load balancer for distributed Webots physics.
+
+The coordinator asks this module where each island should run. An island
+(``Unit``) is an interaction group: bodies close enough to touch, which must
+share one ODE solver, or a single body. Regions (the coordinator's cells) are
+the default home of the islands standing in them: they seed placement and
+break ties, and each has a sticky owner, but an island is not handed over
+just because it crosses a cell edge.
+
+Cost model. Each body costs ``cost_ms``: wall milliseconds per physics step
+on the reference core (sm01, Xeon E5-2620 v4, 8 ms step; the "Measured"
+table in docs/distributed-physics.md). A worker's speed is its calibrated
+step rate (one waving NAO, scripts/dphys/calibration) over the reference
+core's, times a correction learnt from the step times it reports, times its
+CPU share when it has less than one CPU. Its load is wall seconds per sim
+second::
+
+    load = (base_ms + world_host_ms + sum(cost_ms)) / (basic_ms * speed)
+
+The world runs at the pace of its most loaded worker, about 1 / max(load),
+so the balancer minimises the maximum load:
+
+1. Islands with no usable worker (dead, disabled host, too little memory, a
+   physics step the island cannot use) are placed first, heaviest first,
+   each on the worker where it raises the maximum least (LPT).
+2. Hosts over their ``max_share`` of the world's physics cost shed islands.
+3. Then at most ``max_moves`` improvement moves per round, each taking one
+   island off the most loaded worker, and only if it lowers the maximum by
+   more than ``hysteresis`` of it and by at least ``min_gain_ms``. An island
+   whose bodies moved within ``cooldown_s`` stays. A bottleneck worker that
+   holds a single island cannot be helped by moving; the plan names that
+   island (``bound_by``) instead.
+
+Steps 1 and 2 ignore the hysteresis, because they repair a broken placement.
+Every rule is deterministic, so the same inputs give the same plan.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Callable, Iterable, Mapping
+
+# Reference wall ms per physics step for each kind of body (sm01, stock
+# R2025a, 8 ms step, no cameras): one NAO 4.4 ms, one Drosophila 20 ms; the
+# worm, the fish and the ten props make up most of the rest of the fleet's
+# 55 ms. Override per kind or per body in the coordinator config.
+DEFAULT_COSTS_MS: dict[str, float] = {"nao": 4.4, "fly": 20.0, "worm": 4.0, "fish": 1.5, "prop": 0.05}
+# The coarsest physics step each kind may run at: flies, the worm and the
+# fish need 8 ms; a NAO-only worker may run at 16 ms (docs: "Time step").
+DEFAULT_MAX_STEP_MS: dict[str, int] = {"nao": 16, "fly": 8, "worm": 8, "fish": 8, "prop": 32}
+REFERENCE_STEP_MS = 8
+
+
+@dataclass(frozen=True)
+class HostPolicy:
+    """Per-host placement limits.
+
+    enabled: False keeps every island off the host (sm01, Gail's host, by
+    default). max_share: the largest fraction of the world's physics cost the
+    host may carry, over all its workers.
+    """
+
+    enabled: bool = True
+    max_share: float = 1.0
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object] | None) -> "HostPolicy":
+        raw = raw or {}
+        share = float(raw.get("max_share", 1.0))  # type: ignore[arg-type]
+        if not 0.0 <= share <= 1.0:
+            raise ValueError(f"max_share must be within 0..1, not {share}")
+        return cls(enabled=bool(raw.get("enabled", True)), max_share=share)
+
+
+@dataclass
+class WorkerState:
+    """What the balancer knows about one physics worker."""
+
+    wid: str
+    host: str
+    arch: str = "unknown"
+    cores: float = 1.0
+    mem_mb: int = 0
+    step_rate: float | None = None
+    basic_ms: int = REFERENCE_STEP_MS
+    world_host: bool = False
+    alive: bool = True
+
+
+@dataclass(frozen=True)
+class Unit:
+    """An island: bodies that must share one worker."""
+
+    key: str
+    members: tuple[str, ...]
+    cost_ms: float
+    cell: str
+    owner: str | None
+    max_step_ms: int = REFERENCE_STEP_MS
+    movable: bool = True
+    pinned: str | None = None
+
+
+@dataclass
+class BalancerConfig:
+    """Tuning; every field can be set from the coordinator config's ``balancer``."""
+
+    reference_rate: float = 2.2
+    hysteresis: float = 0.15
+    min_gain_ms: float = 0.5
+    cooldown_s: float = 30.0
+    max_moves: int = 1
+    base_ms: float = 0.1
+    world_host_ms: float = 0.5
+    affinity_ms: float = 0.25
+    correction_alpha: float = 0.2
+    correction_min: float = 0.5
+    correction_max: float = 2.0
+    min_mem_mb: int = 1536
+    share_tolerance: float = 0.02
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, object] | None) -> "BalancerConfig":
+        cfg = cls()
+        for key, value in (raw or {}).items():
+            if not hasattr(cfg, key):
+                raise ValueError(f"unknown balancer setting {key!r}")
+            setattr(cfg, key, type(getattr(cfg, key))(value))
+        if cfg.reference_rate <= 0 or cfg.max_moves < 0 or not 0.0 <= cfg.hysteresis < 1.0:
+            raise ValueError("balancer: reference_rate > 0, max_moves >= 0, 0 <= hysteresis < 1")
+        if not 0.0 < cfg.correction_min <= 1.0 <= cfg.correction_max:
+            raise ValueError("balancer: correction_min <= 1 <= correction_max")
+        return cfg
+
+
+@dataclass(frozen=True)
+class Move:
+    unit: str
+    members: tuple[str, ...]
+    src: str | None
+    dst: str
+    reason: str  # "orphan", "host_cap" or "balance"
+    gain_ms: float = 0.0
+
+
+@dataclass
+class Plan:
+    moves: list[Move] = field(default_factory=list)
+    assignment: dict[str, str] = field(default_factory=dict)  # unit key -> worker
+    predicted_ms: dict[str, float] = field(default_factory=dict)  # worker -> wall ms per 8 ms of sim
+    load: dict[str, float] = field(default_factory=dict)  # worker -> wall s per sim s
+    speed: dict[str, float] = field(default_factory=dict)
+    region_owner: dict[str, str] = field(default_factory=dict)
+    host_share: dict[str, float] = field(default_factory=dict)
+    arch_share: dict[str, float] = field(default_factory=dict)
+    eligible: list[str] = field(default_factory=list)
+    bottleneck: str | None = None
+    bound_by: str | None = None
+    unplaced: list[str] = field(default_factory=list)
+    cap_violations: list[str] = field(default_factory=list)
+
+    @property
+    def max_load(self) -> float:
+        return max(self.load.values(), default=0.0)
+
+    @property
+    def predicted_pace(self) -> float | None:
+        """Real-time factor the plan predicts (1 / max load), None if idle."""
+        top = self.max_load
+        return None if top <= 0 else round(1.0 / top, 4)
+
+
+class Balancer:
+    """Placement of islands on workers; owns the sticky state between rounds."""
+
+    def __init__(self, cfg: BalancerConfig | None = None,
+                 hosts: Mapping[str, HostPolicy] | None = None,
+                 default_host: HostPolicy | None = None,
+                 region_owner: Mapping[str, str] | None = None) -> None:
+        self.cfg = cfg or BalancerConfig()
+        self.hosts = dict(hosts or {})
+        self.default_host = default_host or HostPolicy()
+        self.region_owner: dict[str, str] = dict(region_owner or {})
+        self.correction: dict[str, float] = {}
+        self.moved_at: dict[str, float] = {}  # body -> monotonic time of its last balancer move
+
+    # ----- workers
+    def policy(self, host: str) -> HostPolicy:
+        return self.hosts.get(host, self.default_host)
+
+    def speed(self, w: WorkerState) -> float:
+        rate = (w.step_rate / self.cfg.reference_rate) if w.step_rate and w.step_rate > 0 else 1.0
+        share = min(1.0, w.cores) if w.cores and w.cores > 0 else 1.0
+        return rate * share * self.correction.get(w.wid, 1.0)
+
+    def eligible(self, w: WorkerState) -> bool:
+        if not w.alive or not self.policy(w.host).enabled:
+            return False
+        return w.mem_mb <= 0 or w.mem_mb >= self.cfg.min_mem_mb
+
+    def overhead_ms(self, w: WorkerState) -> float:
+        return self.cfg.base_ms + (self.cfg.world_host_ms if w.world_host else 0.0)
+
+    def load_of(self, w: WorkerState, cost_ms: float) -> float:
+        """Wall seconds per sim second for a worker carrying ``cost_ms`` of bodies."""
+        return (self.overhead_ms(w) + cost_ms) / (max(w.basic_ms, 1) * self.speed(w))
+
+    @staticmethod
+    def step_ok(unit: Unit, w: WorkerState) -> bool:
+        return w.basic_ms <= unit.max_step_ms
+
+    def observe(self, w: WorkerState, cost_ms: float, measured_ms_per_step: float) -> float:
+        """Learn a worker's speed correction from a measured step time.
+
+        cost_ms: the reference cost of the bodies it held while measuring;
+        measured_ms_per_step: its reported wall ms per physics step, outside
+        the clock gate. Returns the new correction.
+        """
+        if measured_ms_per_step <= 0:
+            return self.correction.get(w.wid, 1.0)
+        rate = (w.step_rate / self.cfg.reference_rate) if w.step_rate and w.step_rate > 0 else 1.0
+        share = min(1.0, w.cores) if w.cores and w.cores > 0 else 1.0
+        target = (self.overhead_ms(w) + cost_ms) / (rate * share * measured_ms_per_step)
+        target = min(max(target, self.cfg.correction_min), self.cfg.correction_max)
+        old = self.correction.get(w.wid, 1.0)
+        new = old + self.cfg.correction_alpha * (target - old)
+        self.correction[w.wid] = new
+        return new
+
+    def forget(self, wid: str) -> None:
+        self.correction.pop(wid, None)
+
+    def record_move(self, members: Iterable[str], now: float) -> None:
+        for name in members:
+            self.moved_at[name] = now
+
+    def cooling(self, unit: Unit, now: float) -> bool:
+        return any(now - self.moved_at.get(m, -math.inf) < self.cfg.cooldown_s for m in unit.members)
+
+    # ----- planning
+    def plan(self, workers: Mapping[str, WorkerState], units: Iterable[Unit], now: float,
+             max_moves: int | None = None, sticky: bool = True) -> Plan:
+        """One balancing round.
+
+        max_moves overrides the configured number of improvement moves;
+        sticky=False leaves the region owners as they were (a what-if plan).
+        """
+        units = sorted(units, key=lambda u: u.key)
+        by_key = {u.key: u for u in units}
+        usable = {wid: w for wid, w in sorted(workers.items()) if self.eligible(w)}
+        plan = Plan(eligible=sorted(usable))
+        assign: dict[str, str | None] = {u.key: u.owner for u in units}
+        cost: dict[str, float] = {wid: 0.0 for wid in usable}
+        for u in units:
+            if assign[u.key] in cost:
+                cost[assign[u.key]] += u.cost_ms  # type: ignore[index]
+        total_cost = sum(u.cost_ms for u in units) or 1.0
+        host_cost: dict[str, float] = {}
+        for u in units:
+            owner = assign[u.key]
+            if owner in workers:
+                host = workers[owner].host
+                host_cost[host] = host_cost.get(host, 0.0) + u.cost_ms
+
+        def load(wid: str, extra: float = 0.0) -> float:
+            return self.load_of(usable[wid], cost[wid] + extra)
+
+        def share_ok(unit: Unit, dst: str) -> bool:
+            host = usable[dst].host
+            src = assign[unit.key]
+            same_host = src in workers and workers[src].host == host
+            after = host_cost.get(host, 0.0) + (0.0 if same_host else unit.cost_ms)
+            return after / total_cost <= self.policy(host).max_share + self.cfg.share_tolerance
+
+        def apply(unit: Unit, dst: str, reason: str, gain_ms: float = 0.0) -> None:
+            src = assign[unit.key]
+            if src in cost:
+                cost[src] -= unit.cost_ms  # type: ignore[index]
+            if src in workers:
+                h = workers[src].host  # type: ignore[index]
+                host_cost[h] = host_cost.get(h, 0.0) - unit.cost_ms
+            cost[dst] += unit.cost_ms
+            host_cost[usable[dst].host] = host_cost.get(usable[dst].host, 0.0) + unit.cost_ms
+            assign[unit.key] = dst
+            plan.moves.append(Move(unit.key, unit.members, src, dst, reason, round(gain_ms, 3)))
+
+        def affinity(unit: Unit, dst: str) -> float:
+            return 0.0 if self.region_owner.get(unit.cell, dst) == dst else self.cfg.affinity_ms
+
+        def best_destination(unit: Unit, exclude: str | None, respect_share: bool) -> str | None:
+            choices = []
+            for wid in usable:
+                if wid == exclude or not self.step_ok(unit, usable[wid]):
+                    continue
+                if respect_share and not share_ok(unit, wid):
+                    continue
+                others = max((load(o) for o in usable if o not in (wid, exclude)), default=0.0)
+                after = load(wid, unit.cost_ms)
+                score = max(others, after) * REFERENCE_STEP_MS + affinity(unit, wid)
+                choices.append((round(score, 9), round(after, 9), wid))
+            return min(choices)[2] if choices else None
+
+        # 1. Islands without a usable worker: heaviest first, each where it
+        #    raises the maximum least (longest processing time first).
+        orphans = [u for u in units if u.movable and (
+            assign[u.key] not in usable or not self.step_ok(u, usable[assign[u.key]])  # type: ignore[index]
+            or (u.pinned is not None and u.pinned in usable and assign[u.key] != u.pinned))]
+        for u in sorted(orphans, key=lambda x: (-x.cost_ms, x.key)):
+            if u.pinned is not None and u.pinned in usable and self.step_ok(u, usable[u.pinned]):
+                apply(u, u.pinned, "pin")
+                continue
+            dst = best_destination(u, None, True) or best_destination(u, None, False)
+            if dst is None:
+                plan.unplaced.append(u.key)
+            else:
+                apply(u, dst, "orphan")
+
+        # 2. Hosts above their share shed islands, the move that leaves the
+        #    lowest maximum load first.
+        for _ in range(len(units)):
+            over = sorted(h for h, c in host_cost.items()
+                          if c / total_cost > self.policy(h).max_share + self.cfg.share_tolerance)
+            if not over:
+                break
+            candidates = []
+            for host in over:
+                for u in units:
+                    src = assign[u.key]
+                    if (not u.movable or u.pinned or src not in usable or usable[src].host != host):  # type: ignore[index]
+                        continue
+                    for wid in usable:
+                        if usable[wid].host == host or not self.step_ok(u, usable[wid]) or not share_ok(u, wid):
+                            continue
+                        after = max(max((load(o) for o in usable if o not in (src, wid)), default=0.0),
+                                    load(src, -u.cost_ms), load(wid, u.cost_ms))  # type: ignore[arg-type]
+                        candidates.append((round(after, 9), u.key, wid))
+            if not candidates:
+                plan.cap_violations = over
+                break
+            _, key, wid = min(candidates)
+            apply(by_key[key], wid, "host_cap")
+
+        # 3. Improvement: one island off the most loaded worker per move,
+        #    only past the hysteresis.
+        for _ in range(self.cfg.max_moves if max_moves is None else max_moves):
+            if len(usable) < 2:
+                break
+            top = max(usable, key=lambda wid: (load(wid), wid))
+            top_ms = load(top) * REFERENCE_STEP_MS
+            on_top = [u for u in units if assign[u.key] == top]
+            if len(on_top) <= 1:
+                plan.bound_by = on_top[0].key if on_top else None
+                break
+            best: tuple[float, float, str, str] | None = None
+            for u in on_top:
+                if not u.movable or u.pinned or self.cooling(u, now):
+                    continue
+                for wid in usable:
+                    if wid == top or not self.step_ok(u, usable[wid]) or not share_ok(u, wid):
+                        continue
+                    others = max((load(o) for o in usable if o not in (top, wid)), default=0.0)
+                    new_ms = max(others, load(top, -u.cost_ms), load(wid, u.cost_ms)) * REFERENCE_STEP_MS
+                    gain = top_ms - new_ms - affinity(u, wid)
+                    cand = (round(-gain, 9), round(new_ms, 9), u.key, wid)
+                    if best is None or cand < best:
+                        best = cand
+            threshold = max(self.cfg.hysteresis * top_ms, self.cfg.min_gain_ms)
+            if best is None or -best[0] < threshold:
+                break
+            apply(by_key[best[2]], best[3], "balance", -best[0])
+
+        # Results.
+        for key, wid in assign.items():
+            if wid in usable:
+                plan.assignment[key] = wid  # type: ignore[assignment]
+        for wid, w in usable.items():
+            plan.load[wid] = round(load(wid), 4)
+            plan.predicted_ms[wid] = round(load(wid) * REFERENCE_STEP_MS, 3)
+            plan.speed[wid] = round(self.speed(w), 4)
+        if plan.load:
+            plan.bottleneck = max(plan.load, key=lambda wid: (plan.load[wid], wid))
+            if plan.bound_by is None:
+                held = [u.key for u in units if assign[u.key] == plan.bottleneck]
+                plan.bound_by = held[0] if len(held) == 1 else None
+        for host, c in sorted(host_cost.items()):
+            if c > 0:
+                plan.host_share[host] = round(c / total_cost, 4)
+        arch_cost: dict[str, float] = {}
+        for u in units:
+            wid = assign[u.key]
+            if wid in usable:
+                arch = usable[wid].arch  # type: ignore[index]
+                arch_cost[arch] = arch_cost.get(arch, 0.0) + u.cost_ms
+        plan.arch_share = {a: round(c / total_cost, 4) for a, c in sorted(arch_cost.items())}
+        saved = dict(self.region_owner)
+        plan.region_owner = self.update_regions(units, assign, usable, load)
+        if not sticky:
+            self.region_owner = saved
+        return plan
+
+    def placement(self, workers: Mapping[str, WorkerState], units: Iterable[Unit]) -> Plan:
+        """Repair only (islands without a usable worker, host caps): no
+        improvement moves, no cooldowns, sticky state unchanged. Recovery
+        uses it to place a dead worker's islands."""
+        return self.plan(workers, units, math.inf, max_moves=0, sticky=False)
+
+    def update_regions(self, units: list[Unit], assign: Mapping[str, str | None],
+                       usable: Mapping[str, WorkerState],
+                       load: Callable[[str], float]) -> dict[str, str]:
+        """Sticky region owners: a region changes owner only when another
+        worker holds more than (1 + hysteresis) times its current owner's
+        share of the region's cost, or its owner is gone."""
+        per_cell: dict[str, dict[str, float]] = {}
+        for u in units:
+            wid = assign[u.key]
+            if wid in usable:
+                cell = per_cell.setdefault(u.cell, {})
+                cell[wid] = cell.get(wid, 0.0) + u.cost_ms  # type: ignore[index]
+        for cell in set(self.region_owner) | set(per_cell):
+            held = per_cell.get(cell, {})
+            prev = self.region_owner.get(cell)
+            if held:
+                best = max(sorted(held), key=lambda wid: held[wid])
+                if prev in usable and held.get(prev, 0.0) * (1.0 + self.cfg.hysteresis) >= held[best]:
+                    continue
+                self.region_owner[cell] = best
+            elif prev not in usable and usable:
+                self.region_owner[cell] = min(sorted(usable), key=lambda wid: (load(wid), wid))
+        return dict(sorted(self.region_owner.items()))
+
+    def choose_worker(self, workers: Mapping[str, WorkerState], units: Iterable[Unit],
+                      cost_ms: float, cell: str, max_step_ms: int = REFERENCE_STEP_MS,
+                      exclude: Iterable[str] = ()) -> str | None:
+        """Best live worker for one more island (recovery placement).
+
+        Leaves the balancer's sticky state (region owners) unchanged.
+        """
+        probe = Unit("__probe__", ("__probe__",), cost_ms, cell, None, max_step_ms)
+        excluded = set(exclude)
+        pool = {wid: w for wid, w in workers.items() if wid not in excluded}
+        return self.placement(pool, list(units) + [probe]).assignment.get("__probe__")
+
+
+def unit_key(members: Iterable[str]) -> str:
+    return "+".join(sorted(members))

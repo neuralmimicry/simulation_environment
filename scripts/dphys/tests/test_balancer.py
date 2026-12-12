@@ -1,0 +1,308 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+"""Unit tests for the distributed-physics load balancer (scripts/dphys/balancer.py)."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from balancer import (  # noqa: E402
+    Balancer,
+    BalancerConfig,
+    HostPolicy,
+    Unit,
+    WorkerState,
+    unit_key,
+)
+
+# The six-robot fleet plus two props, as islands of one body each.
+FLEET = {
+    "AARNN_NETWORK_SHARED_SNN": (4.4, "room_e", 16),
+    "AARNN_NETWORK_NAO_0": (4.4, "room_w", 16),
+    "AARNN_NETWORK_CELEGANS_01": (4.0, "centre", 8),
+    "AARNN_SLOT_06": (20.0, "orchard_s", 8),
+    "AARNN_SLOT_09": (20.0, "orchard_n", 8),
+    "AARNN_SLOT_07": (1.5, "stream", 8),
+    "NM_PLAY_BALL_RED": (0.05, "room_e", 32),
+    "NM_PLAY_CRATE": (0.05, "room_w", 32),
+}
+
+
+def units(owner: dict[str, str | None], **overrides: object) -> list[Unit]:
+    out = []
+    for name, (cost, cell, step) in FLEET.items():
+        out.append(Unit(unit_key([name]), (name,), cost, cell, owner.get(name), step,
+                        **overrides))  # type: ignore[arg-type]
+    return out
+
+
+def pool(**extra: WorkerState) -> dict[str, WorkerState]:
+    """sm00 (world host) plus two qc arm64 workers; sm01 present but off by policy."""
+    workers = {
+        "w0": WorkerState("w0", "sm00", "amd64", 4, 16000, 2.15, world_host=True),
+        "w1": WorkerState("w1", "qc04", "arm64", 2, 6000, 2.2),
+        "w2": WorkerState("w2", "qc03", "arm64", 2, 8000, 2.2),
+        "w3": WorkerState("w3", "qc03", "arm64", 2, 8000, 2.2),
+        "s1": WorkerState("s1", "sm01", "amd64", 2, 4000, 2.15),
+    }
+    workers.update(extra)
+    return workers
+
+
+def hosts() -> dict[str, HostPolicy]:
+    return {"sm01": HostPolicy(enabled=False), "sm00": HostPolicy(max_share=0.5)}
+
+
+def place_all(balancer: Balancer, workers: dict[str, WorkerState], owner: dict[str, str | None],
+              now: float = 0.0, rounds: int = 20) -> dict[str, str]:
+    """Run plan rounds, applying moves, until no move is proposed."""
+    owner = dict(owner)
+    for i in range(rounds):
+        plan = balancer.plan(workers, units(owner), now + i * 1000.0)
+        if not plan.moves:
+            return owner
+        for move in plan.moves:
+            for m in move.members:
+                owner[m] = move.dst
+            balancer.record_move(move.members, now + i * 1000.0)
+    raise AssertionError("placement did not settle")
+
+
+class InitialPlacement(unittest.TestCase):
+    def test_unowned_fleet_is_spread_heaviest_first(self) -> None:
+        b = Balancer(BalancerConfig(), hosts())
+        plan = b.plan(pool(), units({}), 0.0)
+        self.assertEqual(plan.unplaced, [])
+        self.assertEqual({m.reason for m in plan.moves}, {"orphan"})
+        # Each fly gets a worker to itself: the fly island bounds the world.
+        fly_workers = {plan.assignment[unit_key(["AARNN_SLOT_06"])],
+                       plan.assignment[unit_key(["AARNN_SLOT_09"])]}
+        self.assertEqual(len(fly_workers), 2)
+        for wid in fly_workers:
+            held = [k for k, w in plan.assignment.items() if w == wid]
+            self.assertEqual(len(held), 1, f"{wid} holds {held}")
+        self.assertIn(plan.bound_by, {unit_key(["AARNN_SLOT_06"]), unit_key(["AARNN_SLOT_09"])})
+
+    def test_both_architectures_are_used(self) -> None:
+        b = Balancer(BalancerConfig(), hosts())
+        plan = b.plan(pool(), units({}), 0.0)
+        self.assertEqual(set(plan.arch_share), {"amd64", "arm64"})
+        self.assertEqual(set(plan.assignment.values()), {"w0", "w1", "w2", "w3"})
+
+    def test_disabled_host_gets_nothing(self) -> None:
+        b = Balancer(BalancerConfig(), hosts())
+        plan = b.plan(pool(), units({}), 0.0)
+        self.assertNotIn("s1", plan.assignment.values())
+        self.assertNotIn("s1", plan.eligible)
+
+    def test_slower_worker_carries_less(self) -> None:
+        # Two workers only; the arm64 one calibrated at half the rate.
+        workers = {"a": WorkerState("a", "h1", "amd64", 4, 8000, 2.2),
+                   "b": WorkerState("b", "h2", "arm64", 4, 8000, 1.1)}
+        b = Balancer(BalancerConfig(world_host_ms=0.0))
+        plan = b.plan(workers, units({}), 0.0)
+        cost = {"a": 0.0, "b": 0.0}
+        for key, wid in plan.assignment.items():
+            cost[wid] += sum(FLEET[m][0] for m in key.split("+"))
+        self.assertGreater(cost["a"], cost["b"])
+        self.assertAlmostEqual(plan.speed["b"], 0.5, places=3)
+
+    def test_step_constraint(self) -> None:
+        # A 16 ms worker may hold NAOs and props, never a fly, the worm or the fish.
+        workers = {"n": WorkerState("n", "h1", "amd64", 4, 8000, 2.2, basic_ms=16),
+                   "f": WorkerState("f", "h2", "arm64", 4, 8000, 2.2, basic_ms=8)}
+        b = Balancer(BalancerConfig())
+        plan = b.plan(workers, units({}), 0.0)
+        for key, wid in plan.assignment.items():
+            if wid == "n":
+                self.assertTrue(all(FLEET[m][2] >= 16 for m in key.split("+")), key)
+
+    def test_no_usable_worker_is_reported(self) -> None:
+        workers = {"s1": WorkerState("s1", "sm01", "amd64", 2, 4000, 2.15)}
+        b = Balancer(BalancerConfig(), hosts())
+        plan = b.plan(workers, units({}), 0.0)
+        self.assertEqual(len(plan.unplaced), len(FLEET))
+        self.assertEqual(plan.assignment, {})
+
+    def test_low_memory_worker_is_not_used(self) -> None:
+        workers = pool(w4=WorkerState("w4", "qc04", "arm64", 2, 512, 2.2))
+        b = Balancer(BalancerConfig(), hosts())
+        plan = b.plan(workers, units({}), 0.0)
+        self.assertNotIn("w4", plan.eligible)
+
+
+class Stickiness(unittest.TestCase):
+    def test_settled_placement_proposes_nothing(self) -> None:
+        b = Balancer(BalancerConfig(max_moves=2), hosts())
+        owner = place_all(b, pool(), {})
+        for i in range(5):
+            plan = b.plan(pool(), units(owner), 10_000.0 + i)
+            self.assertEqual(plan.moves, [], f"round {i}: {plan.moves}")
+
+    def test_small_imbalance_is_kept(self) -> None:
+        # Two equal workers; NAOs 4.4 + 4.4 against worm 4.0 + fish 1.5: the
+        # difference is far below 15 % of the maximum after any single move.
+        workers = {"a": WorkerState("a", "h1", "amd64", 4, 8000, 2.2),
+                   "b": WorkerState("b", "h2", "arm64", 4, 8000, 2.2)}
+        owner = {"AARNN_NETWORK_SHARED_SNN": "a", "AARNN_NETWORK_NAO_0": "a",
+                 "AARNN_NETWORK_CELEGANS_01": "b", "AARNN_SLOT_07": "b",
+                 "NM_PLAY_BALL_RED": "a", "NM_PLAY_CRATE": "b"}
+        b = Balancer(BalancerConfig(world_host_ms=0.0))
+        robots = [u for u in units(owner) if u.members[0] in owner]
+        plan = b.plan(workers, robots, 0.0)
+        self.assertEqual(plan.moves, [])
+
+    def test_large_imbalance_moves_one_island_per_round(self) -> None:
+        workers = {"a": WorkerState("a", "h1", "amd64", 4, 8000, 2.2),
+                   "b": WorkerState("b", "h2", "arm64", 4, 8000, 2.2)}
+        owner = {name: "a" for name in FLEET}
+        b = Balancer(BalancerConfig(max_moves=1))
+        plan = b.plan(workers, units(owner), 0.0)
+        self.assertEqual(len(plan.moves), 1)
+        self.assertEqual(plan.moves[0].reason, "balance")
+        self.assertEqual(plan.moves[0].dst, "b")
+        self.assertGreater(plan.moves[0].gain_ms, 0)
+
+    def test_cooldown_holds_a_recently_moved_island(self) -> None:
+        workers = {"a": WorkerState("a", "h1", "amd64", 4, 8000, 2.2),
+                   "b": WorkerState("b", "h2", "arm64", 4, 8000, 2.2)}
+        owner = {name: "a" for name in FLEET}
+        b = Balancer(BalancerConfig(max_moves=1, cooldown_s=30.0))
+        first = b.plan(workers, units(owner), 0.0).moves[0]
+        b.record_move(first.members, 100.0)
+        # Undo the move as if it had not happened: the same island is cooling.
+        again = b.plan(workers, units(owner), 110.0)
+        self.assertTrue(all(m.unit != first.unit for m in again.moves))
+        # Past the cooldown it may move again (the plans above were not
+        # applied, so region owners, the tie-breaker, may favour another fly).
+        cooled = Balancer(BalancerConfig(max_moves=1, cooldown_s=30.0))
+        cooled.record_move(first.members, 100.0)
+        self.assertEqual(cooled.plan(workers, units(owner), 200.0).moves[0].unit, first.unit)
+
+    def test_region_owner_is_sticky(self) -> None:
+        workers = {"a": WorkerState("a", "h1", "amd64", 4, 8000, 2.2),
+                   "b": WorkerState("b", "h2", "arm64", 4, 8000, 2.2)}
+        b = Balancer(BalancerConfig(), region_owner={"room_e": "a"})
+        room = [Unit("x", ("x",), 1.0, "room_e", "a"), Unit("y", ("y",), 1.1, "room_e", "b")]
+        self.assertEqual(b.plan(workers, room, 0.0).region_owner["room_e"], "a")
+        room = [Unit("x", ("x",), 1.0, "room_e", "a"), Unit("y", ("y",), 3.0, "room_e", "b")]
+        self.assertEqual(b.plan(workers, room, 0.0).region_owner["room_e"], "b")
+
+    def test_empty_region_of_a_dead_worker_moves(self) -> None:
+        workers = {"a": WorkerState("a", "h1", "amd64", 4, 8000, 2.2),
+                   "b": WorkerState("b", "h2", "arm64", 4, 8000, 2.2, alive=False)}
+        b = Balancer(BalancerConfig(), region_owner={"stream": "b"})
+        plan = b.plan(workers, [Unit("x", ("x",), 1.0, "room_e", "a")], 0.0)
+        self.assertEqual(plan.region_owner["stream"], "a")
+
+
+class Failures(unittest.TestCase):
+    def test_dead_worker_islands_move_without_hysteresis(self) -> None:
+        b = Balancer(BalancerConfig(max_moves=0), hosts())
+        owner = place_all(Balancer(BalancerConfig(), hosts()), pool(), {})
+        workers = pool()
+        lost = "w2"
+        workers[lost].alive = False
+        plan = b.plan(workers, units(owner), 0.0)
+        moved = {m.unit for m in plan.moves}
+        expected = {k for k, w in ((unit_key([n]), owner[n]) for n in FLEET) if w == lost}
+        self.assertEqual(moved, expected)
+        self.assertTrue(all(m.reason == "orphan" for m in plan.moves))
+        self.assertNotIn(lost, plan.assignment.values())
+
+    def test_recovery_spreads_over_live_workers(self) -> None:
+        b = Balancer(BalancerConfig(), hosts())
+        workers = pool()
+        held: list[Unit] = []
+        chosen = []
+        for name in ("AARNN_SLOT_06", "AARNN_SLOT_09", "AARNN_NETWORK_SHARED_SNN"):
+            cost, cell, step = FLEET[name]
+            wid = b.choose_worker(workers, held, cost, cell, step)
+            self.assertIsNotNone(wid)
+            chosen.append(wid)
+            held.append(Unit(unit_key([name]), (name,), cost, cell, wid, step))
+        self.assertEqual(len(set(chosen[:2])), 2, chosen)
+        self.assertEqual(b.region_owner, {})  # recovery placement changes no sticky state
+
+    def test_host_share_cap_sheds_islands(self) -> None:
+        # Everything starts on sm00, which may carry at most half the cost.
+        owner = {name: "w0" for name in FLEET}
+        b = Balancer(BalancerConfig(max_moves=0), hosts())
+        plan = b.plan(pool(), units(owner), 0.0)
+        self.assertTrue(plan.moves)
+        self.assertTrue(all(m.reason == "host_cap" for m in plan.moves))
+        self.assertLessEqual(plan.host_share["sm00"], 0.5 + b.cfg.share_tolerance)
+
+    def test_islands_on_disabled_host_are_moved_off(self) -> None:
+        owner = {name: "s1" for name in FLEET}
+        b = Balancer(BalancerConfig(), hosts())
+        plan = b.plan(pool(), units(owner), 0.0)
+        self.assertNotIn("s1", plan.assignment.values())
+        self.assertEqual(len(plan.assignment), len(FLEET))
+
+    def test_pinned_island_goes_to_its_worker_and_stays(self) -> None:
+        b = Balancer(BalancerConfig(max_moves=3), hosts())
+        pinned = {name: ("w1" if name == "AARNN_NETWORK_SHARED_SNN" else None) for name in FLEET}
+        owner: dict[str, str | None] = {name: "w0" for name in FLEET}
+        us = [Unit(u.key, u.members, u.cost_ms, u.cell, u.owner, u.max_step_ms,
+                   pinned=pinned[u.members[0]]) for u in units(owner)]
+        plan = b.plan(pool(), us, 0.0)
+        self.assertEqual(plan.assignment[unit_key(["AARNN_NETWORK_SHARED_SNN"])], "w1")
+        self.assertIn("pin", {m.reason for m in plan.moves})
+
+    def test_unmovable_island_is_left_alone(self) -> None:
+        workers = {"a": WorkerState("a", "h1", "amd64", 4, 8000, 2.2),
+                   "b": WorkerState("b", "h2", "arm64", 4, 8000, 2.2)}
+        owner = {name: "a" for name in FLEET}
+        frozen = units(owner, movable=False)
+        plan = Balancer(BalancerConfig(max_moves=5)).plan(workers, frozen, 0.0)
+        self.assertEqual(plan.moves, [])
+
+
+class Learning(unittest.TestCase):
+    def test_correction_follows_measured_step_time(self) -> None:
+        w = WorkerState("a", "h1", "amd64", 4, 8000, 2.2)
+        b = Balancer(BalancerConfig(correction_alpha=1.0, base_ms=0.0))
+        # Predicted 4.4 ms per step at speed 1; measured 8.8 ms: half as fast.
+        self.assertAlmostEqual(b.observe(w, 4.4, 8.8), 0.5, places=6)
+        self.assertAlmostEqual(b.speed(w), 0.5, places=6)
+
+    def test_correction_is_bounded_and_smoothed(self) -> None:
+        w = WorkerState("a", "h1", "amd64", 4, 8000, 2.2)
+        b = Balancer(BalancerConfig(correction_alpha=0.5, correction_max=2.0, base_ms=0.0))
+        b.observe(w, 20.0, 1.0)  # 20x faster than predicted: clamped to 2, half way
+        self.assertAlmostEqual(b.correction["a"], 1.5, places=6)
+        self.assertEqual(b.observe(w, 1.0, 0.0), 1.5)  # no sample, no change
+
+    def test_uncalibrated_worker_runs_at_reference_speed(self) -> None:
+        b = Balancer(BalancerConfig())
+        self.assertEqual(b.speed(WorkerState("a", "h", "amd64", 4, 8000, None)), 1.0)
+        self.assertEqual(b.speed(WorkerState("a", "h", "amd64", 0.5, 8000, None)), 0.5)
+
+
+class Config(unittest.TestCase):
+    def test_config_from_dict(self) -> None:
+        cfg = BalancerConfig.from_dict({"hysteresis": 0.2, "max_moves": 2})
+        self.assertEqual((cfg.hysteresis, cfg.max_moves), (0.2, 2))
+        with self.assertRaises(ValueError):
+            BalancerConfig.from_dict({"no_such": 1})
+        with self.assertRaises(ValueError):
+            BalancerConfig.from_dict({"hysteresis": 1.5})
+
+    def test_host_policy_from_dict(self) -> None:
+        self.assertEqual(HostPolicy.from_dict({"enabled": False}), HostPolicy(False, 1.0))
+        with self.assertRaises(ValueError):
+            HostPolicy.from_dict({"max_share": 2})
+
+    def test_plan_is_deterministic(self) -> None:
+        plans = [Balancer(BalancerConfig(), hosts()).plan(pool(), units({}), 0.0) for _ in range(3)]
+        self.assertEqual(plans[0].assignment, plans[1].assignment)
+        self.assertEqual(plans[1].assignment, plans[2].assignment)
+
+
+if __name__ == "__main__":
+    unittest.main()
