@@ -102,12 +102,18 @@ jobs:
           echo "first NEEDED library: $first"
           test "$first" = "[libController.so]"
       - name: Install the Webots runtime libraries
-        # Ubuntu list from upstream scripts/install/linux_runtime_dependencies.sh.
+        # Ubuntu list from upstream scripts/install/linux_runtime_dependencies.sh,
+        # plus the xcb libraries Qt's xcb platform plugin links that a fresh
+        # runner lacks. Any library the plugin still cannot find fails here.
         run: |
           sudo apt-get install -y --no-install-recommends libavcodec-extra libglu1-mesa libegl1 \
             libsndio7.0 libxkbcommon-x11-0 libxcb-keysyms1 libxcb-image0 libxcb-icccm4 \
             libxcb-randr0 libxcb-render-util0 libxcb-xinerama0 libxcomposite1 libxtst6 libnss3 \
-            libxcb-cursor0 xvfb
+            libxcb-cursor0 libxcb-shape0 libxcb-xkb1 libxcb-xinput0 libxcb-sync1 libxcb-xfixes0 \
+            libxcb-shm0 libxcb-render0 libxcb-util1 xvfb
+          plugin="$(find "$RUNNER_TEMP/webots" -name libqxcb.so -print -quit)"
+          missing="$(LD_LIBRARY_PATH="$RUNNER_TEMP/webots/lib/webots" ldd "$plugin" | grep 'not found' || true)"
+          if [ -n "$missing" ]; then echo "$plugin is missing:"; echo "$missing"; exit 1; fi
       - name: Every world loads without warnings
         run: |
           python3 scripts/qa/check_worlds_load.py --webots "$RUNNER_TEMP/webots/webots" \
