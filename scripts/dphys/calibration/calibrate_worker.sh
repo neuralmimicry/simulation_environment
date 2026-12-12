@@ -11,7 +11,7 @@
 # and the calibration world and controller. Workers on one host share the
 # cache, and a lock makes them calibrate one at a time. A cached result older
 # than NM_DPHYS_CALIBRATION_MAX_AGE_S (default 7 days) is measured again.
-# Env: WEBOTS_HOME (default /usr/local/webots), NM_DPHYS_CALIBRATION_SIM_S
+# Env: WEBOTS_HOME (default /usr/local/webots), NM_DPHYS_HOST, NM_DPHYS_CALIBRATION_SIM_S
 # (default 20), NM_DPHYS_CALIBRATION_TIMEOUT_S (default 180).
 # Exit status 1, with nothing on stdout, if the run fails; the worker then
 # starts uncalibrated and the coordinator learns its speed from its load.
@@ -28,7 +28,9 @@ case "$release" in
 esac
 content=$(cat "$here/worlds/nm_dphys_calibration.wbt" "$here/controllers/nm_dphys_calibrate/nm_dphys_calibrate.py" \
   | sha256sum | cut -c1-16)
-key="$(hostname -s)|$(uname -m)|${release:-unknown}|$content"
+# NM_DPHYS_HOST: the host's name when this runs in a container (whose own
+# hostname changes with every container).
+key="${NM_DPHYS_HOST:-$(hostname -s)}|$(uname -m)|${release:-unknown}|$content"
 
 cached_rate() {
   python3 - "$cache" "$key" "$max_age" <<'PY'
@@ -71,6 +73,8 @@ except (OSError, ValueError):
 if float(doc.get("step_rate", 0)) <= 0:
     sys.exit(1)
 doc.update(key=key, measured_at=round(time.time(), 3))
+if not doc.get("webots"):
+    doc["webots"] = key.split("|")[2]
 tmp = cache + ".tmp"
 with open(tmp, "w", encoding="utf-8") as f:
     json.dump(doc, f)

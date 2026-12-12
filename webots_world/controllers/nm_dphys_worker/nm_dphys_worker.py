@@ -51,7 +51,9 @@ basic = int(sup.getBasicTimeStep())
 agent_step = basic * max(1, int(os.environ.get("NM_DPHYS_AGENT_STEP_MULT", "4")))
 worker = os.environ.get("NM_DPHYS_WORKER", "w0")
 coord_addr = os.environ.get("NM_DPHYS_COORD", "")
-host = socket.gethostname()
+# The host name the coordinator's host policies and fencing use. Inside a
+# container gethostname() is the container's, so the unit passes the host's.
+host = os.environ.get("NM_DPHYS_HOST") or socket.gethostname()
 root_children = sup.getRoot().getField("children")
 ROBOT_PREFIX = "AARNN_"
 PROP_DEFS = [d for d in os.environ.get("NM_DPHYS_PROP_DEFS", "").split(",") if d]

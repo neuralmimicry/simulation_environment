@@ -16,6 +16,8 @@
 # week in NM_DPHYS_CALIBRATION_CACHE, default $NM_DPHYS_STATE_DIR/calibration.json)
 # and the agent registers the measured step rate with the coordinator.
 # NM_DPHYS_GHOST_REMOVAL (auto, remove or park) passes through to the agent.
+# NM_DPHYS_HOST names the host when the worker runs in a container without
+# --uts=host (host policies, fencing and the calibration cache use it).
 set -eu
 wid=$1 wport=$2 world=$3 mode=$4
 here="$(cd "$(dirname "$0")" && pwd)"

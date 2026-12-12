@@ -22,6 +22,14 @@ if [ -n "$busy" ]; then
   echo "$(date -u +%FT%TZ) $busy running on $node: not building now"
   exit 0
 fi
+# Rootless podman needs the user's runtime directory, which exists only while
+# the user has a systemd user manager: a lingering user, or an open login
+# session for the whole job (phase 2 gives the service user linger).
+if [ ! -w "/run/user/$(id -u)" ]; then
+  echo "rootless podman needs /run/user/$(id -u) on $node: enable linger for $(id -un) there," \
+    "or keep a login session open while the job runs"
+  exit 3
+fi
 tarball=$1
 shift
 nice -n 10 bash "$kit/build_runtime.sh" "$@" "$tarball"
