@@ -7,6 +7,59 @@ simulation_environment_webots_enabled: true
 simulation_environment_webots_primary_host: sm00
 simulation_environment_webots_continuum_host: spirit
 simulation_environment_webots_package_name: webots
+# How the Webots engine reaches the hosts (see tasks/install.yml):
+#   apt     - legacy: the Cyberbotics APT repository's package, unpinned, at
+#             /usr/local/webots. Kept so an older site profile still works.
+#   deb     - one pinned Cyberbotics .deb (the R2025a rollback path), fetched
+#             into a cache on the host, checked against its SHA-256,
+#             installed at /usr/local/webots and held.
+#   tarball - the neuralmimicry fork's release tarball, checked against its
+#             SHA-256 and unpacked into a versioned directory under
+#             simulation_environment_webots_install_root; the "current"
+#             symlink there is WEBOTS_HOME. An apt-installed webots package
+#             is held, not removed, so a rollback needs no download.
+# simulation_environment_webots_version names the release the engine and the
+# world content must both be; the role refuses a mismatch.
+simulation_environment_webots_install_method: apt
+simulation_environment_webots_version: R2027a
+simulation_environment_webots_release_tag: nm-r2027a-acoustics-1
+simulation_environment_webots_tarball_asset: webots-nm-R2027a-x86_64-ubuntu26.04.tar.xz
+simulation_environment_webots_tarball_url: "https://github.com/neuralmimicry/webots/releases/download/{{ simulation_environment_webots_release_tag }}/{{ simulation_environment_webots_tarball_asset }}"
+# Empty until the release is published; the tarball method refuses to run
+# without a pin. Copy it from the release asset's .sha256 file.
+simulation_environment_webots_tarball_sha256: ""
+simulation_environment_webots_install_root: /opt/webots-nm
+simulation_environment_webots_install_dir: "{{ simulation_environment_webots_install_root }}/{{ simulation_environment_webots_version }}-{{ simulation_environment_webots_release_tag | regex_replace('^nm-r[0-9]{4}[a-z]-', '') }}"
+simulation_environment_webots_deb_url: https://github.com/cyberbotics/webots/releases/download/R2025a/webots_2025a_amd64.deb
+simulation_environment_webots_deb_sha256: 6253d58c9b625a83ed7b62cd85a640fd0542d441c48d633a60932208b40b0657
+simulation_environment_webots_deb_cache_dir: /var/cache/neuralmimicry/webots
+# Libraries the tarball's bundled Qt and renderer load; the apt and deb
+# packages pull these in through their own dependencies.
+simulation_environment_webots_tarball_runtime_packages:
+  - libavcodec-extra
+  - libegl1
+  - libglu1-mesa
+  - libnss3
+  - libsndio7.0
+  - libxcomposite1
+  - libxkbcommon-x11-0
+  - libxtst6
+  - libxcb-cursor0
+  - libxcb-icccm4
+  - libxcb-image0
+  - libxcb-keysyms1
+  - libxcb-randr0
+  - libxcb-render-util0
+  - libxcb-render0
+  - libxcb-shape0
+  - libxcb-shm0
+  - libxcb-sync1
+  - libxcb-util1
+  - libxcb-xfixes0
+  - libxcb-xinerama0
+  - libxcb-xinput0
+  - libxcb-xkb1
+  - xz-utils
 simulation_environment_webots_home: /var/lib/neuralmimicry/webots
 simulation_environment_webots_service_user: webots
 simulation_environment_webots_source_root: /opt/neuralmimicry
@@ -18,7 +71,10 @@ simulation_environment_webots_local_aarnn_include_root: "{{ simulation_environme
 simulation_environment_webots_aarnn_response_headers:
   - celegans_muscle_response.hpp
   - simulated_motor_response.hpp
-simulation_environment_webots_home_dir: /usr/local/webots
+simulation_environment_webots_home_dir: >-
+  {{ (simulation_environment_webots_install_root ~ '/current')
+     if simulation_environment_webots_install_method == 'tarball'
+     else '/usr/local/webots' }}
 simulation_environment_webots_port: 1234
 simulation_environment_webots_state_dir: "{{ simulation_environment_webots_home }}/worlds"
 simulation_environment_webots_state_world: "{{ simulation_environment_webots_state_dir }}/shared_fleet_neuroworld.wbt"

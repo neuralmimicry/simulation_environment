@@ -26,6 +26,41 @@ libController protocol changed in R2025b (cyberbotics/webots#7080), so an
 R2025a controller cannot talk to R2027a, and an R2027a controller cannot talk
 to R2025a.
 
+## Installing the engine on the fleet hosts
+
+The `webots_shared_world` role installs Webots in one of three ways, chosen
+by `simulation_environment_webots_install_method`:
+
+| Method | What it installs | `WEBOTS_HOME` |
+|---|---|---|
+| `apt` (default, legacy) | The Cyberbotics APT package, unpinned | `/usr/local/webots` |
+| `deb` | One pinned `.deb`, by default R2025a (`webots_2025a_amd64.deb`, SHA-256 `6253d58c…0b0657`). It is cached in `/var/cache/neuralmimicry/webots`, installed with apt and held. | `/usr/local/webots` |
+| `tarball` | The fork's release tarball, pinned by `simulation_environment_webots_tarball_sha256`, unpacked into `/opt/webots-nm/R2027a-acoustics-1` | `/opt/webots-nm/current`, a symlink to that directory |
+
+Each method makes the role check these things before it changes the service:
+
+- the world content declares `simulation_environment_webots_version`;
+- the engine at `WEBOTS_HOME` reports that same release in
+  `resources/version.txt`;
+- a tarball has its SHA-256 pinned, so the role never installs an unpinned
+  build;
+- a deployment that changes the engine release does not also ask to keep the
+  saved world snapshot (`simulation_environment_webots_preserve_runtime_viewpoint`).
+
+The role records the engine build that each controller was compiled against
+in `controller-builds/` under the service home. When that build changes, it
+runs `make clean` first, because libController's protocol differs between
+releases. In tarball mode an APT-installed `webots` package is held, not
+removed. The R2025a engine therefore stays at `/usr/local/webots`, and a
+rollback needs no download.
+
+The site playbook in swarmhpc (`continuum_tenant_webots_site.yml`) picks the
+method and its pins. The cutover runbook for sm00 lives there, at
+`docs/runbooks/webots-r2027a-sm00-cutover.md`.
+`ansible/tests/webots_install_vars.yml` checks how the pins and paths resolve,
+and that the install tasks refuse an unpinned or mismatched engine. CI runs
+it.
+
 ## What the conversion changed
 
 | Change in Webots | Effect on our content | What we did |

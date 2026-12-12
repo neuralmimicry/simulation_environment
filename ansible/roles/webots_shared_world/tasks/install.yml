@@ -1,0 +1,353 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+---
+# Installs the Webots engine by simulation_environment_webots_install_method
+# (apt, deb or tarball; see defaults/main.yml) and proves that the engine, the
+# configured release and the world content all name the same Webots release.
+# Sets simulation_environment_webots_engine_id, which names the exact build so
+# controllers compiled against another build are rebuilt from clean.
+
+- name: Require a known Webots install method
+  ansible.builtin.assert:
+    that:
+      - simulation_environment_webots_install_method in ['apt', 'deb', 'tarball']
+    fail_msg: >-
+      simulation_environment_webots_install_method must be apt, deb or tarball,
+      not {{ simulation_environment_webots_install_method }}.
+
+- name: Require the pinned Webots tarball's SHA-256
+  ansible.builtin.assert:
+    that:
+      - simulation_environment_webots_tarball_sha256 is match('^[0-9a-f]{64}$')
+      - simulation_environment_webots_tarball_url is match('^https://')
+    fail_msg: >-
+      The tarball install needs simulation_environment_webots_tarball_sha256 (64
+      lowercase hex digits, from the release asset's .sha256) for
+      {{ simulation_environment_webots_tarball_url }}. Refusing to install an
+      unpinned Webots build.
+  when: simulation_environment_webots_install_method == 'tarball'
+
+- name: Require the pinned Webots package's SHA-256
+  ansible.builtin.assert:
+    that:
+      - simulation_environment_webots_deb_sha256 is match('^[0-9a-f]{64}$')
+      - simulation_environment_webots_deb_url is match('^https://.*[.]deb$')
+    fail_msg: >-
+      The deb install needs simulation_environment_webots_deb_url and its
+      simulation_environment_webots_deb_sha256 (64 lowercase hex digits).
+  when: simulation_environment_webots_install_method == 'deb'
+
+- name: Read the world header the shared world will load
+  ansible.builtin.set_fact:
+    simulation_environment_webots_world_header: >-
+      {{ lookup('ansible.builtin.file',
+                simulation_environment_webots_local_repo ~ '/webots_world/worlds/shared_fleet_neuroworld.wbt')
+         .splitlines() | first | trim }}
+
+- name: Require the world content to declare the configured Webots release
+  ansible.builtin.assert:
+    that:
+      - simulation_environment_webots_world_header == '#VRML_SIM ' ~ simulation_environment_webots_version ~ ' utf8'
+    fail_msg: >-
+      shared_fleet_neuroworld.wbt declares "{{ simulation_environment_webots_world_header }}"
+      but simulation_environment_webots_version is {{ simulation_environment_webots_version }}.
+      Deploy the simulation_environment revision that matches the engine (an
+      R2025a engine needs the pre-R2027a content, and the other way round).
+
+- name: Read the shared world's unit to find the Webots it runs now
+  ansible.builtin.slurp:
+    src: "/etc/systemd/system/{{ simulation_environment_webots_runtime_service }}"
+  register: simulation_environment_webots_unit_before
+  failed_when: false
+
+- name: Read the Webots release the shared world runs now
+  ansible.builtin.slurp:
+    src: >-
+      {{ simulation_environment_webots_unit_before.content | default('') | b64decode
+         | regex_findall('(?m)^Environment=WEBOTS_HOME=(\S+)')
+         | first | default(simulation_environment_webots_home_dir, true) }}/resources/version.txt
+  register: simulation_environment_webots_version_before
+  failed_when: false
+
+- name: Refuse a viewpoint-only deployment that also changes the Webots release
+  ansible.builtin.assert:
+    that:
+      - >-
+        (simulation_environment_webots_version_before.content | default('') | b64decode | trim | split | first | default(''))
+        in ['', simulation_environment_webots_version]
+    fail_msg: >-
+      simulation_environment_webots_preserve_runtime_viewpoint would keep the saved
+      world snapshot, which was written for another Webots release. Deploy the
+      engine change without it so the world restarts from its source.
+  when: simulation_environment_webots_preserve_runtime_viewpoint | bool
+
+- name: Gather the installed packages
+  ansible.builtin.package_facts:
+    manager: apt
+
+# apt: the legacy, unpinned Cyberbotics repository package.
+- name: Create the Cyberbotics APT keyring directory
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: simulation_environment_webots_install_method == 'apt'
+
+- name: Install the official Cyberbotics APT signing key
+  ansible.builtin.get_url:
+    url: https://cyberbotics.com/Cyberbotics.asc
+    dest: /etc/apt/keyrings/Cyberbotics.asc
+    owner: root
+    group: root
+    mode: "0644"
+    force: false
+  when: simulation_environment_webots_install_method == 'apt'
+
+- name: Configure the official Webots APT repository
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/Cyberbotics.list
+    owner: root
+    group: root
+    mode: "0644"
+    content: "deb [arch=amd64 signed-by=/etc/apt/keyrings/Cyberbotics.asc] https://cyberbotics.com/debian binary-amd64/\n"
+  when: simulation_environment_webots_install_method == 'apt'
+
+- name: Install Webots from the signed Cyberbotics repository
+  ansible.builtin.apt:
+    name: "{{ simulation_environment_webots_package_name }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 0
+  register: simulation_environment_webots_apt_install
+  when: simulation_environment_webots_install_method == 'apt'
+
+# deb: one pinned package, cached on the host for later rollbacks.
+- name: Create the Webots package cache
+  ansible.builtin.file:
+    path: "{{ simulation_environment_webots_deb_cache_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: simulation_environment_webots_install_method == 'deb'
+
+- name: Fetch the pinned Webots package into the cache
+  ansible.builtin.get_url:
+    url: "{{ simulation_environment_webots_deb_url }}"
+    dest: "{{ simulation_environment_webots_deb_cache_dir }}/{{ simulation_environment_webots_deb_url | basename }}"
+    checksum: "sha256:{{ simulation_environment_webots_deb_sha256 }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: simulation_environment_webots_install_method == 'deb'
+
+- name: Read the pinned package's version
+  ansible.builtin.command:
+    argv:
+      - dpkg-deb
+      - --field
+      - "{{ simulation_environment_webots_deb_cache_dir }}/{{ simulation_environment_webots_deb_url | basename }}"
+      - Version
+  register: simulation_environment_webots_deb_version
+  changed_when: false
+  # In check mode the package may not be cached yet.
+  failed_when: simulation_environment_webots_deb_version.rc != 0 and not ansible_check_mode
+  check_mode: false
+  when: simulation_environment_webots_install_method == 'deb'
+
+- name: Release the package hold to change the installed Webots version
+  ansible.builtin.dpkg_selections:
+    name: "{{ simulation_environment_webots_package_name }}"
+    selection: install
+  when:
+    - simulation_environment_webots_install_method == 'deb'
+    - simulation_environment_webots_package_name in ansible_facts.packages
+    - (ansible_facts.packages[simulation_environment_webots_package_name] | first).version
+      != (simulation_environment_webots_deb_version.stdout | default('') | trim)
+
+- name: Install the pinned Webots package
+  ansible.builtin.apt:
+    deb: "{{ simulation_environment_webots_deb_cache_dir }}/{{ simulation_environment_webots_deb_url | basename }}"
+    allow_downgrade: true
+  register: simulation_environment_webots_deb_install
+  when: simulation_environment_webots_install_method == 'deb'
+  notify: Reload systemd and restart the shared Webots world
+
+- name: Hold the pinned Webots package
+  ansible.builtin.dpkg_selections:
+    name: "{{ simulation_environment_webots_package_name }}"
+    selection: hold
+  when: simulation_environment_webots_install_method == 'deb'
+
+# tarball: the fork's release in a versioned directory behind a stable symlink.
+- name: Hold an APT-installed Webots so it stays as the rollback engine
+  ansible.builtin.dpkg_selections:
+    name: "{{ simulation_environment_webots_package_name }}"
+    selection: hold
+  when:
+    - simulation_environment_webots_install_method == 'tarball'
+    - simulation_environment_webots_package_name in ansible_facts.packages
+
+- name: Install the libraries the Webots tarball loads
+  ansible.builtin.apt:
+    name: "{{ simulation_environment_webots_tarball_runtime_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  when: simulation_environment_webots_install_method == 'tarball'
+
+- name: Read the build marker of the versioned Webots directory
+  ansible.builtin.slurp:
+    src: "{{ simulation_environment_webots_install_dir }}/.nm-webots-sha256"
+  register: simulation_environment_webots_tarball_marker
+  failed_when: false
+  when: simulation_environment_webots_install_method == 'tarball'
+
+- name: Unpack the pinned Webots tarball
+  when:
+    - simulation_environment_webots_install_method == 'tarball'
+    - not ansible_check_mode
+    - (simulation_environment_webots_tarball_marker.content | default('') | b64decode | trim)
+      != simulation_environment_webots_tarball_sha256
+  block:
+    - name: Create the Webots install root
+      ansible.builtin.file:
+        path: "{{ simulation_environment_webots_install_root }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Download the pinned Webots tarball
+      ansible.builtin.get_url:
+        url: "{{ simulation_environment_webots_tarball_url }}"
+        dest: "{{ simulation_environment_webots_install_root }}/{{ simulation_environment_webots_tarball_url | basename }}"
+        checksum: "sha256:{{ simulation_environment_webots_tarball_sha256 }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Remove a partly unpacked or different build in the versioned directory
+      ansible.builtin.file:
+        path: "{{ simulation_environment_webots_install_dir }}"
+        state: absent
+
+    - name: Create the versioned Webots directory
+      ansible.builtin.file:
+        path: "{{ simulation_environment_webots_install_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Unpack Webots into the versioned directory
+      ansible.builtin.unarchive:
+        src: "{{ simulation_environment_webots_install_root }}/{{ simulation_environment_webots_tarball_url | basename }}"
+        dest: "{{ simulation_environment_webots_install_dir }}"
+        remote_src: true
+        extra_opts:
+          - --strip-components=1
+          - --no-same-owner
+
+    - name: Read the unpacked Webots release
+      ansible.builtin.slurp:
+        src: "{{ simulation_environment_webots_install_dir }}/resources/version.txt"
+      register: simulation_environment_webots_unpacked_version
+
+    - name: Require the tarball to hold the configured Webots release
+      ansible.builtin.assert:
+        that:
+          - (simulation_environment_webots_unpacked_version.content | b64decode | trim | split | first)
+            == simulation_environment_webots_version
+        fail_msg: >-
+          {{ simulation_environment_webots_tarball_url | basename }} unpacked
+          "{{ simulation_environment_webots_unpacked_version.content | b64decode | trim }}",
+          not {{ simulation_environment_webots_version }}.
+
+    - name: Mark the versioned directory as completely unpacked
+      ansible.builtin.copy:
+        content: "{{ simulation_environment_webots_tarball_sha256 }}\n"
+        dest: "{{ simulation_environment_webots_install_dir }}/.nm-webots-sha256"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Remove the downloaded tarball
+      ansible.builtin.file:
+        path: "{{ simulation_environment_webots_install_root }}/{{ simulation_environment_webots_tarball_url | basename }}"
+        state: absent
+
+- name: Point the stable Webots path at the pinned build
+  ansible.builtin.file:
+    src: "{{ simulation_environment_webots_install_dir }}"
+    dest: "{{ simulation_environment_webots_install_root }}/current"
+    state: link
+    force: true
+    owner: root
+    group: root
+  register: simulation_environment_webots_current_link
+  when: simulation_environment_webots_install_method == 'tarball'
+  notify: Reload systemd and restart the shared Webots world
+
+# Every method: the engine at WEBOTS_HOME must be the configured release.
+- name: Note an engine change that check mode only previews
+  ansible.builtin.set_fact:
+    simulation_environment_webots_engine_switch_pending: >-
+      {{ ansible_check_mode and (
+           (simulation_environment_webots_current_link is changed)
+           or (simulation_environment_webots_deb_install is changed)
+           or (simulation_environment_webots_apt_install is changed)) }}
+
+- name: Report the engine change check mode cannot verify
+  ansible.builtin.debug:
+    msg: >-
+      Check mode: Webots would change to {{ simulation_environment_webots_version }}
+      ({{ simulation_environment_webots_install_method }}) at
+      {{ simulation_environment_webots_home_dir }}; the installed-release checks
+      run on the real deployment.
+  when: simulation_environment_webots_engine_switch_pending | bool
+
+- name: Ensure the Webots installation is available at the configured path
+  ansible.builtin.stat:
+    path: "{{ simulation_environment_webots_home_dir }}/webots"
+  register: simulation_environment_webots_binary_stat
+  when: not (simulation_environment_webots_engine_switch_pending | bool)
+
+- name: Assert that the Webots installation has the expected executable
+  ansible.builtin.assert:
+    that:
+      - simulation_environment_webots_binary_stat.stat.executable | default(false)
+    fail_msg: "Webots was installed, but {{ simulation_environment_webots_home_dir }}/webots is not executable. Set simulation_environment_webots_home_dir to the install path."
+  when: not (simulation_environment_webots_engine_switch_pending | bool)
+
+- name: Read the installed Webots release
+  ansible.builtin.slurp:
+    src: "{{ simulation_environment_webots_home_dir }}/resources/version.txt"
+  register: simulation_environment_webots_installed_version
+  when: not (simulation_environment_webots_engine_switch_pending | bool)
+
+- name: Require the installed Webots release to match the configured release
+  ansible.builtin.assert:
+    that:
+      - (simulation_environment_webots_installed_version.content | b64decode | trim | split | first)
+        == simulation_environment_webots_version
+    fail_msg: >-
+      {{ simulation_environment_webots_home_dir }} runs
+      "{{ simulation_environment_webots_installed_version.content | b64decode | trim }}",
+      but the world content and simulation_environment_webots_version are
+      {{ simulation_environment_webots_version }}. Controllers built for one
+      release cannot talk to another (cyberbotics/webots#7080).
+  when: not (simulation_environment_webots_engine_switch_pending | bool)
+
+- name: Name the exact Webots build the controllers are compiled against
+  ansible.builtin.set_fact:
+    simulation_environment_webots_engine_id: >-
+      {{ [simulation_environment_webots_install_method,
+          simulation_environment_webots_version,
+          {'tarball': simulation_environment_webots_tarball_sha256,
+           'deb': simulation_environment_webots_deb_sha256}.get(simulation_environment_webots_install_method, 'unpinned'),
+          simulation_environment_webots_home_dir] | join(' ') }}

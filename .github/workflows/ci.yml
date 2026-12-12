@@ -152,3 +152,8 @@ jobs:
           for playbook in playbooks/*.yml; do
             ansible-playbook --syntax-check -i inventory/hosts.ini "$playbook"
           done
+      - name: Webots engine install pins and checks
+        working-directory: ansible
+        env:
+          ANSIBLE_CONFIG: ./ansible.cfg
+        run: ansible-playbook -i localhost, -c local tests/webots_install_vars.yml
