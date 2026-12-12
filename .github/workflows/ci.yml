@@ -114,10 +114,23 @@ jobs:
           plugin="$(find "$RUNNER_TEMP/webots" -name libqxcb.so -print -quit)"
           missing="$(LD_LIBRARY_PATH="$RUNNER_TEMP/webots/lib/webots" ldd "$plugin" | grep 'not found' || true)"
           if [ -n "$missing" ]; then echo "$plugin is missing:"; echo "$missing"; exit 1; fi
+      - name: Generate the distributed-physics worker worlds
+        # The worlds every physics worker loads: the shared world with
+        # importable robot PROTOs and the agent's supervisor node, at the 8 ms
+        # step and at the 16 ms step a NAO-only worker may use.
+        run: |
+          mkdir -p "$RUNNER_TEMP/dphys"
+          python3 scripts/dphys/make_worker_world.py --base webots_world/worlds/shared_fleet_neuroworld.wbt \
+            --out "$RUNNER_TEMP/dphys/dphys_w8e.wbt" --ecology --basic-step 8
+          python3 scripts/dphys/make_worker_world.py --base webots_world/worlds/shared_fleet_neuroworld.wbt \
+            --out "$RUNNER_TEMP/dphys/dphys_w16e.wbt" --ecology --basic-step 16
+          python3 scripts/webots_content_upgrade.py --check "$RUNNER_TEMP"/dphys/*.wbt
       - name: Every world loads without warnings
         run: |
           python3 scripts/qa/check_worlds_load.py --webots "$RUNNER_TEMP/webots/webots" \
-            --known-warnings scripts/qa/world_load_known_warnings.txt webots_world/worlds/*.wbt
+            --known-warnings scripts/qa/world_load_known_warnings.txt webots_world/worlds/*.wbt \
+            "$RUNNER_TEMP"/dphys/*.wbt scripts/dphys/aarch64/test/worlds/*.wbt \
+            scripts/dphys/ghost_repro/worlds/*.wbt scripts/dphys/calibration/worlds/*.wbt
 
   content-and-config:
     name: World, config and Ansible checks
@@ -137,11 +150,19 @@ jobs:
       - name: Worlds and PROTOs are R2027a content
         run: |
           python scripts/webots_content_upgrade.py --check webots_world/worlds/*.wbt \
-            webots_world/worlds/.*.wbproj webots_world/protos/*.proto
+            webots_world/worlds/.*.wbproj webots_world/protos/*.proto \
+            scripts/dphys/aarch64/test/worlds/*.wbt scripts/dphys/ghost_repro/worlds/*.wbt \
+            scripts/dphys/calibration/worlds/*.wbt
       - name: Habitat PROTOs match the content generator
         run: python scripts/sim_content.py --check --webots-only
       - name: Python scripts compile
-        run: python -m py_compile scripts/*.py scripts/qa/*.py webots_service/*.py ansible/roles/webots_shared_world/files/*.py
+        run: |
+          python -m py_compile scripts/*.py scripts/qa/*.py webots_service/*.py \
+            ansible/roles/webots_shared_world/files/*.py scripts/dphys/*.py scripts/dphys/tests/*.py \
+            scripts/dphys/ghost_repro/controllers/*/*.py scripts/dphys/calibration/controllers/*/*.py \
+            webots_world/controllers/nm_dphys_worker/*.py webots_world/controllers/nm_dphys_load/*.py
+      - name: Distributed-physics balancer and coordinator tests
+        run: python -m unittest discover -s scripts/dphys/tests -v
       - name: Shared-world keepalive tests
         run: python scripts/qa/test_webots_world_keepalive.py
       - name: Ansible playbook syntax
