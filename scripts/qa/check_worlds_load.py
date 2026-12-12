@@ -9,12 +9,14 @@ Each world is copied into a scratch project together with the repository's
 PROTOs, so nothing in the checkout changes. Every robot controller in the
 copy is set to "<none>": the check covers parsing, PROTO expansion and node
 validation, not controllers that need the AARNN cluster. A small supervisor
-added to the copy steps the world once and quits Webots. The world counts as
-loaded only when that supervisor ran.
+added to the copy steps the world once, writes a report and quits Webots. The
+world counts as loaded only when that report says the world stepped. The
+report also counts the nodes Webots kept inside each NmHabitat* instance.
 
 --known-warnings names a file of accepted warnings, one per line as
-"<world file name><TAB><regular expression>". Each entry carries its reason
-in the file, and the check prints how many lines each world had accepted.
+"<world file name or glob><TAB><regular expression>". Each entry carries its
+reason in the file. The check prints how many lines each world had accepted,
+and lists entries that matched nothing so stale ones can be removed.
 
 Usage:
   python scripts/qa/check_worlds_load.py --webots "$WEBOTS_HOME/webots" \
@@ -24,6 +26,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import fnmatch
+import json
 import os
 import re
 import shutil
@@ -35,25 +39,43 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 WEBOTS_WORLD = ROOT / "webots_world"
 CHECKER = "nm_ci_load_check"
-LOADED = f"{CHECKER}: world stepped"
+REPORT = "load-report.json"
 CONTROLLER_FIELD = re.compile(r'\bcontroller(\s+)"[^"]*"')
 # Lines Webots writes for problems found while loading a world.
 PROBLEM = re.compile(r"^\s*(\[[^\]]*\]\s*)?(WARNING|ERROR)\b")
 
-CHECKER_SOURCE = f'''\
+# Controller output can be lost when Webots quits, so the checker reports
+# through a file named by its controller argument.
+CHECKER_SOURCE = '''\
+import json
+import sys
+
 from controller import Supervisor
 
 supervisor = Supervisor()
-if supervisor.step(int(supervisor.getBasicTimeStep())) != -1:
-    print("{LOADED}", flush=True)
+report = {"stepped": supervisor.step(int(supervisor.getBasicTimeStep())) != -1, "habitats": {}}
+children = supervisor.getRoot().getField("children")
+for index in range(children.getCount()):
+    node = children.getMFNode(index)
+    if node.getTypeName().startswith("NmHabitat"):
+        try:
+            kept = node.getBaseNodeField("children").getCount()
+        except Exception as error:  # noqa: BLE001 - reported, not fatal
+            kept = f"unreadable: {error}"
+        report["habitats"][node.getTypeName()] = kept
+with open(sys.argv[1], "w", encoding="utf-8") as out:
+    json.dump(report, out)
 supervisor.simulationQuit(0)
 '''
 
-CHECKER_NODE = f'''
+
+def checker_node(report: Path) -> str:
+    return f'''
 Robot {{
   name "{CHECKER}"
   supervisor TRUE
   controller "{CHECKER}"
+  controllerArgs [ "{report}" ]
 }}
 '''
 
@@ -66,7 +88,7 @@ def stage(world: Path, scratch: Path) -> Path:
     text = world.read_text(encoding="utf-8")
     text = CONTROLLER_FIELD.sub(lambda m: f'controller{m.group(1)}"<none>"', text)
     staged = project / "worlds" / world.name
-    staged.write_text(text.rstrip("\n") + "\n" + CHECKER_NODE, encoding="utf-8")
+    staged.write_text(text.rstrip("\n") + "\n" + checker_node(project / REPORT), encoding="utf-8")
     controller = project / "controllers" / CHECKER
     controller.mkdir(parents=True)
     (controller / f"{CHECKER}.py").write_text(CHECKER_SOURCE, encoding="utf-8")
@@ -77,6 +99,7 @@ def stage(world: Path, scratch: Path) -> Path:
 
 
 def known_warnings(path: Path | None) -> list[tuple[str, re.Pattern[str]]]:
+    """Accepted (world glob, pattern) pairs from a known-warnings file."""
     if path is None:
         return []
     entries = []
@@ -90,8 +113,16 @@ def known_warnings(path: Path | None) -> list[tuple[str, re.Pattern[str]]]:
     return entries
 
 
-def check(webots: str, world: Path, scratch: Path, timeout: float) -> list[str]:
+def decoded(data: str | bytes | None) -> str:
+    if isinstance(data, bytes):
+        return data.decode(errors="replace")
+    return data or ""
+
+
+def check(webots: str, world: Path, scratch: Path, timeout: float) -> tuple[list[str], dict]:
+    """Problem lines and the checker's report for one world."""
     staged = stage(world, scratch)
+    report_path = staged.parent.parent / REPORT
     command = [
         webots,
         "--batch",
@@ -109,18 +140,21 @@ def check(webots: str, world: Path, scratch: Path, timeout: float) -> list[str]:
             command, capture_output=True, text=True, timeout=timeout, check=False
         )
     except subprocess.TimeoutExpired as error:
-        output = (error.stdout or "") + (error.stderr or "")
-        if isinstance(output, bytes):
-            output = output.decode(errors="replace")
-        return [f"timed out after {timeout:.0f} s"] + output.splitlines()[-20:]
+        output = decoded(error.stdout) + decoded(error.stderr)
+        return [f"timed out after {timeout:.0f} s"] + output.splitlines()[-30:], {}
     output = result.stdout + result.stderr
-    problems = [line for line in output.splitlines() if PROBLEM.match(line)]
-    if LOADED not in output:
-        problems.append(f"the load check supervisor never stepped (exit {result.returncode})")
-        problems.extend(output.splitlines()[-20:])
+    # Webots repeats some console lines; report each once.
+    problems = list(dict.fromkeys(line for line in output.splitlines() if PROBLEM.match(line)))
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        report = {}
+    if not report.get("stepped"):
+        problems.append(f"the load check supervisor did not step the world (exit {result.returncode})")
+        problems.extend(output.splitlines()[-30:])
     elif result.returncode != 0:
         problems.append(f"webots exited with {result.returncode}")
-    return problems
+    return problems, report
 
 
 def main() -> int:
@@ -131,15 +165,25 @@ def main() -> int:
     parser.add_argument("--known-warnings", type=Path, help="accepted warnings file")
     args = parser.parse_args()
     accepted = known_warnings(args.known_warnings)
+    used: set[tuple[str, re.Pattern[str]]] = set()
 
     failed = 0
     with tempfile.TemporaryDirectory(prefix="nm-world-load-") as scratch:
         for world in args.worlds:
-            problems = check(args.webots, world.resolve(), Path(scratch), args.timeout)
-            rules = [pattern for name, pattern in accepted if name == world.name]
-            known = [line for line in problems if any(rule.search(line) for rule in rules)]
+            problems, report = check(args.webots, world.resolve(), Path(scratch), args.timeout)
+            rules = [(name, pattern) for name, pattern in accepted if fnmatch.fnmatch(world.name, name)]
+            known = []
+            for line in problems:
+                for rule in rules:
+                    if rule[1].search(line):
+                        known.append(line)
+                        used.add(rule)
+                        break
             problems = [line for line in problems if line not in known]
             note = f" ({len(known)} known warnings accepted)" if known else ""
+            if report.get("habitats"):
+                kept = ", ".join(f"{name} keeps {count}" for name, count in report["habitats"].items())
+                note += f"; habitat children: {kept}"
             if problems:
                 failed += 1
                 print(f"FAIL {world}{note}")
@@ -147,6 +191,9 @@ def main() -> int:
                     print(f"  {line}")
             else:
                 print(f"ok   {world}{note}")
+    for name, pattern in accepted:
+        if (name, pattern) not in used:
+            print(f"note: known warning not seen, consider removing it: {name}\t{pattern.pattern}")
     if failed:
         print(f"{failed} of {len(args.worlds)} worlds did not load cleanly", file=sys.stderr)
         return 1
