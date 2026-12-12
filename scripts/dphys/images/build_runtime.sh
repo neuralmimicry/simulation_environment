@@ -6,8 +6,10 @@
 # from a neuralmimicry Webots fork tarball. Nothing is pushed.
 #
 # usage: build_runtime.sh [options] TARBALL
-#   --target runtime|devel   image target (default runtime; devel adds the
-#                            C++ toolchain for building controllers)
+#   --target runtime|devel|tools
+#                            image target (default runtime; devel adds the
+#                            C++ toolchain for building controllers, tools
+#                            the websockets library for the merger)
 #   --build NAME             fork build name (default r2027a-acoustics-1)
 #   --repo REPO              image repository (default localhost/webots-nm-runtime)
 #   --base IMAGE             Ubuntu base (default docker.io/library/ubuntu:24.04;
@@ -16,8 +18,9 @@
 #                            podman load on another host of the same arch)
 #   --commit SHA             fork commit recorded in the image label
 #
-# Tag: REPO:BUILD-ARCH (runtime) or REPO:BUILD-ARCH-devel, ARCH being amd64
-# or arm64, e.g. localhost/webots-nm-runtime:r2027a-acoustics-1-arm64.
+# Tag: REPO:BUILD-ARCH (runtime) or REPO:BUILD-ARCH-TARGET (devel, tools),
+# ARCH being amd64 or arm64, e.g.
+# localhost/webots-nm-runtime:r2027a-acoustics-1-arm64.
 # The tarball must sit next to TARBALL.sha256, which is checked first. Builds
 # are native: the tarball's architecture must be this machine's (no qemu).
 # Run it at low priority on shared hosts, for example
@@ -36,10 +39,10 @@ while [ $# -gt 1 ]; do
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
-[ $# -eq 1 ] || { sed -n '5,25p' "$0" >&2; exit 2; }
+[ $# -eq 1 ] || { sed -n '5,28p' "$0" >&2; exit 2; }
 tarball=$(realpath "$1")
 here="$(cd "$(dirname "$0")" && pwd)"
-case "$target" in runtime|devel) ;; *) echo "target must be runtime or devel" >&2; exit 2 ;; esac
+case "$target" in runtime|devel|tools) ;; *) echo "target must be runtime, devel or tools" >&2; exit 2 ;; esac
 name=$(basename "$tarball")
 case "$name" in
   *-x86_64*.tar.xz) arch=amd64 machine=x86_64 ;;
@@ -57,7 +60,7 @@ esac
 (cd "$(dirname "$tarball")" && sha256sum -c --status "$name.sha256") \
   || { echo "checksum mismatch for $name" >&2; exit 1; }
 tag="$repo:$build-$arch"
-[ "$target" = runtime ] || tag="$tag-devel"
+[ "$target" = runtime ] || tag="$tag-$target"
 ctx=$(mktemp -d "${TMPDIR:-/tmp}/webots-nm-runtime-ctx.XXXXXX")
 trap 'rm -rf "$ctx"' EXIT
 # The context holds only the tarball: hard link it when possible.
