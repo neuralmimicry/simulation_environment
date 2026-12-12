@@ -1,0 +1,78 @@
+#VRML_SIM R2027a utf8
+
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/objects/floors/protos/RectangleArena.proto"
+IMPORTABLE EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/robots/softbank/nao/protos/Nao.proto"
+
+WorldInfo {
+  info [
+    "dphys ghost-removal repro: runtime-imported ghost Solids and robot replicas are removed"
+    "while field sets queued by this supervisor and another one still name them,"
+    "while a dynamic ball rests against them and a distance sensor ray hits them."
+    "Stock R2025a segfaulted on the step after such a removal; see scripts/dphys/ghost_repro/run_repro.sh."
+  ]
+  basicTimeStep 8
+}
+Viewpoint {
+  orientation -0.2 0.1 0.97 2.4
+  position 3 -3 2.2
+}
+Background {
+  skyColor [ 0.4 0.6 0.8 ]
+}
+DirectionalLight {
+  direction -0.5 0.5 -1
+}
+RectangleArena {
+  floorSize 8 8
+}
+# Dynamic bodies the ghosts are imported against: each ghost capsule stands
+# touching one ball, so ODE holds contact joints on the ghost's geometry when
+# it is removed.
+DEF NM_REPRO_BALL_0 Solid {
+  translation 0.8 0 0.1
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.8 0.2 0.2 roughness 0.8 metalness 0 }
+      geometry DEF NM_REPRO_BALL_GEOMETRY Sphere { radius 0.1 }
+    }
+  ]
+  name "nm_repro_ball_0"
+  boundingObject USE NM_REPRO_BALL_GEOMETRY
+  physics Physics { density -1 mass 0.2 }
+}
+DEF NM_REPRO_BALL_1 Solid {
+  translation 0.8 0.6 0.1
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.2 0.2 0.8 roughness 0.8 metalness 0 }
+      geometry USE NM_REPRO_BALL_GEOMETRY
+    }
+  ]
+  name "nm_repro_ball_1"
+  boundingObject USE NM_REPRO_BALL_GEOMETRY
+  physics Physics { density -1 mass 0.2 }
+}
+# The remover is the dphys worker agent's stand-in: it imports, moves and
+# removes the ghosts and replicas. Its distance sensor looks along +x through
+# the ghost spots, as a NAO's sonar looks at a ghost of the other NAO.
+Robot {
+  translation 0 0 0.1
+  children [
+    DistanceSensor {
+      name "nm_repro_ray"
+      lookupTable [ 0 0 0, 3 3000 0 ]
+      numberOfRays 3
+      aperture 0.6
+    }
+  ]
+  name "nm_ghost_remover"
+  controller "nm_ghost_remover"
+  supervisor TRUE
+}
+# A second supervisor that keeps setting fields on every ghost it has seen,
+# as the ecology supervisor holds node handles of bodies the agent removes.
+Robot {
+  name "nm_ghost_setter"
+  controller "nm_ghost_setter"
+  supervisor TRUE
+}

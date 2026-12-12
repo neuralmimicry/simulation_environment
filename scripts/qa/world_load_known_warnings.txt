@@ -17,3 +17,9 @@
 shared_fleet_neuroworld.wbt	The mass ratio between the heaviest solid .* and the lightest solid .* is huge
 shared_fleet_neuroworld.wbt	: heaviest solid$
 shared_fleet_neuroworld.wbt	: lightest solid$
+#
+# The distributed-physics worker worlds are the shared world with importable
+# robot PROTOs and an extra supervisor node, so they hold the same masses.
+dphys_*.wbt	The mass ratio between the heaviest solid .* and the lightest solid .* is huge
+dphys_*.wbt	: heaviest solid$
+dphys_*.wbt	: lightest solid$

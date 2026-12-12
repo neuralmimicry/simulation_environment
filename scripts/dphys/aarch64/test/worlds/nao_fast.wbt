@@ -1,0 +1,35 @@
+#VRML_SIM R2027a utf8
+
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/objects/floors/protos/RectangleArena.proto"
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/robots/softbank/nao/protos/Nao.proto"
+
+WorldInfo {
+  info [ "Webots aarch64 smoke test: one NAO standing on a RectangleArena" ]
+  basicTimeStep 8
+}
+Viewpoint {
+  orientation -0.17 0.12 0.98 2.3
+  position 1.8 -1.8 1.2
+}
+Background {
+  skyColor [ 0.4 0.6 0.8 ]
+}
+DirectionalLight {
+  direction -0.5 0.5 -1
+}
+RectangleArena {
+  floorSize 4 4
+}
+DEF NAO Nao {
+  translation 0 0 0.334
+  controller "<none>"
+  window "<none>"
+}
+Robot {
+  name "timer"
+  controller "timer"
+  controllerArgs [
+    "60"
+  ]
+  supervisor TRUE
+}

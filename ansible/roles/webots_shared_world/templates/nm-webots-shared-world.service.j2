@@ -16,12 +16,27 @@ Environment=NM_WEBOTS_FLEET_CONFIG={{ simulation_environment_webots_fleet_config
 Environment=NM_WEBOTS_CAPABILITIES_FILE={{ simulation_environment_webots_capabilities_file }}
 Environment=NM_WEBOTS_PLAY_AREA_FILE={{ simulation_environment_webots_play_area_file }}
 Environment=NM_WEBOTS_RUNTIME_WORLD_FILE={{ simulation_environment_webots_state_world }}
-# A bound Hexapod slot assigns one event-on and one event-off input to its
-# camera, so sample a single retina cell instead of DeviceMapper's 160x120
-# default. Other robots do not have this camera; the shared SNN's NAO encodes
-# its own three-strip retina from CameraTop without DeviceMapper.
+# DeviceMapper samples every robot camera as an on/off event retina, 160x120
+# by default. Each bound profile's input count assumes a smaller retina:
+# - a Hexapod has one event-on and one event-off input on its head camera (1x1);
+# - each Drosophila (BANC and FAFB) compound eye is 12x8, giving 418 inputs;
+# - each zebrafish eye is a single cell, giving 32 inputs.
+# A mismatch disables the robot's binding at startup. The NAOs encode their own
+# three-strip retina from CameraTop without DeviceMapper.
 Environment=NM_CAMERA_RETINA_WIDTH_HEX_S_26_HEAD_CAMERA=1
 Environment=NM_CAMERA_RETINA_HEIGHT_HEX_S_26_HEAD_CAMERA=1
+Environment=NM_DROS_CAMERA_RETINA_WIDTH=12
+Environment=NM_DROS_CAMERA_RETINA_HEIGHT=8
+Environment=NM_CAMERA_RETINA_WIDTH_ZEBRAFISH_S_16_EYE_LEFT=1
+Environment=NM_CAMERA_RETINA_HEIGHT_ZEBRAFISH_S_16_EYE_LEFT=1
+Environment=NM_CAMERA_RETINA_WIDTH_ZEBRAFISH_S_18_EYE_RIGHT=1
+Environment=NM_CAMERA_RETINA_HEIGHT_ZEBRAFISH_S_18_EYE_RIGHT=1
+# Each camera sample renders the whole shared scene, and the world waits for
+# it. DeviceMapper would sample the fly and fish eyes at the 8 ms physics
+# step (125 renders a second per eye); sample them every 64 ms instead, the
+# rate of the NAO's CameraTop. Measured locally with the full fleet, this
+# alone made the world about 5x faster.
+Environment=NM_WEBOTS_CAMERA_PERIOD_MS={{ simulation_environment_webots_camera_period_ms | int }}
 EnvironmentFile=-/etc/default/nm-webots-shared-world
 Environment=__GLX_VENDOR_LIBRARY_NAME={{ simulation_environment_webots_open_gl_vendor }}
 ExecStart={{ simulation_environment_webots_runtime_script }}

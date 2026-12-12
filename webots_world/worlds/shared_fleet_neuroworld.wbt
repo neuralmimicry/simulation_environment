@@ -5,6 +5,7 @@ EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/project
 EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/objects/floors/protos/RectangleArena.proto"
 EXTERNPROTO "../protos/CelegansRobot.proto"
 EXTERNPROTO "../protos/DrosophilaBancRobot.proto"
+EXTERNPROTO "../protos/DrosophilaFafbRobot.proto"
 EXTERNPROTO "../protos/HexapodRobot.proto"
 EXTERNPROTO "../protos/ZebrafishRobot.proto"
 EXTERNPROTO "../protos/NmHabitatOrchard.proto"
@@ -209,9 +210,14 @@ PointLight { location 1.47825 1.47825 0.40500 color 1 0.86 0.52 intensity 0.64 r
 
 # The shared micro-habitat sits inside a connected outdoor ecology. These
 # generated NeuralMimicry habitats are the canonical terrain and flora assets.
+# The ground's top lies 2 mm below the habitat floors (z = 0), so every land
+# body can cross from one habitat to another: a worm or a walking fly steps
+# over the lip and a NAO does not stub its toes. The 2 mm keeps the two faces
+# from flickering in the viewer. It was 6 cm lower before the fleet could
+# roam, which made each habitat an island.
 Solid {
   name "nm_shared_ecology_ground"
-  translation 0 0 -0.16
+  translation 0 0 -0.102
   children [
     Shape {
       appearance PBRAppearance { baseColor 0.20 0.29 0.17 roughness 0.96 }
@@ -486,15 +492,17 @@ HexapodRobot { translation 0.62 -1.75 0.190 rotation 0 0 1 3.14159 name "AARNN_N
 # with head microphones, ear speakers and head/hand touch pads) in its play area
 # in the room habitat. Its network keeps the 32-sense / 16-command contract, so
 # the NAO+ devices stay unconnected until the owner approves an expansion.
-# customData holds its home pad and the region outside which it is returned
-# home; snapshots keep this field. A fall inside that region is righted where
-# the NAO lies, so neither NAO is put back on a pad the other may stand on.
+# customData holds its home pad and the world's ground bounds; snapshots keep
+# this field. A fall is righted where the NAO lies, so it may roam the whole
+# world; only a body that leaves the ground or drops through it returns to the
+# pad, and neither NAO is put back on a pad the other may stand on. The pen has
+# openings to the north and east.
 NaoPlus {
   translation 0.35 -5.62 0.334
   rotation 0 0 1 3.14159
   name "AARNN_NETWORK_SHARED_SNN"
   controller "nm_api_robot_controller"
-  customData "{\"nm_home\":{\"translation\":[0.35,-5.62,0.334],\"yaw\":3.14159,\"bounds\":[-2.2,1.0,-7.05,-4.2]}}"
+  customData "{\"nm_home\":{\"translation\":[0.35,-5.62,0.334],\"yaw\":3.14159,\"bounds\":[-9.8,9.8,-8.8,8.8]}}"
   supervisor TRUE
   cameraWidth 80
   cameraHeight 60
@@ -503,17 +511,18 @@ NaoPlus {
 # nao_plus_body.network.json: a neuron for every device channel, hearing and
 # voice included), shares the play area. It starts about 2 m west of the shared
 # SNN's NAO and faces it, inside both NAOs' sonar, camera and hearing range, so
-# the two can meet, push, hear and sense each other. Same reset region.
+# the two can meet, push, hear and sense each other. Same ground bounds.
 NaoPlus {
   translation -1.65 -5.3 0.334
   rotation 0 0 1 0
   name "AARNN_NETWORK_NAO_0"
   controller "nm_api_robot_controller"
-  customData "{\"nm_home\":{\"translation\":[-1.65,-5.3,0.334],\"yaw\":0,\"bounds\":[-2.2,1.0,-7.05,-4.2]}}"
+  customData "{\"nm_home\":{\"translation\":[-1.65,-5.3,0.334],\"yaw\":0,\"bounds\":[-9.8,9.8,-8.8,8.8]}}"
   supervisor TRUE
   cameraWidth 80
   cameraHeight 60
 }
 DrosophilaBancRobot { translation -5.100000 0 0.028 rotation 1 0 0 1.5708 name "AARNN_SLOT_06" controller "nm_api_robot_controller" }
+DrosophilaFafbRobot { translation -4.600000 -0.400000 0.028 rotation 1 0 0 1.5708 name "AARNN_SLOT_09" controller "nm_api_robot_controller" }
 ZebrafishRobot { translation 5.100000 0 0.140 rotation 0 0 1 0 name "AARNN_SLOT_07" controller "nm_api_robot_controller" }
 CelegansRobot { translation 4.600000 -3.200000 0.032 rotation 0 0 1 0 name "AARNN_SLOT_08" controller "nm_api_robot_controller" }

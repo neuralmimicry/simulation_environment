@@ -3,11 +3,12 @@
 # SPDX-License-Identifier: MIT
 #
 # Licensed under the MIT License. See LICENSE in the project root.
-"""Static consistency checks for the shared world's NAOs and play area.
+"""Static consistency checks for the shared world's robots, NAOs and play area.
 
 Needs no simulator. Verifies that the world file, robot_capabilities.json, the
 site bindings and peripheral grants, the controller's channel tables, the
-play-area configuration and the rendered fleet.json template all agree.
+play-area configuration, the paths between habitats and the rendered
+fleet.json template all agree.
 """
 
 from __future__ import annotations
@@ -36,6 +37,16 @@ NAO_SLOTS = (SLOT, NAO_0_SLOT)
 # 32 senses / 16 descending commands, and nao_0's own Nao.proto device labels.
 NAO_CONTRACTS = {SLOT: "v1", NAO_0_SLOT: "labels"}
 LABELS_DIR = ROOT / "webots_world/configs"
+PEN = ROOT / "webots_world/protos/NmNaoPlayArea.proto"
+# Robot node type and network contract (inputs, outputs) for each profile. The
+# NAOs' contracts are checked per slot in check_nao.
+PROFILE_NODES = {"nao": "NaoPlus", "celegans": "CelegansRobot", "hexapod": "HexapodRobot",
+                 "drosophila_banc": "DrosophilaBancRobot",
+                 "drosophila_fafb": "DrosophilaFafbRobot", "zebrafish": "ZebrafishRobot"}
+PROFILE_IO = {"celegans": (24, 96), "drosophila_banc": (418, 48),
+              "drosophila_fafb": (418, 48), "zebrafish": (32, 32)}
+# A NAO is about 0.31 m across the shoulders; openings leave it room to turn.
+MIN_OPENING_M = 0.6
 # Webots Nao.proto (degreeOfFreedom 25; R2027a, unchanged since R2025a): the
 # channel names of every physical sensor and actuator of the simulated NAO (104
 # devices enumerated in Webots; GPS and the radio emitter/receiver have no NAO
@@ -99,6 +110,38 @@ def def_translation(text: str, def_name: str) -> list[float] | None:
     return [float(v) for v in match.groups()] if match else None
 
 
+def node_type(text: str, name: str) -> str | None:
+    """Return the type of the top-level node whose name field is `name`."""
+    match = re.search(rf'name "{name}"', text)
+    if not match:
+        return None
+    heads = list(re.finditer(r"^(?:DEF \S+ )?(\w+) \{", text[:match.start()], re.M))
+    return heads[-1].group(1) if heads else None
+
+
+def openings(walls: list[tuple[float, float]], low: float, high: float) -> list[float]:
+    """Widths of the gaps left along [low, high] by wall segments (start, end)."""
+    gaps, edge = [], low
+    for start, end in sorted(walls):
+        if start > edge:
+            gaps.append(start - edge)
+        edge = max(edge, end)
+    if high > edge:
+        gaps.append(high - edge)
+    return gaps
+
+
+def pen_openings(proto: str) -> dict[str, list[float]]:
+    """Gaps in the play-area pen's collision walls, keyed by side."""
+    bounding = proto[proto.index("boundingObject Group"):]
+    boxes = [tuple(float(v) for v in match.groups()) for match in re.finditer(
+        r"Pose \{ translation (\S+) (\S+) \S+ children \[ Box \{ size (\S+) (\S+) \S+ \} \]",
+        bounding)]
+    north = [(x - sx / 2, x + sx / 2) for x, y, sx, sy in boxes if abs(y - 1.3) < 1e-6]
+    east = [(y - sy / 2, y + sy / 2) for x, y, sx, sy in boxes if abs(x - 1.475) < 1e-6]
+    return {"north": openings(north, -1.475, 1.475), "east": openings(east, -1.3, 1.3)}
+
+
 def naoplus_devices() -> dict[str, list[str]]:
     """The devices NaoPlus.proto adds to the Webots NAO, by node type."""
     text = NAOPLUS_PROTO.read_text()
@@ -136,10 +179,12 @@ def check_nao(world: str, slot: str, play: dict, binding: dict, senses: list[str
         position = [float(v) for v in re.search(r"translation (\S+) (\S+) (\S+)", nao).groups()]
         check(home.get("translation") == position, f"{slot} customData home must equal its translation")
         bounds = home.get("bounds", [])
+        # The bounds are a fall-off-the-world guard, not a fence: they must reach
+        # the edges of the shared ground so the NAO can walk to every land habitat.
+        check(len(bounds) == 4 and bounds[0] <= -9.5 and bounds[1] >= 9.5
+              and bounds[2] <= -8.5 and bounds[3] >= 8.5,
+              f"{slot} reset bounds must span the shared ground, not fence the play area")
         interior = play["interior"]
-        check(len(bounds) == 4 and bounds[0] < interior["min_x"] and bounds[1] > interior["max_x"]
-              and bounds[2] < interior["min_y"] and bounds[3] > interior["max_y"],
-              f"{slot} reset bounds must enclose the play-area interior")
         check(interior["min_x"] < position[0] < interior["max_x"]
               and interior["min_y"] < position[1] < interior["max_y"],
               f"{slot} home pad must be inside the play area")
@@ -245,17 +290,47 @@ def main() -> int:
     check(capabilities["slots"].get("AARNN_NETWORK_HEXAPOD_01") == "hexapod",
           "the separate hexapod slot must stay a hexapod")
 
-    # Every bound slot: a capability profile, its own network and exactly one
-    # peripheral input grant for the webots principal.
+    # Every bound slot: one robot of the right body, a capability profile, the
+    # network's I/O contract, its own network and exactly one peripheral input
+    # grant for the webots principal.
+    check(len(capabilities["slots"]) == len(set(capabilities["slots"])), "duplicate capability slots")
     for slot, binding in bound.items():
-        check(capabilities["slots"].get(slot) == binding.get("robot_profile"),
-              f"{slot} binding robot_profile differs from robot_capabilities")
+        profile = capabilities["slots"].get(slot)
+        check(profile is not None, f"bound slot {slot} lacks a robot_capabilities entry")
+        check(world.count(f'name "{slot}"') == 1, f"world must contain exactly one {slot}")
+        check(node_type(world, slot) == PROFILE_NODES.get(profile),
+              f"{slot} is a {node_type(world, slot)}, expected {PROFILE_NODES.get(profile)}")
+        check(binding.get("robot_profile") == profile,
+              f"{slot} binding robot_profile {binding.get('robot_profile')} differs from {profile}")
+        if profile in PROFILE_IO:
+            check((binding.get("expected_sensory"), binding.get("expected_outputs"))
+                  == PROFILE_IO[profile],
+                  f"{slot} must expect {PROFILE_IO[profile][0]}/{PROFILE_IO[profile][1]} channels")
+        check(re.search(rf'name "{slot}"\s+controller "nm_api_robot_controller"', world) is not None,
+              f"{slot} must run nm_api_robot_controller")
     network_ids = [b["network_id"] for b in bound.values()]
     check(len(network_ids) == len(set(network_ids)), "each network may drive only one robot")
     grants = site.get("simulation_environment_webots_peripheral_input_grants", [])
     check(all(g.get("principal") == "webots" for g in grants), "grants must name principal webots")
     check(sorted(g.get("brain_id") for g in grants) == sorted(network_ids),
           "peripheral input grants must match the bound network IDs one for one")
+    held_back = site.get("simulation_environment_webots_held_back_slots", [])
+    check(isinstance(held_back, list) and set(held_back) <= set(bound) and SLOT not in held_back,
+          f"held-back slots {held_back} must be bound slots other than {SLOT}")
+
+    # Paths between habitats: the shared ground is flush with the habitat
+    # floors (no step to climb) and the pen has doorways a NAO fits through.
+    ground = re.search(r'name "nm_shared_ecology_ground"\n\s+translation \S+ \S+ (\S+)\n'
+                       r'(?:.*\n)*?\s+boundingObject Box \{ size \S+ \S+ (\S+) \}', world)
+    check(ground is not None, "world lacks the nm_shared_ecology_ground collision box")
+    if ground:
+        top = float(ground.group(1)) + float(ground.group(2)) / 2
+        check(-0.005 <= top <= 0.0, f"shared ground top {top:.3f} m must sit within 5 mm below z=0")
+    check(capabilities["world_regions"]["land"].get("connected") is True,
+          "robot_capabilities must declare the land region connected")
+    for side, gaps in pen_openings(PEN.read_text()).items():
+        check(any(width >= MIN_OPENING_M for width in gaps),
+              f"play-area pen {side} wall needs an opening of at least {MIN_OPENING_M} m")
 
     # Play area: every managed object exists with the configured home.
     interior = play["interior"]
@@ -339,8 +414,10 @@ def main() -> int:
                       f"{(bindings.get(slot) or {}).get('expected_sensory')} / "
                       f"{(bindings.get(slot) or {}).get('expected_outputs')} NAO+ labels")
         for slot in NAO_SLOTS)
+    held = ", ".join(held_back) or "none"
     print(f"shared world contract OK: two NAO+ bodies share the play area ({contracts}); "
-          f"bound {summary}; {len(play['objects'])} play objects match the world")
+          f"bound {summary}; held back from the scene: {held}; "
+          f"{len(play['objects'])} play objects match the world")
     # A NAO on the shared SNN's 32/16 contract has no channel for the NAO+
     # devices; they stay unconnected until the owner approves an expansion.
     plus = naoplus_devices()

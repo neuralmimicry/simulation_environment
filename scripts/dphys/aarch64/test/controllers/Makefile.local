@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+# compile both controllers against $WEBOTS_HOME (no Webots makefile machinery needed)
+WEBOTS_HOME ?= /usr/local/webots
+all: timer/timer extern_probe/extern_probe nao_wave/nao_wave
+%: %.c
+	gcc -O2 -Wall -I$(WEBOTS_HOME)/include/controller/c $< -o $@ -L$(WEBOTS_HOME)/lib/controller -lController -lm -Wl,-rpath,$(WEBOTS_HOME)/lib/controller
