@@ -11,6 +11,11 @@
 # w0), NM_DPHYS_FLEET_CONFIG (fleet.json for nm_api_robot_controller),
 # NM_DPHYS_PTRACER_LIB (debug/ptracer_any.c, built) with NM_DPHYS_GDB (a gdb)
 # for a backtrace of a hung Webots before the agent fences it.
+# Balancing: unless NM_DPHYS_STEP_RATE is set or NM_DPHYS_CALIBRATE=0, the
+# host is calibrated first (calibration/calibrate_worker.sh, cached for a
+# week in NM_DPHYS_CALIBRATION_CACHE, default $NM_DPHYS_STATE_DIR/calibration.json)
+# and the agent registers the measured step rate with the coordinator.
+# NM_DPHYS_GHOST_REMOVAL (auto, remove or park) passes through to the agent.
 set -eu
 wid=$1 wport=$2 world=$3 mode=$4
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -38,6 +43,15 @@ mkdir -p "$NM_DPHYS_CTL_DIR"
 # Hang diagnosis (test runs): let the agent's debugger attach to Webots.
 if [ -n "${NM_DPHYS_PTRACER_LIB:-}" ]; then export LD_PRELOAD="$NM_DPHYS_PTRACER_LIB${LD_PRELOAD:+:$LD_PRELOAD}"; fi
 webots_home="${WEBOTS_HOME:-/usr/local/webots}"
+if [ -z "${NM_DPHYS_STEP_RATE:-}" ] && [ "${NM_DPHYS_CALIBRATE:-1}" != 0 ]; then
+  cache="${NM_DPHYS_CALIBRATION_CACHE:-${NM_DPHYS_STATE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/nm-dphys}/calibration.json}"
+  if rate=$(WEBOTS_HOME="$webots_home" "$here/calibration/calibrate_worker.sh" "$cache"); then
+    export NM_DPHYS_STEP_RATE="$rate"
+    echo "worker $wid: calibrated step rate $rate" >&2
+  else
+    echo "worker $wid: calibration failed; the coordinator learns this worker's speed from its load" >&2
+  fi
+fi
 exec xvfb-run -a -s '-screen 0 640x480x24 +extension GLX +render -noreset' \
   "$webots_home/webots" --batch --stdout --stderr --mode="$mode" --no-rendering --minimize \
   --stream=w3d --port="$wport" "$worlds/$world"

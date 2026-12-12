@@ -1,0 +1,92 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+"""Unit tests for the worker agent's host and engine facts (dphys_runtime)."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "webots_world/controllers/nm_dphys_worker"))
+
+import dphys_runtime as rt  # noqa: E402
+
+
+class Release(unittest.TestCase):
+    def test_parse(self) -> None:
+        self.assertEqual(rt.parse_release("R2027a"), (2027, "a"))
+        self.assertEqual(rt.parse_release("R2027a revision 1"), (2027, "a"))
+        self.assertEqual(rt.parse_release("R2025a"), (2025, "a"))
+        self.assertIsNone(rt.parse_release(""))
+        self.assertIsNone(rt.parse_release(None))
+        self.assertIsNone(rt.parse_release("nightly"))
+
+    def test_removal_safe_from_r2027a(self) -> None:
+        self.assertFalse(rt.removal_safe("R2025a"))
+        self.assertFalse(rt.removal_safe("R2026b"))
+        self.assertTrue(rt.removal_safe("R2027a"))
+        self.assertTrue(rt.removal_safe("R2028b"))
+        self.assertFalse(rt.removal_safe(None))
+
+    def test_ghost_removal_modes(self) -> None:
+        self.assertTrue(rt.resolve_ghost_removal("auto", "R2027a"))
+        self.assertFalse(rt.resolve_ghost_removal("auto", "R2025a"))
+        self.assertFalse(rt.resolve_ghost_removal(None, ""))  # unknown release: park
+        self.assertTrue(rt.resolve_ghost_removal(None, "R2027a"))
+        self.assertFalse(rt.resolve_ghost_removal("park", "R2027a"))
+        self.assertTrue(rt.resolve_ghost_removal("REMOVE", "R2025a"))
+        with self.assertRaises(ValueError):
+            rt.resolve_ghost_removal("delete", "R2027a")
+
+
+    def test_webots_version_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d) / "webots"
+            (home / "resources").mkdir(parents=True)
+            (home / "resources/version.txt").write_text("R2027a\n")
+            lib = home / "lib/controller/python/controller"
+            lib.mkdir(parents=True)
+            init = lib / "__init__.py"
+            init.write_text("")
+            # Python controllers get no WEBOTS_VERSION: version.txt decides.
+            self.assertEqual(rt.webots_version({"WEBOTS_HOME": str(home)}), "R2027a")
+            self.assertEqual(rt.webots_version({}, controller_file=str(init)), "R2027a")
+            self.assertEqual(rt.webots_version({"WEBOTS_VERSION": "R2025a", "WEBOTS_HOME": str(home)}),
+                             "R2025a")
+            self.assertEqual(rt.webots_version({"WEBOTS_HOME": str(Path(d) / "none")}), "")
+            self.assertEqual(rt.webots_version({}), "")
+
+
+class Host(unittest.TestCase):
+    def test_arch(self) -> None:
+        self.assertEqual(rt.normalise_arch("x86_64"), "amd64")
+        self.assertEqual(rt.normalise_arch("aarch64"), "arm64")
+        self.assertEqual(rt.normalise_arch("riscv64"), "riscv64")
+
+    def test_cgroup_cpu(self) -> None:
+        self.assertIsNone(rt.cgroup_cpu_limit("max 100000"))
+        self.assertEqual(rt.cgroup_cpu_limit("200000 100000"), 2.0)
+        self.assertIsNone(rt.cgroup_cpu_limit("garbage"))
+        self.assertIsNone(rt.cgroup_cpu_limit(None))
+
+    def test_cpus_and_memory_from_cgroup(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "cpu.max").write_text("50000 100000\n")
+            Path(d, "memory.max").write_text(str(3 * 1024 * 1024 * 1024) + "\n")
+            Path(d, "meminfo").write_text("MemTotal:       65536000 kB\n")
+            self.assertEqual(rt.available_cpus(d), 0.5)
+            self.assertEqual(rt.available_memory_mb(d, str(Path(d, "meminfo"))), 3072)
+            Path(d, "memory.max").write_text("max\n")
+            self.assertEqual(rt.available_memory_mb(d, str(Path(d, "meminfo"))), 64000)
+
+    def test_ewma(self) -> None:
+        e = rt.Ewma(alpha=0.5)
+        self.assertEqual(e.update(10.0), 10.0)
+        self.assertEqual(e.update(20.0), 15.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

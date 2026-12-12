@@ -17,7 +17,12 @@ assigns to it. The agent:
 - hands entities over: ``release`` exports the node, including its hidden
   joint positions and body velocities, and removes it; ``adopt`` imports it;
 - shows other workers' robots as ghost avatars: static capsules with a
-  bounding object, so sonars, distance sensors and cameras still see them;
+  bounding object, so sonars, distance sensors and cameras still see them.
+  An unused ghost is removed on Webots R2027a or later and parked below the
+  floor on older releases (NM_DPHYS_GHOST_REMOVAL=auto|remove|park);
+- registers its architecture, CPUs, memory and calibrated step rate
+  (NM_DPHYS_STEP_RATE, from calibration/calibrate_worker.sh), and reports
+  the wall time its steps take, for the coordinator's load balancer;
 - applies test drives and reports robot-to-robot contacts for the trials.
 
 Protocol: JSON lines over TCP (NM_DPHYS_COORD=host:port).
@@ -36,7 +41,10 @@ import sys
 import threading
 import time
 
+import controller as webots_controller
 from controller import Supervisor
+
+import dphys_runtime
 
 sup = Supervisor()
 basic = int(sup.getBasicTimeStep())
@@ -47,6 +55,18 @@ host = socket.gethostname()
 root_children = sup.getRoot().getField("children")
 ROBOT_PREFIX = "AARNN_"
 PROP_DEFS = [d for d in os.environ.get("NM_DPHYS_PROP_DEFS", "").split(",") if d]
+WEBOTS_VERSION = dphys_runtime.webots_version(controller_file=webots_controller.__file__)
+# Ghost removal (see dphys_runtime): parked on R2025a, whose removal of a
+# runtime-imported Solid crashed the next step; removed where that is fixed.
+GHOST_REMOVAL = dphys_runtime.resolve_ghost_removal(os.environ.get("NM_DPHYS_GHOST_REMOVAL"),
+                                                    WEBOTS_VERSION)
+ARCH = dphys_runtime.normalise_arch()
+CPUS = dphys_runtime.available_cpus()
+MEM_MB = dphys_runtime.available_memory_mb()
+try:
+    STEP_RATE = float(os.environ.get("NM_DPHYS_STEP_RATE", "") or 0.0) or None
+except ValueError:
+    STEP_RATE = None
 GHOST_STYLE = {
     "nao": (0.16, 0.34, "0.9 0.5 0.1"),
     "fly": (0.02, 0.02, "0.2 0.2 0.2"),
@@ -193,7 +213,14 @@ class Link:
             # process group.
             self.send({"type": "hello", "worker": worker, "host": host, "basic_ms": basic,
                        "agent_ms": agent_step, "pid": os.getpid(), "webots_pid": os.getppid(),
-                       "pgid": os.getpgid(0), "slurm_job": os.environ.get("SLURM_JOB_ID")})
+                       "pgid": os.getpgid(0), "slurm_job": os.environ.get("SLURM_JOB_ID"),
+                       "arch": ARCH, "cores": CPUS, "mem_mb": MEM_MB, "step_rate": STEP_RATE,
+                       "webots": WEBOTS_VERSION, "ghost_removal": GHOST_REMOVAL,
+                       "world_host": world_host,
+                       # A worker that has applied an ownership before is
+                       # resuming (its coordinator restarted): it keeps its
+                       # bodies rather than restoring them from checkpoints.
+                       "own_applied": _own_applied, "t_ms": sup.getTime() * 1000.0})
             self.ever = True
             log(f"connected to coordinator {self.addr}")
         except OSError:
@@ -266,10 +293,12 @@ drives = {}
 gate_ms = float("inf")
 watch_contacts = set()
 pending_own = None
-# Scene-tree changes (imports) are applied one per simulation step, and
-# ghosts are never removed: removing a ghost Solid crashed Webots R2025a
-# (segfault on the next step) in every handoff trial. A ghost that is not
-# needed is parked out of reach below the floor and reused later. See
+# Scene-tree changes (imports, removals) are applied one per simulation step.
+# On R2025a ghosts are never removed: removing a ghost Solid crashed Webots
+# (segfault on the next step) in every handoff trial. There a ghost that is
+# not needed is parked out of reach below the floor and reused later. R2027a
+# fixed the crash (upstream #7080, #7023; scripts/dphys/ghost_repro), so
+# there an unused ghost is removed (GHOST_REMOVAL). See
 # docs/distributed-physics.md.
 ops = collections.deque()
 after_step = []
@@ -439,26 +468,56 @@ def set_ghost(name, kind, pos):
         )
         node = root_children.getMFNode(-1)
         ghosts[name] = node
-    parked.discard(name)
-    node.getField("translation").setSFVec3f([float(pos[0]), float(pos[1]), float(pos[2])])
+    move_ghost(name, node, pos)
 
 
 PARK_Z = -100.0
+# Agent steps taken, and the step in which each ghost's fields were last set:
+# a ghost is removed only in a later step than any field set on it, so no
+# queued set ever names a removed node (the R2025a crash; see GHOST_REMOVAL).
+agent_steps = 0
+ghost_touched = {}
+wanted_ghosts = set()  # ghosts the coordinator's last ghost list asks for
+
+
+def move_ghost(name, node, pos):
+    parked.discard(name)
+    ghost_touched[name] = agent_steps
+    node.getField("translation").setSFVec3f([float(pos[0]), float(pos[1]), float(pos[2])])
 
 
 def drop_ghost(name):
-    """Park a ghost out of reach; removal is avoided (see above)."""
+    """Retire a ghost: park it out of reach now, and remove it later.
+
+    Parking takes effect in this step, so a body arriving where the ghost
+    stood never meets it. With GHOST_REMOVAL the ghost is then removed by an
+    ``unghost`` op in a later step (one scene-tree change per step); without
+    it (R2025a) it stays parked and is reused when it is wanted again.
+    """
     node = ghosts.get(name)
-    if node is not None and name not in parked:
+    if node is None:
+        return
+    if name not in parked:
         trace(f"park ghost {name}")
         tf = node.getField("translation")
         p = tf.getSFVec3f()
         tf.setSFVec3f([p[0], p[1], PARK_Z])
         parked.add(name)
+        ghost_touched[name] = agent_steps
+    if GHOST_REMOVAL and not any(op[0] == "unghost" and op[1] == name for op in ops):
+        ops.append(("unghost", name))
 
 
 def run_one_op():
     """Apply at most one scene-tree change; return True if one was applied."""
+    deferred = []
+    try:
+        return _run_one_op(deferred)
+    finally:
+        ops.extend(deferred)
+
+
+def _run_one_op(deferred):
     while ops:
         op = ops.popleft()
         kind, name = op[0], op[1]
@@ -470,6 +529,19 @@ def run_one_op():
                 continue
             trace(f"import ghost {name}")
             set_ghost(name, op[2], op[3])
+            return True
+        if kind == "unghost":
+            # Still parked and unused when its turn comes (it may have been
+            # wanted again), and untouched in this step.
+            if name not in ghosts or name not in parked or name in wanted_ghosts:
+                continue
+            if ghost_touched.get(name, -1) >= agent_steps:
+                deferred.append(op)
+                continue
+            trace(f"remove ghost {name}")
+            ghosts.pop(name).remove()
+            parked.discard(name)
+            ghost_touched.pop(name, None)
             return True
         if kind == "garage":
             root_children.importMFNodeFromString(
@@ -592,11 +664,25 @@ def run_one_op():
             owned[name] = node
 
             def reply(name=name, node=node, msg=msg, t0=t0, imp=imp, t_sim=t_sim):
-                busy = (time.monotonic() - t0) * 1000.0
-                link.send({"type": "busy", "on": False, "ms": busy})
-                link.send({"type": "adopted", "name": name, "t_ms": t_sim,
-                           "pos": node.getPosition(), "import_ms": imp, "busy_ms": busy,
-                           "tag": msg.get("tag")})
+                def finish():
+                    busy_ms = (time.monotonic() - t0) * 1000.0
+                    link.send({"type": "busy", "on": False, "ms": busy_ms})
+                    link.send({"type": "adopted", "name": name, "t_ms": t_sim,
+                               "pos": node.getPosition(), "import_ms": imp, "busy_ms": busy_ms,
+                               "tag": msg.get("tag")})
+
+                # A start-up seed checkpoint is exported before the body's
+                # deferred controller starts, so it names no controller:
+                # start it now, as apply_ownership would have. Webots blocks
+                # the next step until the controller connects.
+                ctrl = DEFERRED_CONTROLLERS.get(name)
+                cf = controller_field(node)
+                if ctrl and cf is not None and cf.getSFString() == "<none>":
+                    cf.setSFString(ctrl)
+                    log(f"start controller {ctrl} for imported {name}")
+                    after_step.append(finish)
+                else:
+                    finish()
 
             after_step.append(reply)
             return True
@@ -868,6 +954,8 @@ def handle(msg):
         link.send({"type": "checkpoint", "t_ms": sup.getTime() * 1000.0, "states": out})
     elif kind == "ghosts":
         queued = {op[1] for op in ops if op[0] in ("ghost", "adopt")}
+        wanted_ghosts.clear()
+        wanted_ghosts.update(n for n in msg["items"] if n not in owned)
         for name, (gkind, pos) in msg["items"].items():
             if name in owned or name in queued:
                 continue
@@ -875,8 +963,7 @@ def handle(msg):
             if node is None:
                 ops.append(("ghost", name, gkind, pos))
             else:
-                parked.discard(name)
-                node.getField("translation").setSFVec3f([float(pos[0]), float(pos[1]), float(pos[2])])
+                move_ghost(name, node, pos)
         for name in list(ghosts):
             if name not in msg["items"]:
                 drop_ghost(name)
@@ -1074,7 +1161,10 @@ if selftest:
 last_wall = time.monotonic()
 last_sim = sup.getTime()
 pace = 0.0
-log(f"start basic={basic}ms agent={agent_step}ms coord={coord_addr or '-'} owned={sorted(owned)}")
+step_ms = dphys_runtime.Ewma(alpha=0.05)
+log(f"start basic={basic}ms agent={agent_step}ms coord={coord_addr or '-'} owned={sorted(owned)} "
+    f"webots={WEBOTS_VERSION or '?'} ghost_removal={'remove' if GHOST_REMOVAL else 'park'} "
+    f"arch={ARCH} cpus={CPUS} mem_mb={MEM_MB} step_rate={STEP_RATE}")
 while True:
     link.ensure()
     for msg in link.poll(0):
@@ -1095,8 +1185,11 @@ while True:
             dt = agent_step / 1000.0
             tf.setSFVec3f([p[0] + v[0] * dt, p[1] + v[1] * dt, p[2]])
     run_one_op()
+    t_step = time.monotonic()
     if sup.step(agent_step) == -1:
         break
+    agent_steps += 1
+    step_ms.update((time.monotonic() - t_step) * 1000.0)
     due, after_step[:] = list(after_step), []
     for fn in due:
         fn()  # may queue a callback for the following step
@@ -1115,7 +1208,11 @@ while True:
                           "yaw": math.atan2(o[3], o[0])}
         state = {"type": "state", "worker": worker, "t_ms": sim * 1000.0, "pace": pace,
                  "wall": time.time(), "ents": ents, "replicas": sorted(replicas),
-                 "own_applied": _own_applied}
+                 "own_applied": _own_applied,
+                 # Wall ms per agent step spent inside Webots' step (physics,
+                 # controllers), not waiting at the gate: the worker's load.
+                 "step_ms": round(step_ms.value, 3) if step_ms.value is not None else None,
+                 "agent_ms": agent_step}
         if watch_contacts:
             cache = {}
             state["contacts"] = {n: robot_contacts(n, cache) for n in watch_contacts if n in owned}

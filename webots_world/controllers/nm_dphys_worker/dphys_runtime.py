@@ -1,0 +1,151 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+"""Host and engine facts for the distributed-physics worker agent.
+
+Pure functions with no Webots import, so they are unit-tested outside Webots
+(scripts/dphys/tests/test_runtime.py):
+
+- which Webots release runs this worker (from WEBOTS_HOME or the controller
+  library's location), and whether removing a runtime-imported ghost Solid
+  is safe on it;
+- the worker's architecture, CPUs and memory as its cgroup sees them;
+- a small exponentially weighted mean for the step-time report.
+"""
+
+from __future__ import annotations
+
+import os
+import platform
+import re
+from dataclasses import dataclass, field
+
+# Webots R2025a segfaulted on the step after a supervisor removed a
+# runtime-imported Solid whose fields it, or another supervisor, had set in
+# the same step. Upstream #7080 (drop a removed node's queued field sets) and
+# #7023 (purge the controller's pose cache on removal) are first in R2027a.
+FIRST_SAFE_REMOVAL = (2027, "a")
+GHOST_REMOVAL_MODES = ("auto", "remove", "park")
+_RELEASE = re.compile(r"R(\d{4})([a-z])")
+
+
+def parse_release(version: str | None) -> tuple[int, str] | None:
+    """(year, revision letter) of a Webots version string such as "R2027a" or
+    "R2027a revision 1"; None if the string names no release."""
+    if not version:
+        return None
+    match = _RELEASE.search(version)
+    return (int(match.group(1)), match.group(2)) if match else None
+
+
+def removal_safe(version: str | None) -> bool:
+    """True if this Webots release removes runtime-imported nodes safely."""
+    release = parse_release(version)
+    return release is not None and release >= FIRST_SAFE_REMOVAL
+
+
+def webots_version(env: dict[str, str] | None = None, controller_file: str | None = None) -> str:
+    """The release of the Webots running this controller, e.g. "R2027a"; ""
+    if unknown.
+
+    Webots exports WEBOTS_VERSION to MATLAB controllers only, so for a Python
+    controller the release comes from resources/version.txt: under
+    WEBOTS_HOME when set, else next to the controller library this process
+    imported (WEBOTS_HOME/lib/controller/python/controller/__init__.py).
+    """
+    env = os.environ if env is None else env
+    if parse_release(env.get("WEBOTS_VERSION")):
+        return env["WEBOTS_VERSION"].strip()
+    homes = []
+    if env.get("WEBOTS_HOME"):
+        homes.append(env["WEBOTS_HOME"])
+    if controller_file:
+        homes.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.realpath(controller_file)))))))
+    for home in homes:
+        text = _read(os.path.join(home, "resources", "version.txt"))
+        if text and parse_release(text):
+            return text.splitlines()[0].strip()
+    return ""
+
+
+def resolve_ghost_removal(mode: str | None, version: str | None) -> bool:
+    """Whether the agent removes unused ghosts (True) or parks them (False).
+
+    remove: always remove; park: always park (the R2025a workaround); auto:
+    remove on releases known to be safe, park on any other or unknown one.
+    """
+    mode = (mode or "auto").strip().lower()
+    if mode not in GHOST_REMOVAL_MODES:
+        raise ValueError(f"NM_DPHYS_GHOST_REMOVAL must be one of {GHOST_REMOVAL_MODES}, not {mode!r}")
+    if mode == "remove":
+        return True
+    if mode == "park":
+        return False
+    return removal_safe(version)
+
+
+def normalise_arch(machine: str | None = None) -> str:
+    """amd64 or arm64 for the two worker architectures; anything else as is."""
+    m = (machine if machine is not None else platform.machine()).lower()
+    if m in ("x86_64", "amd64", "x64"):
+        return "amd64"
+    if m in ("aarch64", "arm64", "armv8l"):
+        return "arm64"
+    return m
+
+
+def _read(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def cgroup_cpu_limit(cpu_max: str | None) -> float | None:
+    """CPUs allowed by a cgroup v2 cpu.max line ("max 100000" or "200000 100000")."""
+    if not cpu_max:
+        return None
+    parts = cpu_max.split()
+    if len(parts) != 2 or parts[0] == "max":
+        return None
+    try:
+        quota, period = float(parts[0]), float(parts[1])
+    except ValueError:
+        return None
+    return quota / period if quota > 0 and period > 0 else None
+
+
+def available_cpus(root: str = "/sys/fs/cgroup") -> float:
+    """CPUs this process may use: its affinity, capped by its cgroup quota."""
+    try:
+        cpus = float(len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        cpus = float(os.cpu_count() or 1)
+    limit = cgroup_cpu_limit(_read(os.path.join(root, "cpu.max")))
+    return round(min(cpus, limit), 2) if limit else cpus
+
+
+def available_memory_mb(root: str = "/sys/fs/cgroup", meminfo: str = "/proc/meminfo") -> int:
+    """Memory this process may use: MemTotal, capped by its cgroup memory.max."""
+    total = None
+    text = _read(meminfo) or ""
+    match = re.search(r"^MemTotal:\s+(\d+) kB", text, re.M)
+    if match:
+        total = int(match.group(1)) // 1024
+    limit_text = _read(os.path.join(root, "memory.max"))
+    limit = int(limit_text) // (1024 * 1024) if limit_text and limit_text.isdigit() else None
+    values = [v for v in (total, limit) if v]
+    return min(values) if values else 0
+
+
+@dataclass
+class Ewma:
+    """Exponentially weighted mean; the first sample sets it."""
+
+    alpha: float = 0.1
+    value: float | None = field(default=None)
+
+    def update(self, sample: float) -> float:
+        self.value = sample if self.value is None else self.value + self.alpha * (sample - self.value)
+        return self.value
