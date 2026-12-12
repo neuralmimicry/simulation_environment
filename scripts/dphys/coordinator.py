@@ -38,6 +38,14 @@ SIGTERM. A restarted coordinator reloads them; fresh workers then remove
 those bodies at start-up and import them from the checkpoints, and resuming
 workers keep the bodies they still hold.
 
+Lease hold: on SIGTERM (a planned restart) the coordinator stops planning,
+lets the handoffs in flight finish (``--exit-drain-s``), sends every worker
+a hold of ``--exit-hold-s``, saves its state and exits. Held workers wait at
+their clock gates instead of fencing themselves and reconnect to the
+restarted coordinator, which resumes them with the bodies they hold: the
+world pauses for the restart but is not restarted. A coordinator that dies
+without SIGTERM sends no hold, and the workers fence themselves as before.
+
 Clock: every worker may run at most WINDOW ms ahead of the slowest live one.
 A worker silent for DEAD_S seconds is dropped from the window, and its
 entities are re-adopted elsewhere from their last checkpoint.
@@ -213,6 +221,7 @@ class Coordinator:
         self.save_task: asyncio.Future[None] | None = None
         self.world_t_ms: float | None = None
         self.world_pace: float | None = None
+        self.stopping = False  # planned exit: no new handoffs, plans or adoptions
         if args.state_file:
             self.load_state(args.state_file)
 
@@ -805,7 +814,8 @@ class Coordinator:
         """Bodies whose worker never connected (after a restart, or a host
         left the fleet) are imported elsewhere from their checkpoints once
         the start-up grace is over."""
-        if self.placement != "balanced" or now - self.t0 < self.args.startup_grace_s:
+        if (self.placement != "balanced" or self.stopping
+                or now - self.t0 < self.args.startup_grace_s):
             return
         if not any(w.alive and w.reported for w in self.workers.values()):
             return
@@ -915,6 +925,28 @@ class Coordinator:
         for w in self.live():
             w.send({"type": "lease", "fence": bool(self.args.fence), "dead_s": self.args.dead_s,
                     "busy_dead_s": self.args.busy_dead_s, "margin_s": 0.5})
+
+    async def prepare_exit(self) -> list[str]:
+        """Planned exit: stop planning, let handoffs and adoptions in flight
+        finish (up to --exit-drain-s), then put every worker on a lease hold.
+        Returns the bodies still in flight when the drain ran out."""
+        self.stopping = True
+        deadline = time.monotonic() + self.args.exit_drain_s
+        while (self.migrating or self.pending_adopt) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        inflight = sorted(set(self.migrating) | set(self.pending_adopt))
+        held = []
+        if self.args.exit_hold_s > 0:
+            for w in self.live():
+                w.send({"type": "hold", "s": self.args.exit_hold_s})
+                held.append(w.wid)
+            for w in self.live():
+                try:
+                    await asyncio.wait_for(w.writer.drain(), timeout=2.0)
+                except (asyncio.TimeoutError, ConnectionError, AttributeError):
+                    pass
+        self.event(ev="exit_hold", hold_s=self.args.exit_hold_s, workers=held, inflight=inflight)
+        return inflight
 
     def expire_adopts(self, now: float) -> None:
         for name, (wid, since) in list(self.pending_adopt.items()):
@@ -1200,6 +1232,8 @@ class Coordinator:
         w.webots_pid = msg.get("webots_pid")
         w.pgid = msg.get("pgid")
         w.basic_ms = int(msg.get("basic_ms", 8))
+        # A resuming worker's clock, so the window is right before it reports.
+        w.t_ms = float(msg.get("t_ms") or 0.0)
         w.agent_ms = int(msg.get("agent_ms", w.basic_ms * 4))
         w.host = str(msg.get("host", "?"))
         w.arch = str(msg.get("arch") or "unknown")
@@ -1219,13 +1253,22 @@ class Coordinator:
         for name in sorted(names):
             cur = self.owner.get(name)
             other = self.workers.get(cur) if cur is not None else None
-            if cur in (None, w.wid) or other is None or not other.alive:
+            # Refused only if another live worker has reported holding it
+            # too; a handoff cut short by the restart leaves the body with
+            # its destination while the owner map still names the source.
+            held_elsewhere = (cur not in (None, w.wid) and other is not None and other.alive
+                              and other.reported and name in other.last_ents)
+            if held_elsewhere:
+                refused.append(name)
+            else:
                 self.owner[name] = w.wid
                 self.restore.discard(name)
+                self.pending_adopt.pop(name, None)
                 claimed.append(name)
-            else:
-                refused.append(name)
         self.event(ev="resume_claim", worker=w.wid, claimed=claimed, refused=refused)
+        if refused:
+            # First claim wins: the worker drops its second copy.
+            w.send({"type": "own", "names": claimed})
 
     async def handle(self, reader, writer):
         w = None
@@ -1402,11 +1445,11 @@ class Coordinator:
                 last_prebuild = now
                 self.schedule_prebuilds(now)
                 self.broadcast_world()
-            if (self.placement == "balanced" and not self.migrating
+            if (self.placement == "balanced" and not self.migrating and not self.stopping
                     and now - last_balance >= self.args.balance_s):
                 last_balance = now
                 self.balance_round(now)
-            if not self.migrating:
+            if not self.migrating and not self.stopping:
                 for name, target in self.desired_owners().items():
                     if (target == self.owner.get(name) or name in self.migrating
                             or name in self.pending_adopt or not self.migration_ready(name, target, now)):
@@ -1569,11 +1612,25 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--state-file", default="",
                     help="owner map, checkpoints and balancer state, saved for restarts")
     ap.add_argument("--state-save-s", type=float, default=2.0)
+    ap.add_argument("--exit-hold-s", type=float, default=30.0,
+                    help="lease hold sent to the workers on SIGTERM, so they wait for the restarted "
+                         "coordinator instead of fencing themselves; 0: no hold (workers fence)")
+    ap.add_argument("--exit-drain-s", type=float, default=15.0,
+                    help="on SIGTERM, how long to wait for handoffs in flight before the hold")
     return ap
+
+
+def validate_args(args: argparse.Namespace) -> None:
+    """Bodies of a worker that never reconnects are adopted elsewhere after
+    the start-up grace; by then a held worker must have fenced itself."""
+    if args.exit_hold_s > 0 and args.startup_grace_s <= args.exit_hold_s + args.busy_dead_s:
+        raise SystemExit(f"--startup-grace-s ({args.startup_grace_s:g}) must exceed --exit-hold-s "
+                         f"({args.exit_hold_s:g}) plus --busy-dead-s ({args.busy_dead_s:g})")
 
 
 async def main() -> None:
     args = build_parser().parse_args()
+    validate_args(args)
     with open(args.config) as f:
         cfg = json.load(f)
     c = Coordinator(cfg, args)
@@ -1593,6 +1650,8 @@ async def main() -> None:
     control = asyncio.ensure_future(c.control_loop())
     stopper = asyncio.ensure_future(stop.wait())
     await asyncio.wait({control, stopper}, return_when=asyncio.FIRST_COMPLETED)
+    if stop.is_set() and not control.done():
+        await c.prepare_exit()  # the control loop keeps handoffs moving meanwhile
     control.cancel()
     stopper.cancel()
     for srv in servers:

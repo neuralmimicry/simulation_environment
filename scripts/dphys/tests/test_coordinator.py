@@ -49,6 +49,9 @@ class FakeWriter:
     def types(self) -> list[str]:
         return [m["type"] for m in self.sent]
 
+    async def drain(self) -> None:
+        return None
+
 
 def make(*argv: str, cfg: dict | None = None) -> co.Coordinator:
     args = co.build_parser().parse_args(["--config", "unused", "--no-fence", *argv])
@@ -70,6 +73,21 @@ def add_worker(c: co.Coordinator, wid: str, host: str, arch: str, rate: float,
 def place(c: co.Coordinator, positions: dict[str, list[float]]) -> None:
     for name, p in positions.items():
         c.pos[name] = p
+
+
+def run_session(c: co.Coordinator, lines: list[dict]) -> FakeWriter:
+    """One worker connection: feed its lines, then close it."""
+    writer = FakeWriter()
+
+    async def go() -> None:
+        reader = asyncio.StreamReader()
+        for msg in lines:
+            reader.feed_data((json.dumps(msg) + "\n").encode())
+        reader.feed_eof()
+        await c.handle(reader, writer)  # type: ignore[arg-type]
+
+    asyncio.run(go())
+    return writer
 
 
 SPREAD = {NAO_A: [5.0, -5.0, 0.3], NAO_B: [-5.0, -5.0, 0.3], FLY_N: [-5.0, 5.0, 0.1],
@@ -239,17 +257,7 @@ class RestartSafetyTest(QuietTest):
             self.assertFalse(c.checkpoints)
 
     def run_session(self, c: co.Coordinator, lines: list[dict]) -> FakeWriter:
-        writer = FakeWriter()
-
-        async def go() -> None:
-            reader = asyncio.StreamReader()
-            for msg in lines:
-                reader.feed_data((json.dumps(msg) + "\n").encode())
-            reader.feed_eof()
-            await c.handle(reader, writer)  # type: ignore[arg-type]
-
-        asyncio.run(go())
-        return writer
+        return run_session(c, lines)
 
     def test_fresh_worker_restores_saved_bodies_from_checkpoints(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -329,6 +337,94 @@ class RestartSafetyTest(QuietTest):
         # Bodies without any checkpoint wait (and are logged once).
         self.assertEqual(c.owner[NAO_A], "w0")
         self.assertIn(NAO_A, c.unhosted_logged)
+
+
+class LeaseHoldTest(QuietTest):
+    def test_exit_waits_for_handoffs_then_holds_every_worker(self) -> None:
+        c = make("--exit-drain-s", "2")
+        w0 = add_worker(c, "w0", "sm00", "amd64", 2.5)
+        w1 = add_worker(c, "w1", "qc04", "arm64", 2.0)
+        c.migrating[FLY_N] = {"src": "w0", "dst": "w1"}
+
+        async def go() -> tuple[list[str], float]:
+            asyncio.get_running_loop().call_later(0.2, c.migrating.clear)
+            t0 = time.monotonic()
+            inflight = await c.prepare_exit()
+            return inflight, time.monotonic() - t0
+
+        inflight, waited = asyncio.run(go())
+        self.assertEqual(inflight, [])
+        self.assertGreaterEqual(waited, 0.15)
+        self.assertTrue(c.stopping)
+        for writer in (w0, w1):
+            self.assertEqual(writer.sent[-1], {"type": "hold", "s": 30.0})
+
+    def test_exit_drain_runs_out_and_reports_bodies_in_flight(self) -> None:
+        c = make("--exit-drain-s", "0.1")
+        w0 = add_worker(c, "w0", "sm00", "amd64", 2.5)
+        c.migrating[FLY_N] = {"src": "w0", "dst": "w1"}
+        self.assertEqual(asyncio.run(c.prepare_exit()), [FLY_N])
+        self.assertEqual(w0.types(), ["hold"])
+
+    def test_no_hold_when_disabled(self) -> None:
+        c = make("--exit-hold-s", "0", "--exit-drain-s", "0")
+        w0 = add_worker(c, "w0", "sm00", "amd64", 2.5)
+        asyncio.run(c.prepare_exit())
+        self.assertEqual(w0.types(), [])
+
+    def test_grace_must_outlast_the_hold(self) -> None:
+        args = co.build_parser().parse_args(["--config", "x", "--exit-hold-s", "100"])
+        with self.assertRaises(SystemExit):
+            co.validate_args(args)
+        co.validate_args(co.build_parser().parse_args(["--config", "x"]))
+
+    def test_stopping_freezes_adoption(self) -> None:
+        c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        writer = add_worker(c, "w1", "qc04", "arm64", 2.0)
+        c.checkpoints[FLY_N] = (1.0, "Robot { }")
+        c.stopping = True
+        c.adopt_unhosted(time.monotonic() + 1)
+        self.assertEqual(writer.types(), [])
+
+    def run_session(self, c: co.Coordinator, lines: list[dict]) -> FakeWriter:
+        return run_session(c, lines)
+
+    def test_restarted_coordinator_resumes_held_workers(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/coordinator-state.json"
+            old = make("--state-file", path)
+            old.owner[FLY_N] = "w1"
+            old.checkpoints[FLY_N] = (5000.0, "Robot { }")
+            old.save_state_now()
+            new = make("--state-file", path)
+            hello = {"type": "hello", "worker": "w1", "host": "qc04", "own_applied": True,
+                     "t_ms": 5000.0}
+            state = {"type": "state", "t_ms": 5032.0, "own_applied": True,
+                     "ents": {FLY_N: {"p": [-5, 5, 0.1], "v": [0, 0, 0]}}}
+            writer = self.run_session(new, [hello, state])
+            self.assertNotIn("own", writer.types())  # it keeps what it holds
+            self.assertNotIn("adopt", writer.types())  # nothing is re-imported
+            self.assertEqual(new.owner[FLY_N], "w1")
+            self.assertNotIn(FLY_N, new.restore)
+            # Its first gate comes from the clock in its hello.
+            gates = [m["t_ms"] for m in writer.sent if m["type"] == "gate"]
+            self.assertEqual(gates[0], 5064.0)
+
+    def test_two_resumed_copies_first_claim_wins(self) -> None:
+        c = make()
+        add_worker(c, "w0", "sm00", "amd64", 2.5)
+        c.workers["w0"].last_ents = {FLY_N}
+        c.owner[FLY_N] = "w0"
+        hello = {"type": "hello", "worker": "w1", "host": "qc04", "own_applied": True, "t_ms": 64.0}
+        state = {"type": "state", "t_ms": 96.0, "own_applied": True,
+                 "ents": {FLY_N: {"p": [-5, 5, 0.1], "v": [0, 0, 0]},
+                          BALL: {"p": [5, -5, 0.1], "v": [0, 0, 0]}}}
+        writer = self.run_session(c, [hello, state])
+        self.assertEqual(c.owner[FLY_N], "w0")
+        self.assertEqual(c.owner[BALL], "w1")
+        own = [m for m in writer.sent if m["type"] == "own"]
+        self.assertEqual(own, [{"type": "own", "names": [BALL]}])  # it drops its FLY_N copy
 
 
 class StatusTest(QuietTest):
