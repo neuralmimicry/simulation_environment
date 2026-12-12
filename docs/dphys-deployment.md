@@ -204,9 +204,9 @@ the world leaves out (`--exclude`).
 - **arm64.** Built on qc04 in phase 1: image `5963c45b5ae9`, 1.86 GB. It was
   also saved to `~/dphys-images/webots-nm-runtime-r2027a-acoustics-1-arm64.tar`
   on qc04, so qc03 can `podman load` it.
-- **amd64.** Built on the laptop from the x86_64 tarball of CI run
+- **amd64.** To be built on the laptop from the x86_64 tarball of CI run
   48973758364, under `systemd-run --user --scope -p MemoryMax=8G nice -n 10`,
-  then the ghost repro. Result: see "Status after phase 2" below.
+  then the ghost repro. Not built yet: see "Status after phase 2" below.
 - **Deployment.** The role builds each host's images itself, from the fork
   tarball of its architecture, pinned by name and sha256
   (`webots_dphys_webots_tarballs`). It copies the tarball from a controller
@@ -665,8 +665,21 @@ A failed criterion stops the cut-over. Fix it, then run the soak again.
   `--check` run on qc04 changed nothing. Not run against any host.
 - **arm64:** image `5963c45b5ae9` on qc04, ghost repro SAFE (two runs),
   calibration 1.63 under qc04's load. qc03 gets podman from the role.
-- **amd64:** see the PR for the laptop build and the ghost repro result.
-  Calibration on the real amd64 hosts waits for the soak.
+- **amd64:** not built yet. The build needs the laptop to itself, and it was
+  never free during phase 2: other test runs and two virus scans kept it
+  busy. When it is free, run, one after the other:
+
+  ```bash
+  systemd-run --user --scope -p MemoryMax=8G nice -n 10 \
+    scripts/dphys/images/build_runtime.sh --commit ci-run-48973758364 \
+    <dir>/webots-nm-R2027a-x86_64.tar.xz
+  NM_GHOST_REPRO_CYCLES=200 systemd-run --user --scope -p MemoryMax=8G nice -n 10 \
+    scripts/dphys/ghost_repro/run_repro.sh \
+    --image localhost/webots-nm-runtime:r2027a-acoustics-1-amd64 --out <dir>/repro-amd64
+  ```
+
+  Soak step 3 waits for these. Calibration on the real amd64 hosts waits
+  for the soak.
 - **Blocked or open:**
   - the fork release tag, held on PR #4: an arm64 `tests/physics`
     determinism crash and a speed question. The A/B answered the speed
