@@ -16,7 +16,10 @@ Ownership is applied at runtime by the agent, after IDs are assigned.
 import argparse
 import re
 
-ROBOT_PROTOS = ("Nao", "CelegansRobot", "DrosophilaBancRobot", "DrosophilaFafbRobot",
+# Robot PROTOs a worker may import at run time. Both NAOs are NAO+ bodies
+# (NaoPlus.proto, derived from the R2027a Nao); "Nao" stays for worlds that
+# still place the plain Webots NAO.
+ROBOT_PROTOS = ("NaoPlus", "Nao", "CelegansRobot", "DrosophilaBancRobot", "DrosophilaFafbRobot",
                 "HexapodRobot", "ZebrafishRobot")
 
 
