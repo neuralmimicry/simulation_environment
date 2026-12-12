@@ -125,6 +125,17 @@ jobs:
           python3 scripts/dphys/make_worker_world.py --base webots_world/worlds/shared_fleet_neuroworld.wbt \
             --out "$RUNNER_TEMP/dphys/dphys_w16e.wbt" --ecology --basic-step 16
           python3 scripts/webots_content_upgrade.py --check "$RUNNER_TEMP"/dphys/*.wbt
+      - name: Generate a rollback world from distributed-physics checkpoints
+        # merge_checkpoints.py on the shared world with one moved robot, one
+        # start-up seed and one appended prop (rollback_fixture.py). The
+        # next step loads the merged world like every other world.
+        run: |
+          python3 scripts/dphys/tests/rollback_fixture.py webots_world/worlds/shared_fleet_neuroworld.wbt \
+            "$RUNNER_TEMP/rollback_state.json"
+          python3 scripts/dphys/merge_checkpoints.py --state "$RUNNER_TEMP/rollback_state.json" \
+            --world webots_world/worlds/shared_fleet_neuroworld.wbt \
+            --protos-from "$RUNNER_TEMP/dphys/dphys_w8e.wbt" --out "$RUNNER_TEMP/dphys/dphys_rollback.wbt"
+          python3 scripts/webots_content_upgrade.py --check "$RUNNER_TEMP/dphys/dphys_rollback.wbt"
       - name: Every world loads without warnings
         run: |
           python3 scripts/qa/check_worlds_load.py --webots "$RUNNER_TEMP/webots/webots" \

@@ -13,8 +13,10 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import merge_checkpoints as mc  # noqa: E402
+import rollback_fixture as rf  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -129,6 +131,21 @@ class MergeTest(unittest.TestCase):
         self.assertEqual(summary["replaced"], ["AARNN_NETWORK_NAO_0"])
         self.assertEqual(out[:nao.start], text[:nao.start])
         self.assertEqual(out[nao.start + len(moved):], text[nao.end:])
+
+    def test_ci_rollback_fixture_merges_cleanly(self) -> None:
+        # The state CI merges and loads in Webots (rollback_fixture.py).
+        text = (ROOT / "webots_world/worlds/shared_fleet_neuroworld.wbt").read_text()
+        state = rf.build_state(text)
+        checkpoints = {n: v[1] for n, v in state["checkpoints"].items()}
+        out, summary = mc.merge(text, checkpoints)
+        self.assertEqual(sorted(summary["replaced"]), sorted([rf.MOVED, rf.SEED]))
+        self.assertEqual(summary["appended"], [rf.PROBE])
+        self.assertEqual(summary["missing_protos"], [])
+        merged = {n.entity(): out[n.start:n.end] for n in mc.parse_world(out).nodes}
+        base = {n.entity(): text[n.start:n.end] for n in mc.parse_world(text).nodes}
+        self.assertNotEqual(merged[rf.MOVED], base[rf.MOVED])
+        self.assertEqual(merged[rf.SEED], base[rf.SEED])  # DEF and controller restored
+        self.assertIn(rf.PROBE, merged)
 
 
 if __name__ == "__main__":
