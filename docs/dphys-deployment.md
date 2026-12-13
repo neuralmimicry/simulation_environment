@@ -141,7 +141,7 @@ Everything lives in `/var/lib/nm-dphys`, the service user's home.
 
 | Unit | Image and command | Notes |
 |---|---|---|
-| `nm-dphys-coordinator.service` | `-tools` image: `coordinator.py --config .../etc/coordinator.json --listen 0.0.0.0:PORT --status-listen 127.0.0.1:STATUS --state-file .../state/coordinator-state.json --events .../state/events.jsonl --exit-hold-s 30 --exit-drain-s 15` | `--network=host --uts=host --pid=host`; `Restart=on-failure`; `StopTimeout=25`, `TimeoutStopSec=30` (SIGTERM drains handoffs, holds the workers and saves the state file) |
+| `nm-dphys-coordinator.service` | `-tools` image: `coordinator.py --config .../etc/coordinator.json --listen 0.0.0.0:PORT --status-listen 127.0.0.1:STATUS --state-file .../state/coordinator-state.json --events .../state/events.jsonl --exit-hold-s 30 --exit-drain-s 15` | `--network=host --uts=host --pid=host`; `Restart=on-failure`; `--stop-timeout=25` (through `PodmanArgs`: Podman 4.9's Quadlet, on qc03 and qc04, has no `StopTimeout` key and skips a unit with an unknown key), `TimeoutStopSec=30` (SIGTERM drains handoffs, holds the workers and saves the state file) |
 | `nm-dphys-merger.service` | `-tools` image: `w3d_merger.py --listen 0.0.0.0:PORT --coordinator 127.0.0.1:PORT ws://IP:43101 ...` (every worker, in id order) | `--init`; restarting it has no physics impact. It takes port 1234 only at the cut-over, which the role does not do |
 | `nm-dphys-worker-w0.service` ... | runtime image: `launch_worker.sh wN PORT WORLD realtime` | real-time mode, like the single-process world (the soak checks R2027a's real-time timer); `--cpus=2 --memory=4g`; `NM_DPHYS_COORD`, `NM_DPHYS_STATE_DIR`, `NM_DPHYS_WORLD_HOST_WORKER=w0`, `NM_DPHYS_GHOST_REMOVAL` per architecture; with the AARNN link, the environment of `nm-webots-shared-world.service` (camera periods, fleet config, capabilities, play area) |
 
@@ -166,13 +166,27 @@ the world leaves out (`--exclude`).
   image's controller source trees match the deployed commit's. No host
   compiles anything.
 - **Priority: a cgroup weight, not Slurm.**
-  - The service user's systemd instance runs in a top-level
-    `nm-dphys.slice` with `CPUWeight=10` and `IOWeight=10`, against 100 for
-    `system.slice`. On the qc nodes, Slurm job steps run in `system.slice`
+  - The service user's systemd instance runs in `nm-dphys.slice`, with
+    `CPUWeight=10` and `IOWeight=10` against 100 for `system.slice`. On
+    the qc nodes, Slurm job steps run in `system.slice`
     (`proctrack/linuxproc`, under `slurmstepd.scope`), so the weight must
     sit at the top level. Inside `user.slice` it would only compete with
     other users' processes, including the rootless containers that
     Slurm jobs start.
+  - A dash nests a slice: `nm-dphys.slice` is the cgroup
+    `/nm.slice/nm-dphys.slice`, and a weight only competes with its
+    siblings. So the role gives the top-level parent `nm.slice` the same
+    weights (a drop-in), as `actions_runner_host` does for
+    `actions-runners.slice`.
+  - The role writes the slice and the `user@UID.service` drop-in, and
+    reloads systemd, before linger first starts the user manager. It then
+    reads the cgroup the manager really runs in (`ControlGroup`; after a
+    daemon-reload the `Slice` property already names the new slice while
+    the process stays where it was). A manager outside the slice is
+    restarted into it only when it runs no `nm-dphys-*` container (the
+    first install); otherwise the run stops, unless
+    `-e webots_dphys_allow_user_manager_restart=true` allows killing those
+    containers without a drain.
   - Under full contention, jobs get about ten times the workers' CPU. The
     workers slow down, and the balancer's learnt speed correction moves
     islands to less loaded workers.
@@ -267,8 +281,10 @@ outside CI.
     `read:packages`. It is used only in `no_log` tasks. It goes to
     `podman login` on stdin, into an auth file in the service user's
     runtime directory (`/run/user/UID`, tmpfs, mode 0600), and the role
-    logs out and deletes that file after the pulls. The units use
-    `Pull=never`, so they never need it.
+    logs out and deletes that file after the pulls. It also deletes the
+    file first thing in every run's image step, and in a disabled run, in
+    case a killed run left it behind. The units use `Pull=never`, so they
+    never need it.
   - The role checks each pulled image's architecture, and that its
     `tarball-sha256` label matches the pinned tarball for that
     architecture (`webots_dphys_webots_tarballs`).
@@ -502,14 +518,21 @@ neuralmimicry/swarmhpc#398 (draft; not run against any host).
   - sm01 is not in the production topology and is disabled in the
     coordinator's policy there. The soak enables it for its amd64 workers.
 - **Inventories.**
-  - `inventory/hosts.ini` `[webots_dphys]` (sm00, qc04, qc03) with the
-    production topology in the role defaults;
+  - `inventory/hosts.ini` `[webots_dphys]` (qc04, qc03) with the
+    production topology in the role defaults. sm00 is left out of the
+    group until the cut-over, which adds it back first;
   - `inventory/webots-dphys-soak` (qc03, qc04, sm01) with the soak
     topology below, and sm01's memory cap in `host_vars/sm01.yml`.
 - **Tasks:**
-  - podman and its helpers where missing, plus `acl` for Ansible's become;
-  - the `nm-dphys` user with fixed subordinate ids, and linger;
-  - the top-level slice;
+  - a start-time memory guard (`webots_dphys_min_mem_available_gb`, 30
+    on sm01 and off elsewhere), before anything else;
+  - podman and its helpers where missing, plus `acl` for Ansible's become
+    and `dbus-user-session`, with `NEEDRESTART_SUSPEND=1` and without
+    recommends; then asserts Podman 4.9 or newer;
+  - the `nm-dphys` user with fixed subordinate ids;
+  - the slice, its top-level parent's weights and the `user@UID` drop-in,
+    then linger; a check that the user manager runs under the slice
+    (`ControlGroup`) and has the `cpu` and `memory` controllers;
   - narrow UFW rules if UFW is present;
   - the deployed commit unpacked by `git archive` into a project directory;
   - the worker world and the coordinator configuration generated there;
@@ -520,12 +543,22 @@ neuralmimicry/swarmhpc#398 (draft; not run against any host).
   restarted unattended. `-e webots_dphys_restart=true` applies them one
   host at a time:
   - workers: drain, wait until the worker owns nothing, restart, undrain;
-  - the coordinator: a lease hold;
+  - the coordinator: a lease hold, then the role waits for its `/healthz`.
+    No drain starts within 5 min of a coordinator restart in the same run
+    (the soak's rule): the workers wait instead, so every restart stays a
+    drained one;
   - the merger: a plain restart;
   - w0: left for a quiet window.
+- **Disabled run:** stops and removes the units, fails if an
+  `nm-dphys-*` container is left, deletes the registry auth file and
+  removes the role's UFW rules. The user, linger and the slice stay.
 - **Tests.** `tests/webots-dphys-template.yml` covers the defaults, 11
-  refused topologies, the soak topology per host and the rendered units.
-  CI runs it and syntax-checks the play against both inventories.
+  refused topologies, the memory guard (two refusals), the soak topology
+  per host, the inventories (no sm00 in the default group; the soak's
+  pinned source ref), the host preparation's order and apt settings, the
+  auth file's removal, and the rendered units (only Quadlet keys that
+  Podman 4.9 knows). CI runs it and syntax-checks the play against both
+  inventories.
   `--check --diff` runs on the soak inventory, limited to qc04 and to sm01,
   changed nothing. They showed that the role would install `acl` (sm01, on
   Ubuntu 26.04, has every other package), create the user, add the
@@ -574,10 +607,17 @@ without touching production, and show five things:
     kernel reporting 57 GB available, `aarnn-node` at 8.4 GB, llama-cpp at
     about 10 GB.
   - `aarnn-node` has `MemoryMax=20G` (`MemoryHigh=16G`). Growing to its cap
-    takes about 12 GB more, which leaves about 28 GB.
-  - The slice takes at most 10 GiB of that: the two workers' 3 GiB caps,
-    plus 4 GiB for the user manager, conmon and Podman. That leaves at
-    least 18 GB for a model load or the next Gail job.
+    takes about 12 GB more.
+  - The slice takes at most 10 GiB: the two workers' 3 GiB caps, plus
+    4 GiB for the user manager, conmon and Podman.
+  - **Enforced at start** (swarmhpc `webots_dphys_min_mem_available_gb: 30`
+    for sm01): every run on sm01 refuses to pull or start anything unless
+    `MemAvailable`, plus what `nm-dphys.slice` already holds, is at least
+    30 GiB. This is go/no-go item 6, checked by the role.
+  - From that floor, the worst case leaves 8 GB: 30, less the slice's 10,
+    less `aarnn-node`'s 12 of growth. 8 GB is the stop rule below. From the
+    ~40 GB seen on 12 Dec, the same sums leave about 18 GB for a model load
+    or the next Gail job.
   - The role pulls the images before it starts the workers, so the pull's
     own 2 GiB scope does not overlap them (the soak never changes the
     images). That is why the cap is below the role's default of 12
@@ -585,8 +625,11 @@ without touching production, and show five things:
   - The kernel enforces the cap. If the slice overruns it, the OOM killer
     picks a process inside `nm-dphys.slice`: a worker, which the
     coordinator fences, and whose islands move. Never `aarnn-node` or Gail.
-  - Stop rule: if sm01's `MemAvailable` drops below 8 GB, or `aarnn-node`
-    reaches its `MemoryHigh`, drain w5 and w6 and stop them.
+  - **Enforced all the time:** only the slice's `MemoryMax=10G`. The role
+    checks memory only when a run starts.
+  - **Watched by hand** (the hourly check in the schedule): the stop rule.
+    If sm01's `MemAvailable` drops below 8 GB, or `aarnn-node` reaches its
+    `MemoryHigh`, drain w5 and w6 and stop them.
 - **Coordinator settings.**
   - Balanced placement (as in production), real-time mode, 64 ms window,
     fencing on.
@@ -601,11 +644,22 @@ without touching production, and show five things:
 ### Before the soak (go/no-go)
 
 1. **Reviews.** simulation_environment#13 and swarmhpc#398 are reviewed.
-   Note the simulation_environment commit to deploy as `SE_COMMIT`.
-2. **Tarballs.** The role pins the release `nm-r2027a-acoustics-1`
-   assets, with their URLs and sha256 digests (table under "Images"). Each
-   host downloads its own, so nothing needs to be on the controller. Check
-   that the pins still match the release:
+   The soak deploys simulation_environment `55d5de02e464` (the commit the
+   images were built from; it has the soak tools). The soak inventory pins
+   it as `webots_dphys_source_ref` in `group_vars/all.yml`, so every run of
+   the soak, reruns included, deploys the same tree. To deploy another
+   commit on the same images, change that pin in a reviewed swarmhpc
+   change, never with `-e`. Fetch the commit into the controller's
+   checkout first: `git -C ~/Developer/neuralmimicry/simulation_environment
+   fetch origin 55d5de02e464dfc42bf9f73a155b9e5d61a5d8c6`.
+2. **Images.** Hosts download no tarball and build nothing. Each pulls its
+   CI images by digest (`webots_dphys_images_by_arch` in the role
+   defaults: `worker` on worker hosts, `tools` on qc03) from the private
+   GHCR package, and the role checks each image's architecture and its
+   `tarball-sha256` label against the pinned tarball digests (table under
+   "Images"). Check that the digests are still the ones in the job summary
+   of `dphys-images` run 49089653363, and that the tarball pins still
+   match the release:
    `gh release view nm-r2027a-acoustics-1 --repo neuralmimicry/webots --json assets --jq '.assets[] | [.name, .digest] | @tsv'`.
 3. **amd64 image.** Done. CI builds it (`dphys-images.yml`), and its ghost
    repro was SAFE on 13 December (status below). amd64 workers start with
@@ -689,6 +743,17 @@ without touching production, and show five things:
 5. **Hosts.**
    - qc03, qc04 and sm01 each have at least 10 GB free on `/`; the images
      take about 2-4 GB per host.
+   - Podman is at least 4.9 (qc04 4.9.3, sm01 5.7.0; qc03 gets Ubuntu
+     24.04's 4.9.3 from the role), and `nm-dphys`'s user manager has the
+     `cpu` and `memory` controllers delegated (all three hosts delegate
+     `cpu memory pids` to `user@`; checked 13 December). The role asserts
+     both and stops a run that fails either. Its units use only Quadlet
+     keys that Podman 4.9 knows: the rendered units generate with qc04's
+     Quadlet (`quadlet -dryrun -user`, 13 December).
+   - The role installs packages with `NEEDRESTART_SUSPEND=1`, without
+     recommends and with a 300 s dpkg lock timeout. The hosts'
+     `/etc/needrestart/conf.d` already keeps needrestart off `aarnn-node`,
+     `llama-cpp`, `slurmd`, `ollama` and `tracey`.
    - The controller exports `GITHUB_USER` and a `GITHUB_TOKEN` with
      `read:packages` for the pulls (the gh CLI token lacks the packages
      scope).
@@ -700,20 +765,33 @@ without touching production, and show five things:
      available (`free -g`) with Gail's job running, and `aarnn-node` is
      below its `MemoryHigh`
      (`systemctl show aarnn-node -p MemoryCurrent -p MemoryHigh`).
+   - The role enforces the 30 GB at the start of every run on sm01
+     (`webots_dphys_min_mem_available_gb`, counting what `nm-dphys.slice`
+     already holds as available): short of it, the run stops before it
+     pulls or starts anything. Wait for memory; do not lower the floor.
+     The `aarnn-node` check and the 8 GB stop rule stay manual.
    - After the start, check that qc03 can reach sm01's workers:
      `nc -zv 192.168.1.68 43106` from qc03.
 7. **Dry run.** Run `--check --diff` per host first: `--limit qc04`, then
-   `qc03`, then `sm01`. On a fresh host the check stops after the host
-   preparation, by design.
+   `qc03`, then `sm01`. On a fresh host the check stops after the
+   packages, the user, the subordinate ids and the slice, by design.
 
 ### Start (t = 0)
 
 ```
 cd swarmhpc/swarmhpc/ansible
 export ANSIBLE_CONFIG=$PWD/ansible.cfg ANSIBLE_LOG_PATH=/dev/null
+export GITHUB_USER=masterkiga GITHUB_TOKEN="$(tr -d '[:space:]' < ~/GitHub-pat)"
 /usr/bin/ansible-playbook -i inventory/webots-dphys-soak webots_distributed_physics_site.yml \
-  -e webots_dphys_enable=true -e webots_dphys_source_ref="$SE_COMMIT"
+  -e webots_dphys_enable=true
 ```
+
+Every run of the soak, reruns included, needs both
+`-i inventory/webots-dphys-soak` and `-e webots_dphys_enable=true`.
+Without the inventory it runs against the default inventory and the
+production topology. Without the flag the role takes its disable path and
+stops the units. The source ref comes from the soak inventory's pin (step
+1), never from `-e`.
 
 - **First run.** It pulls the images by digest (about 1-2 GB per host) and
   copies the controllers out of the worker image. Then it starts the units:
@@ -741,7 +819,7 @@ ghost-removal switch. It logs each perturbation to
 | h 6:40 and h 18:40 | stop w3's Webots for 2 s (`kill -STOP`, `kill -CONT`) | overrun behaviour under the coordinator |
 | hourly at :50 | on qc03, in the merger's container (it has the `websockets` the checker needs): `sudo -u nm-dphys env XDG_RUNTIME_DIR=/run/user/$(id -u nm-dphys) podman exec nm-dphys-merger python3 /opt/nm-dphys/project/scripts/dphys/check_merged_view.py ws://127.0.0.1:47492 60 > ~/dphys-soak/views/$(date +%H%M).json` | ghosts, avatars shown twice, unknown update ids |
 | hourly | `podman stats --no-stream` as `nm-dphys` on each host, plus `free -m` and `uptime`; on sm01 also `systemctl show aarnn-node -p MemoryCurrent` and `squeue -w sm01` | memory growth, host load, the stop rule on sm01 |
-| h 12 | the amd64 repro was SAFE (13 December), so rerun the play with `--limit sm01 -e webots_dphys_restart=true -e '{"webots_dphys_ghost_removal": {"aarch64": "auto", "x86_64": "auto"}}'` | ghost removal on amd64 |
+| h 12 | the amd64 repro was SAFE (13 December), so rerun the play on sm01 with ghost removal on for amd64, from `swarmhpc/ansible` with the environment of the start (`ANSIBLE_CONFIG`, `ANSIBLE_LOG_PATH`): `/usr/bin/ansible-playbook -i inventory/webots-dphys-soak webots_distributed_physics_site.yml --limit sm01 -e webots_dphys_enable=true -e webots_dphys_restart=true -e '{"webots_dphys_ghost_removal": {"aarch64": "auto", "x86_64": "auto"}}'`. It drains, restarts and undrains w5, then w6. It pulls nothing, so it needs no registry credential; it uses the pinned source ref; sm01's memory guard applies (30 GiB, the workers' slice counted as available) | ghost removal on amd64 |
 
 The driver never starts a drain within 5 min of a coordinator restart, nor
 in the hour after the kill. It undrains on exit.
@@ -808,10 +886,15 @@ A failed criterion stops the cut-over. Fix it, then run the soak again.
 ### Stop and clean up
 
 1. Stop the driver with Ctrl-C (it undrains).
-2. Rerun the play with `-e webots_dphys_enable=false`: it stops the
-   workers, the merger and the coordinator, in that order, and removes the
-   units. Images, projects and state stay for the analysis and for
-   `merge_checkpoints.py`.
+2. Rerun the play with the soak inventory and the flag off:
+   `/usr/bin/ansible-playbook -i inventory/webots-dphys-soak webots_distributed_physics_site.yml -e webots_dphys_enable=false`.
+   It stops the workers, the merger and the coordinator, in that order,
+   removes the units, checks that no `nm-dphys-*` container is left (the
+   run fails if one is), deletes any registry auth file and removes the
+   role's UFW rules (every rule whose comment starts with `nm-dphys`).
+   Images, projects and state stay for the analysis and for
+   `merge_checkpoints.py`. So do the `nm-dphys` user, its linger, the slice
+   and its drop-ins.
 3. Images stay on qc03, qc04 and sm01 for a rerun or the cut-over. When
    they are no longer needed, remove them as `nm-dphys`:
    `podman rmi ghcr.io/neuralmimicry/webots-nm-runtime@sha256:<digest>`
@@ -834,8 +917,10 @@ A failed criterion stops the cut-over. Fix it, then run the soak again.
   shared world, but still selects R2025a there: the sm00 cut-over is a
   separate, announced step.
 - **Role (swarmhpc#398, draft):** written and tested on the controller.
-  `--check` runs on qc04 and sm01 changed nothing. Not run against any
-  host.
+  `--check` runs on qc04 and sm01 changed nothing. Its rendered units
+  generate with Podman 4.9.3's Quadlet on qc04 (`quadlet -dryrun -user`
+  on copies in a temporary directory, 13 December; the earlier
+  `StopTimeout` units did not). Not run against any host.
 - **arm64:** CI builds the image from the release tarball
   (`dphys-images.yml`), with the 64 KiB-page load check. Phase 1's image
   `5963c45b5ae9`, built on qc04 from a CI-run artifact of the fork, passed
