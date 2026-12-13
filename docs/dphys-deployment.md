@@ -317,18 +317,20 @@ coordinator-extra.json`, both written from the role's variables:
     load (load average about 30 of 46, plus ollama), not R2027a. A
     calibration is not a per-core figure for the release: the balancer's
     learnt speed correction absorbs host load.
-  - Real-time pacing (upstream #6898) is not covered by these fast-mode
-    runs. It stays the open measurement for the soak (step 4 of "Before
-    the soak").
+  - Real-time pacing (upstream #6898) has its own A/B, step 4 of "Before
+    the soak": R2027a holds real time, R2025a runs 7-8 % slow, and
+    neither catches up after an overrun.
 - The pin keeps the shared NAO on sm00 for the first weeks: no handoffs of
   the shared-brain body, and no change to its AARNN link latency. Remove
   the pin once handoffs of real controllers have soaked.
 - `NM_DPHYS_GHOST_REMOVAL`:
   - set it to `auto` (removal on R2027a) only after the ghost repro has
     passed on the deployed fork build on both architectures. arm64 passed
-    in phase 1 (two SAFE runs on qc04, 1,300 cycles); amd64 waits for its
-    repro (status below);
-  - until then, set it to `park` on amd64 workers;
+    in phase 1 (two SAFE runs on qc04, 1,300 cycles). amd64 passed on
+    13 December on the CI runtime image (one SAFE run, 1,000 cycles;
+    status below);
+  - the soak still starts amd64 workers with `park` and switches them to
+    `auto` at h 12 (schedule below);
   - the coordinator's replica TTL follows the workers' registrations
     automatically.
 
@@ -589,7 +591,7 @@ without touching production, and show five things:
   - Balanced placement (as in production), real-time mode, 64 ms window,
     fencing on.
   - Ghost removal `auto` on arm64. On amd64, `park` for the first 12 h,
-    then `auto` if the amd64 ghost repro passed.
+    then `auto` (the amd64 ghost repro passed on 13 December).
   - The host policy disables sm00 and enables sm01 with `max_share: 0.4`.
 - **Ports on qc03:** coordinator 47491, status 127.0.0.1:47493, merger
   47492. Workers use 43101-43107.
@@ -605,24 +607,85 @@ without touching production, and show five things:
    host downloads its own, so nothing needs to be on the controller. Check
    that the pins still match the release:
    `gh release view nm-r2027a-acoustics-1 --repo neuralmimicry/webots --json assets --jq '.assets[] | [.name, .digest] | @tsv'`.
-3. **amd64 image.** CI builds it (`dphys-images.yml`). Keep `x86_64: park`
-   for the whole soak unless its ghost repro is SAFE (status below).
-4. **Real-time pacing A/B, R2027a against R2025a.**
+3. **amd64 image.** Done. CI builds it (`dphys-images.yml`), and its ghost
+   repro was SAFE on 13 December (status below). amd64 workers start with
+   `park` and switch to `auto` at h 12.
+4. **Real-time pacing A/B, R2027a against R2025a.** Done on 13 December,
+   on both architectures. The coordinator does not have to compensate for
+   overruns (verdict at the end of this step).
    - Why: upstream #6898 replaced the adaptive real-time sleep with a
      fixed `Qt::PreciseTimer` at `basicTimeStep`. That affects real-time
      mode only, which the live world uses; all earlier A/B runs were
      `--mode=fast`.
-   - Where: idle qc05 (arm64), and sm01 (amd64) when Gail allows, with the
-     existing A/B harness switched to `--mode=realtime` and interleaved
-     pairs.
-   - Measure the clock ratio (simulated over wall time across 5 min).
-   - Measure the response to a 2 s overrun: `kill -STOP` the Webots
-     process, wait 2 s, `kill -CONT`, then read the clock deficit 10 s and
-     60 s later.
-   - R2025a's adaptive sleep may catch up after an overrun; the fixed timer
-     is not expected to. The result decides whether the coordinator must
-     compensate. The soak repeats the overrun on the coordinator-driven
-     world (schedule below).
+   - Method: the fast-mode A/B harness, switched to `--mode=realtime`.
+     - World: `nao_active` (NAO waving, 8 ms step), 2 CPUs and 4 GB per
+       run, 400 s of sim time per run.
+     - Four interleaved pairs: A B, B A, A B, B A.
+     - A probe supervisor prints the wall and sim clocks every 200 ms of
+       sim time.
+     - Clock ratio: sim time over wall time, from 20 s to 320 s of sim
+       time (5 min).
+     - Overrun: at 320 s, `kill -STOP` the run's `webots-bin`, wait 2 s,
+       then `kill -CONT`. The deficit is the wall time elapsed since the
+       last sample before the stop, minus the sim time elapsed. It is read
+       10 s and 60 s after the `kill -CONT`.
+     - "Made up" is how much of the stall a run had won back 60 s later,
+       measured against its own pace (0 means no catch-up).
+   - **arm64, qc05** (Falkor, 64 KiB pages; load average under 1.3):
+     - R2025a: the stock aarch64 build from the fast-mode A/B.
+     - R2027a: the CI runtime image `sha256:69bc8f2d…`. These were the
+       release image's first runs on a 64 KiB-page host.
+     - Both ran in podman with keep-id, nice 19, pinned to four idle
+       cores. All eight runs exited with status 0.
+
+     | Pair | R2025a ratio | R2027a ratio | R2025a deficit at 10 s / 60 s | R2027a deficit at 10 s / 60 s |
+     |---|---|---|---|---|
+     | 1 (A B) | 0.9284 | 0.9980 | 2.65 s / 6.27 s | 2.05 s / 2.14 s |
+     | 2 (B A) | 0.9279 | 0.9977 | 2.64 s / 6.17 s | 2.02 s / 2.13 s |
+     | 3 (A B) | 0.9282 | 0.9979 | 2.72 s / 6.34 s | 2.03 s / 2.11 s |
+     | 4 (B A) | 0.9307 | 0.9981 | 2.68 s / 6.14 s | 2.00 s / 2.12 s |
+     | mean | 0.929 | 0.998 | 2.67 s / 6.23 s | 2.03 s / 2.13 s |
+
+     Made up by 60 s: R2025a 0.05 s (from -0.02 to 0.16 s), R2027a 0.00 s
+     (from -0.02 to 0.03 s).
+   - **amd64, sm01** (Xeon E5-2620 v4, 4 KiB pages; a Gail Slurm job
+     held CPUs 0-7 and the load average was 10-15 throughout):
+     - R2025a: the host's stock R2025a package, run natively in a scope
+       capped at 2 CPUs, on its own port.
+     - R2027a: the CI runtime image `sha256:6c7b0835…`, in podman as
+       container root (keep-id's ownership copy stalled on the busy disk).
+     - Both ran at nice 19 and CPU weight 10, pinned to two physical
+       cores. All eight runs exited with status 0 and ended with the same
+       NAO position as on arm64.
+
+     | Pair | R2025a ratio | R2027a ratio | R2025a deficit at 10 s / 60 s | R2027a deficit at 10 s / 60 s |
+     |---|---|---|---|---|
+     | 1 (A B) | 0.9248 | 1.0000 | 2.68 s / 6.54 s | 2.00 s / 2.00 s |
+     | 2 (B A) | 0.9226 | 1.0000 | 2.75 s / 6.97 s | 2.01 s / 2.01 s |
+     | 3 (A B) | 0.9184 | 1.0000 | 2.73 s / 6.71 s | 2.01 s / 2.01 s |
+     | 4 (B A) | 0.9161 | 0.9999 | 2.74 s / 6.67 s | 2.00 s / 2.00 s |
+     | mean | 0.920 | 1.000 | 2.73 s / 6.72 s | 2.01 s / 2.01 s |
+
+     Made up by 60 s: R2025a 0.07 s (from -0.30 to 0.39 s, noisier under
+     the host's load), R2027a 0.01 s (from 0.00 to 0.01 s).
+   - **Verdict: no compensation.**
+     - Neither engine catches up after an overrun. The 2 s stays as a
+       fixed offset between the world clock and the wall clock, so the
+       fixed timer loses nothing that R2025a had.
+     - R2025a's deficit keeps growing (6.2-6.7 s at 60 s) only because it
+       runs 7-8 % slower than real time all the time (0.929 on arm64, 0.920
+       on amd64). R2027a holds real time to within 0.2 % on both.
+     - In the distributed world, the coordinator's 64 ms window holds
+       every worker to the slowest one. An overrun in one worker delays
+       the whole world by its length, and the workers do not drift apart.
+     - Nothing in the current setup needs the world to track the wall
+       clock: R2025a already falls behind it by 7-8 %. If that ever
+       matters, it needs a catch-up mode, which neither engine has.
+     - The soak's overruns at h 6:40 and h 18:40 check the same thing under
+       the coordinator.
+     - Capacity: in real-time mode, R2027a runs 7-9 % more steps per
+       wall second than R2025a, so a world close to its CPU limit has
+       that much less headroom after the switch.
 5. **Hosts.**
    - qc03, qc04 and sm01 each have at least 10 GB free on `/`; the images
      take about 2-4 GB per host.
@@ -678,7 +741,7 @@ ghost-removal switch. It logs each perturbation to
 | h 6:40 and h 18:40 | stop w3's Webots for 2 s (`kill -STOP`, `kill -CONT`) | overrun behaviour under the coordinator |
 | hourly at :50 | on qc03, in the merger's container (it has the `websockets` the checker needs): `sudo -u nm-dphys env XDG_RUNTIME_DIR=/run/user/$(id -u nm-dphys) podman exec nm-dphys-merger python3 /opt/nm-dphys/project/scripts/dphys/check_merged_view.py ws://127.0.0.1:47492 60 > ~/dphys-soak/views/$(date +%H%M).json` | ghosts, avatars shown twice, unknown update ids |
 | hourly | `podman stats --no-stream` as `nm-dphys` on each host, plus `free -m` and `uptime`; on sm01 also `systemctl show aarnn-node -p MemoryCurrent` and `squeue -w sm01` | memory growth, host load, the stop rule on sm01 |
-| h 12 | only if the amd64 repro is SAFE: rerun the play with `--limit sm01 -e webots_dphys_restart=true -e '{"webots_dphys_ghost_removal": {"aarch64": "auto", "x86_64": "auto"}}'` | ghost removal on amd64 |
+| h 12 | the amd64 repro was SAFE (13 December), so rerun the play with `--limit sm01 -e webots_dphys_restart=true -e '{"webots_dphys_ghost_removal": {"aarch64": "auto", "x86_64": "auto"}}'` | ghost removal on amd64 |
 
 The driver never starts a drain within 5 min of a coordinator restart, nor
 in the hour after the kill. It undrains on exit.
@@ -777,25 +840,46 @@ A failed criterion stops the cut-over. Fix it, then run the soak again.
   (`dphys-images.yml`), with the 64 KiB-page load check. Phase 1's image
   `5963c45b5ae9`, built on qc04 from a CI-run artifact of the fork, passed
   the ghost repro twice on qc04 (64k pages), calibration 1.63 under qc04's
-  load. The release image has not yet run on a 64k host. qc03 gets podman
-  from the role.
+  load. The release runtime image ran on qc05 (64 KiB pages) in the
+  real-time A/B on 13 December: four 400 s runs, all with exit status 0.
+  It has not run on qc03 or qc04 yet. qc03 gets podman from the role.
 - **amd64:** CI builds the image (`dphys-images.yml`). The ghost repro on
-  it has not run yet. Until it passes, amd64 workers run with `park`:
+  its runtime image was SAFE on 13 December:
 
   ```bash
   NM_GHOST_REPRO_CYCLES=200 systemd-run --user --scope -p MemoryMax=8G nice -n 10 \
     scripts/dphys/ghost_repro/run_repro.sh \
-    --image ghcr.io/neuralmimicry/webots-nm-runtime@sha256:<amd64 runtime digest> --out <dir>/repro-amd64
+    --image ghcr.io/neuralmimicry/webots-nm-runtime@sha256:6c7b08358a5a0aa1dfa9dfd71c9d80375f43804e38339b0dd8b9a7e88c6ceeeb \
+    --out <dir>/repro-amd64
   ```
 
+  - Where: the operator's laptop (amd64, 4 KiB pages), as the only heavy
+    job. Its rootless podman networking needed `netns = "host"` in a
+    `CONTAINERS_CONF_OVERRIDE` file.
+  - Image: the runtime image built by CI at `55d5de02e464` from the
+    `nm-r2027a-acoustics-1` x86_64 tarball (`270a0877…`), the same
+    Webots as the worker image the role pins.
+  - Result: SAFE, Webots exit status 0. All five variants completed
+    200 cycles each: 1,000 cycles in 82 s, container start included.
+  - The second supervisor set 48,122 fields through 466 handles. 42
+    times, a node it had found by DEF was deleted before it read the
+    node's field, and R2027a returned no field each time (arm64 on qc04:
+    48,324 fields, 536 handles, 34 times).
+  - `webots.log` has 13 `wb_supervisor_node_get_id()` errors for removed
+    nodes, which are API errors returned to the controller, and no crash.
+
+  amd64 workers start the soak with `park` and switch to `auto` at h 12.
   Calibration on the real amd64 hosts waits for the soak.
+- **Pacing:** Real-time pacing A/B done on 13 December on arm64 (qc05) and
+  amd64 (sm01), four interleaved pairs each. R2027a's fixed timer holds
+  real time (ratio 0.998 and 1.000); R2025a runs 7-8 % slow (0.929 and
+  0.920). Neither catches up after a 2 s overrun, so the coordinator
+  needs no compensation (go/no-go item 4).
 - **Blocked or open:**
-  - the real-time pacing A/B (step 4 above). The fast-mode A/B is done:
-    no meaningful per-core regression on arm64 (0.999) or amd64 (0.97,
-    0.99 without the loaded first round), under "Configuration";
   - R2027a per-body costs on both architectures;
-  - the soak itself, which needs a 24 h window on qc03, qc04 and sm01,
-    agreed with Gail's schedule;
+  - the soak itself, which needs a 24 h window on qc03, qc04 and sm01.
+    Gail's owner agreed on 13 December to sm01 for the soak, after the
+    rotation windows; the window itself is still to be set;
   - the cut-over change to the role, remote ssh fencing, the state-file
     backup timer and the Slurm memory reservation;
   - a quiet window of about 1 h for the cut-over.

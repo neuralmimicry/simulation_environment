@@ -1510,8 +1510,9 @@ Webots exited with status 0 both times. In the longer run, the second
 supervisor set 48,324 fields through 536 handles, including handles of
 ghosts already removed. 34 times, a node it had found by DEF was deleted
 before it read the node's field. Each time R2027a returned no field instead
-of crashing, which is the #7080 behaviour. The amd64 build has not been
-tested yet, because its tarball is not available.
+of crashing, which is the #7080 behaviour. The amd64 build was SAFE on
+13 December, on the CI runtime image from the release tarball (1,000
+cycles; see "Status" in [dphys-deployment.md](dphys-deployment.md)).
 
 The runs also showed three pitfalls:
 - **PROTO downloads.** R2027a fetches the official PROTOs a world names by
