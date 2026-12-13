@@ -181,12 +181,14 @@ jobs:
         run: |
           set -euo pipefail
           # qc03 and qc04 run 64 KiB-page kernels; this runner has 4 KiB pages.
+          echo "### arm64: 64 KiB-page load check" >> "$GITHUB_STEP_SUMMARY"
           for t in devel tools worker; do
             echo "== $t"
             podman run --rm --network=none \
               --volume "$PWD/scripts/dphys/images/check_elf_alignment.py:/tmp/check_elf_alignment.py:ro" \
               "localhost/webots-nm-runtime:$WEBOTS_BUILD-$ARCH-$t" \
-              python3 /tmp/check_elf_alignment.py /usr /opt
+              python3 /tmp/check_elf_alignment.py /usr /opt | tee "$RUNNER_TEMP/elf-$t.txt"
+            echo "- $t: $(tail -n1 "$RUNNER_TEMP/elf-$t.txt")" >> "$GITHUB_STEP_SUMMARY"
           done
 
       - name: Push the images

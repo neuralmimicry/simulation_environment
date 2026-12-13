@@ -627,8 +627,8 @@ without touching production, and show five things:
    - qc03, qc04 and sm01 each have at least 10 GB free on `/`; the images
      take about 2-4 GB per host.
    - The controller exports `GITHUB_USER` and a `GITHUB_TOKEN` with
-     `read:packages` for the pulls (the token in `~/GitHub-pat`; the gh
-     CLI token lacks the packages scope).
+     `read:packages` for the pulls (the gh CLI token lacks the packages
+     scope).
    - `squeue -w qc03,qc04,sm01` shows the `mn-*` and `gail-*` schedule.
      Agree the 24 h window: the workers yield by weight, and a host can be
      drained for an `mn-*` job.
