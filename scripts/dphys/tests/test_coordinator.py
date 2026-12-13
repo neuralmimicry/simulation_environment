@@ -623,6 +623,130 @@ class ClockOffsetTest(QuietTest):
             asyncio.run(go())
 
 
+class MigrationAbortTest(QuietTest):
+    """A handoff that cannot finish must not block every later one, and its
+    body must end up with exactly one worker."""
+
+    def two_workers(self, *argv: str) -> tuple[co.Coordinator, FakeWriter, FakeWriter]:
+        c = make(*argv)
+        place(c, SPREAD)
+        w0 = add_worker(c, "w0", "qc03", "arm64", 1.8)
+        w1 = add_worker(c, "w1", "qc04", "arm64", 1.8)
+        c.workers["w0"].last_ents = {FLY_N}
+        c.checkpoints[FLY_N] = (900.0, "Robot { old }")
+        return c, w0, w1
+
+    def test_export_error_aborts_and_the_body_stays_with_its_source(self) -> None:
+        c, w0, _w1 = self.two_workers()
+        seen = record_events(c)
+        c.start_migration(FLY_N, "w0", "w1", "test")
+        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "error": "busy"})
+        self.assertEqual(c.migrating, {})
+        self.assertEqual(c.owner[FLY_N], "w0")
+        self.assertEqual([e["why"] for e in seen if e["ev"] == "migrate_abort"], ["export error: busy"])
+        c.start_migration(NAO_B, "w0", "w1", "test")  # the next handoff can start
+        self.assertIn(NAO_B, c.migrating)
+
+    def test_not_owned_export_makes_the_body_unhosted_and_it_is_adopted(self) -> None:
+        c, _w0, w1 = self.two_workers("--startup-grace-s", "0")
+        c.workers["w0"].last_ents = set()  # the source really does not hold it
+        c.start_migration(FLY_N, "w0", "w1", "test")
+        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "error": "not owned"})
+        self.assertEqual(c.migrating, {})
+        self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+        c.adopt_unhosted(time.monotonic() + 1)
+        self.assertIn(c.owner[FLY_N], {"w0", "w1"})
+        self.assertIn(FLY_N, c.pending_adopt)
+
+    def test_unanswered_release_times_out(self) -> None:
+        c, _w0, _w1 = self.two_workers("--migrate-timeout-s", "5")
+        c.start_migration(FLY_N, "w0", "w1", "test")
+        c.migrating[FLY_N]["wall0"] -= 6.0
+        c.progress_migrations()
+        self.assertEqual(c.migrating, {})
+        self.assertEqual(c.owner[FLY_N], "w0")
+
+    def test_exported_body_is_not_timed_out_while_its_destination_lives(self) -> None:
+        c, _w0, _w1 = self.two_workers("--migrate-timeout-s", "5")
+        c.start_migration(FLY_N, "w0", "w1", "test")
+        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "wbt": "Robot { new }",
+                                        "t_ms": 1000.0})
+        c.migrating[FLY_N]["wall0"] -= 60.0
+        c.workers["w0"].alive = False  # the source no longer matters either
+        c.progress_migrations()
+        self.assertIn(FLY_N, c.migrating)
+
+    def test_destination_dying_during_import_recovers_from_the_export(self) -> None:
+        c, _w0, _w1 = self.two_workers()
+        w2 = add_worker(c, "w2", "qc05", "arm64", 1.8)
+        c.start_migration(FLY_N, "w0", "w1", "test")
+        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "wbt": "Robot { new }",
+                                        "t_ms": 1000.0})
+        c.workers["w1"].alive = False
+        c.progress_migrations()
+        self.assertEqual(c.owner[FLY_N], "w1")  # the body went down with the destination
+        c.workers["w1"].fenced = True
+        c.reap()
+        self.assertIn(c.owner[FLY_N], {"w0", "w2"})
+        adopts = [m for m in _w0.sent + w2.sent if m["type"] == "adopt"]
+        self.assertEqual(adopts[-1]["wbt"], "Robot { new }")
+
+    def test_late_export_puts_the_body_back_on_its_source(self) -> None:
+        c, w0, _w1 = self.two_workers("--migrate-timeout-s", "5")
+        c.start_migration(FLY_N, "w0", "w1", "test")
+        c.migrating[FLY_N]["wall0"] -= 6.0
+        c.progress_migrations()
+        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "wbt": "Robot { late }",
+                                        "t_ms": 2000.0})
+        self.assertEqual(w0.sent[-1]["type"], "adopt")
+        self.assertEqual(w0.sent[-1]["wbt"], "Robot { late }")
+        self.assertEqual(c.owner[FLY_N], "w0")
+
+    def test_swap_without_replica_or_checkpoint_returns_to_the_source(self) -> None:
+        c, w0, _w1 = self.two_workers()
+        c.checkpoints.clear()
+        c.replicas["w1"] = {FLY_N}
+        c.start_migration(FLY_N, "w0", "w1", "test")
+        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "state": {"j": [1]},
+                                        "t_ms": 1000.0})
+        c.on_adopted(c.workers["w1"], {"type": "adopted", "name": FLY_N, "error": "no replica"})
+        self.assertEqual(c.migrating, {})
+        self.assertEqual(c.owner[FLY_N], "w0")
+        self.assertEqual(w0.sent[-1], {"type": "swap_in", "name": FLY_N, "state": {"j": [1]},
+                                       "tag": "abort_restore"})
+
+
+class ResumeUnclaimedTest(QuietTest):
+    """A resumed worker that no longer holds a body the saved owner map
+    gives it: the body must be re-created, not silently lost."""
+
+    def test_unclaimed_body_is_unhosted_then_adopted(self) -> None:
+        c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        writer = add_worker(c, "w0", "qc03", "arm64", 1.8)
+        c.workers["w0"].resuming = True
+        c.checkpoints = {n: (1.0, f"Robot {{ {n} }}") for n in c.owner}
+        c.claim_resumed(c.workers["w0"], {NAO_A, NAO_B, FLY_S, BALL})
+        self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+        c.adopt_unhosted(time.monotonic() + 1)
+        self.assertEqual(c.owner[FLY_N], "w0")
+        self.assertEqual([m["name"] for m in writer.sent if m["type"] == "adopt"], [FLY_N])
+
+    def test_a_later_resumed_worker_holding_it_claims_it_first(self) -> None:
+        c = make()  # default grace: no adoption yet
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 1.8)
+        c.workers["w0"].resuming = True
+        c.claim_resumed(c.workers["w0"], {NAO_A, NAO_B, FLY_S, BALL})
+        self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+        c.adopt_unhosted(time.monotonic())
+        self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+        add_worker(c, "w1", "qc04", "arm64", 1.8)
+        c.workers["w1"].resuming = True
+        c.claim_resumed(c.workers["w1"], {FLY_N})  # a handoff cut short by the restart
+        self.assertEqual(c.owner[FLY_N], "w1")
+
+
 def webots_dummy() -> subprocess.Popen:
     """A process that looks like a worker's Webots (its argv[0] says so),
     in its own session and process group, as the launcher gives each worker."""

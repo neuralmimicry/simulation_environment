@@ -89,6 +89,22 @@ In short:
   unless the config enables it.
 - **Single-island bound.** If the bottleneck worker holds a single island,
   the status names it (`bound_by`), because more workers cannot help.
+- **Aborted handoffs.** One handoff runs at a time, so a stuck one would
+  block every later move. A `migrate_abort` event (with `why` and `phase`)
+  ends a handoff that cannot finish:
+  - The source answers the release with an error, or does not export the
+    body within `--migrate-timeout-s` (60 s), or dies first. The body stays
+    with the source. A source that answers "not owned" and does not report
+    the body loses it: the body goes to a live worker that reports it,
+    else it is unhosted and imported from its checkpoint (`body_lost`).
+  - A release answered after its abort puts the body back on the source
+    (`late_export`).
+  - Once the source has exported the body, only the destination matters.
+    If it dies, the body is counted as its, and it is recovered from the
+    exported checkpoint once the destination is fenced.
+  - A swap whose destination has no replica falls back to the last
+    checkpoint. With no checkpoint either, the body returns to the source's
+    parked replica.
 
 ## Units per host
 
@@ -441,6 +457,13 @@ as long as the world had already run: the world froze. Now:
     hello (`own_applied`, `t_ms`): bodies stay where they are, and no
     Webots restarts. The world pauses for the restart, a few seconds, and
     the merged view freezes for that time.
+  - A resumed worker's first report claims the bodies it holds. A body the
+    saved owner map gives it that it does not hold goes to a live worker
+    that reports it, or becomes unhosted (`body_lost`). Another resuming
+    worker that holds it claims it, which is the case of a handoff cut
+    short by the restart. Otherwise it is imported from its checkpoint once
+    the start-up grace (`--startup-grace-s`, 120 s) is over. `soak_summary.py`
+    fails a planned restart whose `exit_hold` lists handoffs in flight.
   - If the coordinator is not back within 30 s, each worker fences, as
     after a crash. The units restart the workers, and fresh workers import
     their bodies from the state file's checkpoints (at most 1 s old).

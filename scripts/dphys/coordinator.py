@@ -36,7 +36,10 @@ Restart safety: with ``--state-file`` the owner map, the latest checkpoint of
 every body and the balancer's sticky state are saved every few seconds and on
 SIGTERM. A restarted coordinator reloads them; fresh workers then remove
 those bodies at start-up and import them from the checkpoints, and resuming
-workers keep the bodies they still hold.
+workers keep the bodies they still hold. A body the saved map gives a
+resuming worker that it does not hold becomes unhosted: another resuming
+worker may claim it, else it is imported from its checkpoint after the
+start-up grace.
 
 Lease hold: on SIGTERM (a planned restart) the coordinator stops planning,
 lets the handoffs in flight finish (``--exit-drain-s``), sends every worker
@@ -67,7 +70,9 @@ state file, so a resumed worker's clock stays continuous.
 Handoff: the source and target workers are held at a common sim time T; the
 source exports the node (pose, hidden joint positions and body velocities)
 and removes it; the target imports it. The robot's controller restarts in
-the target from the shared world clock.
+the target from the shared world clock. A handoff whose source answers with
+an error, or exports nothing within --migrate-timeout-s, is aborted and the
+body stays with the source; once exported, the body belongs to the target.
 """
 
 from __future__ import annotations
@@ -96,6 +101,10 @@ from balancer import (
 )
 
 STATE_VERSION = 1
+# Owner of a body no live worker is known to hold. adopt_unhosted imports it
+# from its checkpoint (after the start-up grace), unless a resuming worker
+# claims it first.
+UNHOSTED = "-"
 # Hosts the balancer leaves alone unless the config's "hosts" says otherwise:
 # sm01 is Gail's host, and Gail has priority there.
 DEFAULT_HOSTS: dict[str, dict[str, Any]] = {"sm01": {"enabled": False}}
@@ -763,33 +772,97 @@ class Coordinator:
         self.push_gates()
 
     def progress_migrations(self):
+        now = time.monotonic()
         for name, m in list(self.migrating.items()):
             ws, wd = self.workers.get(m["src"]), self.workers.get(m["dst"])
             if m["phase"] == "hold" and ws and wd and ws.t_ms >= m["T"] and wd.t_ms >= m["T"]:
                 m["phase"] = "export"
                 ws.send({"type": "release", "name": name, "tag": m["T"]})
-            if not (ws and ws.alive) or not (wd and wd.alive):
-                self.event(ev="migrate_abort", name=name)
-                if ws:
-                    ws.hold_ms = None
-                if wd:
-                    wd.hold_ms = None
-                self.migrating.pop(name)
+            # Once exported (import or swap phase) the body is on its way to
+            # the destination, and the source no longer matters.
+            given_up = m["phase"] in ("import", "swap")
+            if not (wd and wd.alive):
+                self.abort_migration(name, "destination dead")
+            elif not given_up and not (ws and ws.alive):
+                self.abort_migration(name, "source dead")
+            elif not given_up and now - m["wall0"] > self.args.migrate_timeout_s:
+                # A release nobody answers must not block every later handoff.
+                self.abort_migration(name, "timeout")
+
+    def abort_migration(self, name: str, why: str, owner: str | None = None) -> None:
+        """End a handoff without completing it. Before the source has given
+        the body up (hold, export) it stays the source's. After (import,
+        swap) it is the destination's: a destination that died with it is
+        recovered from the checkpoint once fenced, like its other bodies."""
+        m = self.migrating.pop(name, None)
+        if m is None:
+            return
+        for wid in (m["src"], m["dst"]):
+            w = self.workers.get(wid)
+            if w is not None:
+                w.hold_ms = None
+        if owner is not None:
+            self.owner[name] = owner
+        elif m["phase"] in ("import", "swap"):
+            self.owner[name] = m["dst"]
+        self.unit_targets.pop(name, None)
+        self.event(ev="migrate_abort", name=name, src=m["src"], dst=m["dst"], phase=m["phase"],
+                   why=why, owner=self.owner.get(name),
+                   wall_ms=round((time.monotonic() - m["wall0"]) * 1000, 1))
+        self.push_gates()
+
+    def lost_body(self, name: str, why: str, holder_not: Worker | None = None) -> None:
+        """A body its owner does not hold: it goes to a live worker that
+        reports holding it, else it is unhosted, and adopt_unhosted imports
+        it from its checkpoint."""
+        holder = next((o for o in self.live() if o is not holder_not and o.reported
+                       and name in o.last_ents), None)
+        self.owner[name] = holder.wid if holder is not None else UNHOSTED
+        self.unit_targets.pop(name, None)
+        self.unhosted_logged.discard(name)
+        self.event(ev="body_lost", name=name, why=why,
+                   holder=holder.wid if holder is not None else None)
+
+    def late_export(self, w: Worker, msg: dict[str, Any]) -> None:
+        """A release answered after its handoff was aborted: the body has left
+        the source. If the source still owns it, it is put back there."""
+        name = msg["name"]
+        if "wbt" not in msg and "state" not in msg:
+            self.event(ev="export_error", name=name, worker=w.wid, err=msg.get("error"), late=True)
+            return
+        self.event(ev="late_export", name=name, worker=w.wid, owner=self.owner.get(name))
+        if self.owner.get(name) != w.wid:
+            return
+        if "wbt" in msg:
+            self.checkpoints[name] = (w.world(msg["t_ms"]), msg["wbt"])
+            self.adopt_from_checkpoint(name, w.wid, "abort_restore")
+        else:
+            # A swap release parked the body as a replica on the source.
+            w.send({"type": "swap_in", "name": name, "state": msg["state"], "tag": "abort_restore"})
 
     def on_exported(self, w, msg):
         name = msg["name"]
         m = self.migrating.get(name)
-        if m and "state" in msg:
+        if m is None or m["src"] != w.wid:
+            self.late_export(w, msg)
+            return
+        if "state" in msg:
             m["export_ms"] = msg.get("export_ms")
             m["phase"] = "swap"
             m["pos_export"] = msg.get("pos")
             m["vel_export"] = msg.get("vel")
             m["t_export"] = w.world(msg["t_ms"]) if msg.get("t_ms") is not None else None
+            m["state"] = msg["state"]  # to put the body back if the destination cannot take it
             self.workers[m["dst"]].send({"type": "swap_in", "name": name, "state": msg["state"],
                                          "tag": "swap"})
             return
-        if not m or "wbt" not in msg:
-            self.event(ev="export_error", name=name, err=msg.get("error"))
+        if "wbt" not in msg:
+            # The source still holds the body, or never did ("not owned").
+            err = msg.get("error")
+            self.event(ev="export_error", name=name, worker=w.wid, err=err)
+            self.abort_migration(name, f"export error: {err}")
+            if err == "not owned" and name not in w.last_ents:
+                self.lost_body(name, "its owner answered a release with 'not owned'", holder_not=w)
             return
         m["export_ms"] = msg.get("export_ms")
         m["phase"] = "import"
@@ -804,9 +877,19 @@ class Coordinator:
         if msg.get("error"):
             # No replica after all: fall back to the last checkpoint.
             cp = self.checkpoints.get(name)
+            m = self.migrating.get(name)
             self.event(ev="swap_fallback", name=name, worker=w.wid, err=msg["error"])
+            if m is None and self.owner.get(name) != w.wid:
+                return  # not this worker's to import: that would make a second copy
             if cp is not None:
                 w.send({"type": "adopt", "name": name, "wbt": cp[1], "tag": "fallback"})
+            elif m is not None:
+                # Nothing to import here: the body goes back to its source,
+                # which keeps it parked as a replica since the swap release.
+                ws = self.workers.get(m["src"])
+                self.abort_migration(name, "no replica and no checkpoint", owner=m["src"])
+                if ws is not None and ws.alive and m.get("state") is not None:
+                    ws.send({"type": "swap_in", "name": name, "state": m["state"], "tag": "abort_restore"})
             return
         m = self.migrating.pop(name, None)
         self.owner[name] = w.wid
@@ -1356,8 +1439,15 @@ class Coordinator:
 
     def claim_resumed(self, w: Worker, names: set[str]) -> None:
         """A resuming worker's first report: it keeps what it holds unless a
-        live worker already owns it."""
+        live worker already owns it. Bodies the saved owner map gives it that
+        it does not hold are unhosted (or go to a live worker reporting
+        them): nothing else would ever re-create them."""
         w.resuming = False
+        unclaimed = sorted(n for n, o in self.owner.items()
+                           if o == w.wid and n not in names and n not in self.migrating
+                           and n not in self.pending_adopt)
+        for name in unclaimed:
+            self.lost_body(name, f"not held by its resumed owner {w.wid}", holder_not=w)
         claimed, refused = [], []
         for name in sorted(names):
             cur = self.owner.get(name)
@@ -1374,7 +1464,7 @@ class Coordinator:
                 self.restore.discard(name)
                 self.pending_adopt.pop(name, None)
                 claimed.append(name)
-        self.event(ev="resume_claim", worker=w.wid, claimed=claimed, refused=refused)
+        self.event(ev="resume_claim", worker=w.wid, claimed=claimed, refused=refused, unclaimed=unclaimed)
         if refused:
             # First claim wins: the worker drops its second copy.
             w.send({"type": "own", "names": claimed})
@@ -1747,6 +1837,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--startup-grace-s", type=float, default=120.0,
                     help="bodies whose worker has not connected by then are imported elsewhere")
     ap.add_argument("--adopt-timeout-s", type=float, default=120.0)
+    ap.add_argument("--migrate-timeout-s", type=float, default=60.0,
+                    help="a handoff whose source has not exported the body by then is aborted "
+                         "(the body stays with the source)")
     ap.add_argument("--status-listen", default="127.0.0.1:47393",
                     help="HTTP status endpoint (/status, /metrics, /healthz); '' disables it")
     ap.add_argument("--state-file", default="",
