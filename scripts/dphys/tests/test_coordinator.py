@@ -1111,11 +1111,28 @@ class CopyCountTest(QuietTest):
 
 
 def webots_dummy() -> subprocess.Popen:
-    """A process that looks like a worker's Webots (its argv[0] says so),
-    in its own session and process group, as the launcher gives each worker."""
-    return subprocess.Popen(["webots-bin", "120"], executable="sleep", start_new_session=True,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+    """A process that looks like a worker's Webots (its command line names
+    it), in its own session and process group, as the launcher gives each
+    worker. It is Python sleeping with a "webots-dummy" argument rather than
+    `sleep` under a spoofed argv[0]: a multi-call `sleep` earlier on PATH can
+    exit at once on an unknown name, and the coordinator then refuses it as
+    "not a Webots process" (seen on the hosted CI runner). Returns once
+    /proc shows the command line."""
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)", "webots-dummy"],
+                            start_new_session=True, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            with open(f"/proc/{proc.pid}/cmdline", "rb") as f:
+                if b"webots-dummy" in f.read():
+                    return proc
+        except OSError:
+            pass
+        time.sleep(0.01)
+    proc.kill()
+    proc.wait()
+    raise AssertionError("the webots dummy did not start")
 
 
 class PlannedExitEndToEndTest(unittest.TestCase):
