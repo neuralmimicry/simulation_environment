@@ -32,8 +32,9 @@ Measured:
   moving clock; after an unplanned one (the deliberate kill) every body must
   be hosted again (in one report's owners) within --rehost-s;
 - fences, Webots restarts (a worker hello with a new Webots PID) and lost
-  bodies: allowed only within --after-s of the deliberate kill or of a
-  logged worker restart of that worker; duplicate bodies, unhosted bodies,
+  bodies: allowed only within --after-s (or the record's own window_s) of
+  the deliberate kill or of a logged worker restart of that worker;
+  duplicate bodies, unhosted bodies,
   adoption timeouts;
 - ghosts: merged-view checks with a ghost node or a robot shown twice;
 - overruns: for each deliberate stall in the perturbation log, the clock
@@ -41,7 +42,8 @@ Measured:
 
 Perturbation log: JSON lines {"t": epoch_s, "kind": "coordinator_restart" |
 "coordinator_kill" | "drain" | "undrain" | "worker_restart" | "stall",
-"worker": "w3", "s": 2.0}; "start" marks the driver's start. Exit status 0
+"worker": "w3", "s": 2.0, "window_s": 3600}; "start" marks the driver's
+start; "window_s" overrides --after-s for that record. Exit status 0
 when every criterion passes, 1 otherwise, 2 on bad input.
 """
 
@@ -125,18 +127,24 @@ def summarise(events: list[dict], views: list[dict], perturbations: list[dict], 
         raise ValueError("no events in the window")
     t0, t1 = (events[0]["t"] if since is None else since), events[-1]["t"]
     marks = sorted(p["t"] for p in perturbations if p.get("kind") in PLANNED_KINDS)
-    kills = sorted(p["t"] for p in perturbations if p.get("kind") == "coordinator_kill")
-    worker_restarts = [(p["t"], p.get("worker") or None) for p in perturbations
+    def window(p: dict) -> float:
+        w = p.get("window_s")
+        return float(w) if isinstance(w, (int, float)) and w > 0 else after_s
+
+    kills = sorted((p["t"], window(p)) for p in perturbations if p.get("kind") == "coordinator_kill")
+    worker_restarts = [(p["t"], p.get("worker") or None, window(p)) for p in perturbations
                        if p.get("kind") == "worker_restart"]
 
     def near_mark(t: float) -> bool:
         return any(0.0 <= t - m <= settle_s for m in marks)
 
     def expected(t: float, worker: str | None) -> bool:
-        """Within after_s of the deliberate kill, or of a logged restart of
-        this worker (of any worker, if the record names none)."""
-        return (any(0.0 <= t - k <= after_s for k in kills)
-                or any(0.0 <= t - r <= after_s and (w is None or w == worker) for r, w in worker_restarts))
+        """Within the window (after_s, or the record's window_s) of the
+        deliberate kill, or of a logged restart of this worker (of any
+        worker, if the record names none)."""
+        return (any(0.0 <= t - k <= span for k, span in kills)
+                or any(0.0 <= t - r <= span and (w is None or w == worker)
+                       for r, w, span in worker_restarts))
 
     # Coordinator starts and holds over the whole file, so a restart's hold
     # is found even when the previous start lies before the window.
@@ -341,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="every body hosted again within this after an unplanned restart")
     ap.add_argument("--after-s", type=float, default=600.0,
                     help="fences, Webots restarts and lost bodies are expected this long after the "
-                         "deliberate kill or a logged worker restart")
+                         "deliberate kill or a logged worker restart (a record's window_s overrides it)")
     args = ap.parse_args(argv)
     try:
         events, skipped_events = load_jsonl(args.events)

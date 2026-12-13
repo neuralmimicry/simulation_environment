@@ -193,6 +193,26 @@ class SoakSummaryTest(unittest.TestCase):
         rc, s = self.run_cli(events, perturb + [{"t": t - 5, "kind": "worker_restart", "worker": "w1"}])
         self.assertEqual(rc, 0, s["criteria"])
 
+    def test_a_restart_note_can_carry_its_own_window(self) -> None:
+        # The h 12 play restarts w5, then w6: w6's fence and new Webots PID
+        # land 20 min after its note, past the default 10 min.
+        events, perturb = soak()
+        t = T0 + 20 * 3600
+        events += [{"ev": "fence", "t": t + 1200, "worker": "w1", "reason": "silent", "method": "kill",
+                    "confirmed": True},
+                   {"ev": "hello", "t": t + 1230, "worker": "w1", "arch": "arm64", "webots_pid": 9999}]
+        note = {"t": t, "kind": "worker_restart", "worker": "w1"}
+        rc, s = self.run_cli(events, perturb + [note])
+        self.assertEqual(rc, 1)
+        self.assertFalse(s["criteria"]["fences_only_after_kill"])
+        rc, s = self.run_cli(events, perturb + [dict(note, window_s=3600)])
+        self.assertEqual(rc, 0, s["criteria"])
+        # The window still names the worker: another worker's fence fails.
+        events[-2] = dict(events[-2], worker="w2")
+        rc, s = self.run_cli(events, perturb + [dict(note, window_s=3600)])
+        self.assertEqual(rc, 1)
+        self.assertFalse(s["criteria"]["fences_only_after_kill"])
+
     def test_bodies_not_hosted_after_the_kill_fail(self) -> None:
         rc, s = self.run_cli(*soak(rehost=False))
         self.assertEqual(rc, 1)

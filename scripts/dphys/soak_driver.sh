@@ -8,9 +8,12 @@
 # soak_summary.py --perturbations reads.
 #
 # usage: soak_driver.sh [--dry-run] [--hours 24] [--log FILE]
-#        soak_driver.sh [--log FILE] --note KIND [WORKER]
+#        soak_driver.sh [--log FILE] --note KIND [WORKER] [--window-s S]
 #   --note           only log a perturbation done by hand and exit, e.g.
 #                    "--note worker_restart w5" before the h 12 restart
+#   --window-s S     with --note: fences, Webots restarts and lost bodies of
+#                    that worker are expected for S seconds after the note
+#                    (soak_summary.py's --after-s otherwise, 600)
 #   --status URL     coordinator status (default http://127.0.0.1:47493)
 #   --user NAME      service user (default nm-dphys)
 #   --rotation LIST  workers to drain in turn (default w3,w5,w1,w4,w6,w2)
@@ -26,9 +29,11 @@
 # Drains never start within 5 min of a coordinator restart, nor in the hour
 # after the kill. Stop it with Ctrl-C: it undrains whatever it drained.
 # A failed curl, systemctl, podman or kill is logged ("driver_error") and the
-# soak goes on; it never stops the driver.
+# soak goes on; it never stops the driver. An undrain is retried 5 times
+# (2, 4, 8, 16 s apart); if all fail, it is logged and tried again on the
+# next pass, and the driver restarts nothing while a worker stays drained.
 set -euo pipefail
-dry=0 hours=24 log="$HOME/dphys-soak/perturbations.jsonl" note_only="" note_worker=""
+dry=0 hours=24 log="$HOME/dphys-soak/perturbations.jsonl" note_only="" note_worker="" note_window=""
 status=http://127.0.0.1:47493 svc=nm-dphys rotation=w3,w5,w1,w4,w6,w2 stall_worker=w3
 usage() { sed -n '/^# Drive/,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0" >&2; exit 2; }
 while [ $# -gt 0 ]; do
@@ -37,6 +42,9 @@ while [ $# -gt 0 ]; do
     --note)
       note_only=${2:?--note needs a kind}; shift 2
       if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then note_worker=$1; shift; fi ;;
+    --window-s)
+      note_window=${2:?--window-s needs seconds}; shift 2
+      case "$note_window" in ''|*[!0-9]*) echo "--window-s takes whole seconds" >&2; exit 2 ;; esac ;;
     --hours) hours=$2; shift 2 ;;
     --log) log=$2; shift 2 ;;
     --status) status=$2; shift 2 ;;
@@ -46,13 +54,19 @@ while [ $# -gt 0 ]; do
     *) usage ;;
   esac
 done
+if [ -n "$note_window" ] && [ -z "$note_only" ]; then echo "--window-s goes with --note" >&2; exit 2; fi
 mkdir -p "$(dirname "$log")"
 IFS=, read -r -a workers <<< "$rotation"
 uid=$(id -u "$svc" 2>/dev/null || echo 0)
-drained=""
+drained="" drain_checked=""
 
-note() { printf '{"t": %s, "kind": "%s", "worker": "%s"}\n' "$(date +%s.%N)" "$1" "${2:-}" >> "$log"; echo "$(date -u +%H:%M:%S) $1 ${2:-}"; }
-if [ -n "$note_only" ]; then note "$note_only" "$note_worker"; exit 0; fi
+note() {
+  local extra=""
+  if [ -n "${3:-}" ]; then extra=", \"window_s\": $3"; fi
+  printf '{"t": %s, "kind": "%s", "worker": "%s"%s}\n' "$(date +%s.%N)" "$1" "${2:-}" "$extra" >> "$log"
+  echo "$(date -u +%H:%M:%S) $1 ${2:-}"
+}
+if [ -n "$note_only" ]; then note "$note_only" "$note_worker" "$note_window"; exit 0; fi
 # A transient failure is logged and the soak goes on.
 run() {
   if [ "$dry" = 1 ]; then echo "  would run: $*"; return 0; fi
@@ -66,9 +80,24 @@ run() {
 }
 as_svc() { run sudo -u "$svc" env XDG_RUNTIME_DIR="/run/user/$uid" "$@"; }
 post() { run curl -fsS -X POST "$status/$1?worker=$2" -o /dev/null; }
+# A worker left drained stays empty for the rest of the soak, so an undrain
+# is retried with a backoff; returns 1 (and logs driver_error) if all fail.
+undrain() {
+  if [ "$dry" = 1 ]; then echo "  would run: curl -X POST $status/undrain?worker=$1"; return 0; fi
+  local try rc=0
+  for try in 1 2 3 4 5; do
+    rc=0
+    curl -fsS -X POST "$status/undrain?worker=$1" -o /dev/null || rc=$?
+    if [ "$rc" = 0 ]; then return 0; fi
+    echo "$(date -u +%H:%M:%S) undrain $1 failed (rc $rc), try $try of 5" >&2
+    if [ "$try" -lt 5 ]; then sleep $((1 << try)); fi
+  done
+  printf '{"t": %s, "kind": "driver_error", "rc": %s, "what": "undrain %s after 5 tries"}\n' "$(date +%s.%N)" "$rc" "$1" >> "$log"
+  return 1
+}
 owns() { curl -fsS "$status/status" 2>/dev/null | python3 -c "import json,sys; print(len(json.load(sys.stdin)['workers'].get(sys.argv[1], {}).get('owns', ['?'])))" "$1" 2>/dev/null || echo "?"; }
 worker_field() { curl -fsS "$status/status" | python3 -c "import json,sys; print(json.load(sys.stdin)['workers'][sys.argv[1]][sys.argv[2]])" "$1" "$2"; }
-cleanup() { if [ -n "$drained" ]; then post undrain "$drained" || true; note undrain "$drained"; fi; }
+cleanup() { if [ -n "$drained" ] && undrain "$drained"; then note undrain "$drained"; fi; }
 trap cleanup EXIT
 
 [ "$dry" = 1 ] || note start  # soak_summary.py's window starts here
@@ -102,11 +131,15 @@ while [ "$(date +%s)" -lt "$end" ]; do
   after_kill=$(( killed == 1 && min < 765 + 60 ))
   if [ -z "$drained" ] && [ "$min" -ge "$next_drain" ] && [ "$near_restart" = 0 ] && [ "$after_kill" = 0 ]; then
     w=${workers[$((i % ${#workers[@]}))]}; i=$((i + 1))
-    note drain "$w"; post drain "$w"; drained=$w drain_at=$min
+    note drain "$w"; post drain "$w"; drained=$w drain_at=$min drain_checked=""
     next_drain=$((next_drain + 30))
   elif [ -n "$drained" ] && [ "$min" -ge $((drain_at + 10)) ]; then
-    if [ "$dry" = 1 ] || [ "$(owns "$drained")" = 0 ]; then note drained_empty "$drained"; else note drain_incomplete "$drained"; fi
-    post undrain "$drained"; note undrain "$drained"; drained=""
+    if [ -z "$drain_checked" ]; then
+      if [ "$dry" = 1 ] || [ "$(owns "$drained")" = 0 ]; then note drained_empty "$drained"; else note drain_incomplete "$drained"; fi
+      drain_checked=1
+    fi
+    # Still drained if every try failed: the next pass tries again.
+    if undrain "$drained"; then note undrain "$drained"; drained=""; fi
   fi
   if [ "$dry" = 1 ]; then echo "  (dry run: one pass)"; break; fi
   sleep 20

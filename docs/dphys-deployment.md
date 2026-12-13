@@ -918,10 +918,13 @@ on; only Ctrl-C stops the driver.
 | h 6:40 and h 18:40 | stop w3's Webots for 2 s (`kill -STOP`, `kill -CONT`) | overrun behaviour under the coordinator |
 | hourly at :50 | on qc03, in the merger's container (it has the `websockets` the checker needs): `sudo -u nm-dphys env XDG_RUNTIME_DIR=/run/user/$(id -u nm-dphys) podman exec nm-dphys-merger python3 /opt/nm-dphys/project/scripts/dphys/check_merged_view.py ws://127.0.0.1:47492 60 > ~/dphys-soak/views/$(date +%H%M).json` | ghosts, avatars shown twice, unknown update ids |
 | hourly | `podman stats --no-stream` as `nm-dphys` on each host, plus `free -m` and `uptime`; on sm01 also `systemctl show aarnn-node -p MemoryCurrent` and `squeue -w sm01` | memory growth, host load, the stop rule on sm01 |
-| h 12 | the amd64 repro was SAFE (13 December), so rerun the play on sm01 with ghost removal on for amd64, from `swarmhpc/ansible` with the environment of the start (`ANSIBLE_CONFIG`, `ANSIBLE_LOG_PATH`): `/usr/bin/ansible-playbook -i inventory/webots-dphys-soak webots_distributed_physics_site.yml --limit sm01 -e webots_dphys_enable=true -e webots_dphys_restart=true -e '{"webots_dphys_ghost_removal": {"aarch64": "auto", "x86_64": "auto"}}'`. It drains, restarts and undrains w5, then w6. It pulls nothing, so it needs no registry credential; it uses the pinned source ref; sm01's memory guard applies (30 GiB, the workers' slice counted as available). Log it first, from the deployed project directory on qc03: `scripts/dphys/soak_driver.sh --note worker_restart w5` and `... --note worker_restart w6`. Without those records the summary fails the two workers' fences and new Webots PIDs. Each restarted worker starts its clock at 0 and joins with a clock offset (`clock_align` events; "World clock and worker clocks" above); the world does not wait for it | ghost removal on amd64; a fresh worker joining a running world |
+| h 12 | the amd64 repro was SAFE (13 December), so rerun the play on sm01 with ghost removal on for amd64, from `swarmhpc/ansible` with the environment of the start (`ANSIBLE_CONFIG`, `ANSIBLE_LOG_PATH`): `/usr/bin/ansible-playbook -i inventory/webots-dphys-soak webots_distributed_physics_site.yml --limit sm01 -e webots_dphys_enable=true -e webots_dphys_restart=true -e '{"webots_dphys_ghost_removal": {"aarch64": "auto", "x86_64": "auto"}}'`. It drains, restarts and undrains w5, then w6. It pulls nothing, so it needs no registry credential; it uses the pinned source ref; sm01's memory guard applies (30 GiB, the workers' slice counted as available). Log it first, from the deployed project directory on qc03: `scripts/dphys/soak_driver.sh --note worker_restart w5 --window-s 3600` and `... --note worker_restart w6 --window-s 3600`. w6 restarts only after w5 has drained, restarted and rejoined, so its fence and new Webots PID can come well past the default 10 min; the hour covers both workers even if every wait in the play runs to its timeout (about 46 min). Without those records the summary fails the two workers' fences and new Webots PIDs. Each restarted worker starts its clock at 0 and joins with a clock offset (`clock_align` events; "World clock and worker clocks" above); the world does not wait for it | ghost removal on amd64; a fresh worker joining a running world |
 
 The driver never starts a drain within 5 min of a coordinator restart, nor
-in the hour after the kill. It undrains on exit.
+in the hour after the kill. It undrains on exit. A failed undrain is tried
+5 times, 2, 4, 8 and 16 s apart; if every try fails it logs a
+`driver_error` and tries again on the next pass, and starts no restart,
+kill or drain while the worker stays drained.
 
 ### What to measure
 
@@ -982,7 +985,7 @@ every criterion passes.
 | handoffs | at least 50 arm64-to-amd64 and 50 amd64-to-arm64; at least 3 worm handoffs (export/import); aborts at most 2 %; p95 wall time at most 2 s |
 | ghosts | no ghost node and no robot shown twice in any hourly view check; no `duplicate_body` event |
 | coordinator restarts | at least 10 planned restarts. In each, no worker's Webots restarts (same PIDs), the `exit_hold` lists no handoff in flight, and the world pauses at most 30 s. The only unplanned restart is the deliberate kill, after which every body is hosted again (all in one report's owners) within 10 min |
-| fencing | fences, Webots restarts (a new Webots PID) and lost bodies (`body_lost`) only within 10 min of the deliberate kill or of a logged restart of that worker (h 12); no adoption timeout |
+| fencing | fences, Webots restarts (a new Webots PID) and lost bodies (`body_lost`) only within 10 min of the deliberate kill or of a logged restart of that worker (h 12; or within the note's `--window-s`); no adoption timeout |
 | memory | each worker's memory at h 23 within 20 % of h 2, and below its 3 GB cap |
 | neighbours | no `mn-*` or `gail-*` job on qc03, qc04 or sm01 slower than usual by more than its normal spread; sm01's stop rule never fired; `aarnn-node` on sm01 never reached its `MemoryHigh` |
 | overruns | recorded, not pass or fail. If R2027a never catches up after a stall while R2025a does, decide before the cut-over whether the coordinator should compensate (for example by pacing the window to wall time) |
@@ -1018,8 +1021,10 @@ A failed criterion stops the cut-over. Fix it, then run the soak again.
   The 13 December fixes after an independent review (branch
   `fix/dphys-soak-blockers`): no fencing on a planned exit, per-worker
   clock offsets, aborted handoffs, unclaimed bodies on resume, kill-target
-  checks, and the stricter summary and tolerant driver. 114 unit tests
-  pass.
+  checks, and the stricter summary and tolerant driver. After a second
+  review: the owner map follows the workers' reports (`body_found`,
+  `duplicate_adopt`), restart notes carry their own window, and the
+  driver retries a failed undrain. 123 unit tests pass.
 - **Fork release:** neuralmimicry/webots `nm-r2027a-acoustics-1` (merge
   commit 2ee9256c, release run 48983263487). `dphys-images.yml` builds the
   images from its x86_64 and aarch64 tarballs, and swarmhpc#398 pins the
