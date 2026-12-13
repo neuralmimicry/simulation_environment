@@ -285,6 +285,40 @@ class RestartSafetyTest(QuietTest):
             self.assertEqual(r.balancer.correction["w1"], 0.8)
             self.assertEqual(r.restore, {FLY_N})
 
+    def test_periodic_saves_skip_unchanged_state_and_throttle_fsync(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/coordinator-state.json"
+            c = make("--state-file", path, "--state-fsync-s", "30")
+            writes: list[bool] = []
+            real = co.Coordinator.write_atomic
+
+            def spy(p: str, data: bytes, durable: bool = True) -> None:
+                writes.append(durable)
+                real(p, data, durable)
+
+            c.write_atomic = spy  # type: ignore[method-assign]
+
+            async def save() -> None:
+                c.save_state_soon()
+                if c.save_task is not None:
+                    await c.save_task
+                await asyncio.sleep(0)
+
+            async def go() -> None:
+                await save()
+                await save()  # nothing changed
+                c.checkpoints[FLY_N] = (1.0, "Robot { }")
+                await save()  # changed, but fsynced 30 s ago at most
+                c.last_fsync -= 31.0
+                c.checkpoints[FLY_N] = (2.0, "Robot { }")
+                await save()
+
+            asyncio.run(go())
+            self.assertEqual(writes, [True, False, True])
+            c.save_state_now()  # exit: always fsynced
+            self.assertEqual(writes[-1], True)
+            self.assertEqual(make("--state-file", path).checkpoints[FLY_N], (2.0, "Robot { }"))
+
     def test_unreadable_state_starts_from_config(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             path = f"{d}/coordinator-state.json"

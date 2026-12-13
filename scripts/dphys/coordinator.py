@@ -248,6 +248,8 @@ class Coordinator:
         self.group_logged: dict[str, float] = {}
         self.loop_tick = time.monotonic()
         self.last_saved = 0.0
+        self.last_fsync = -math.inf
+        self.last_state_body = b""  # last state written, without its save time
         self.save_task: asyncio.Future[None] | None = None
         self.world_t_ms: float | None = None
         self.world_pace: float | None = None
@@ -1156,9 +1158,11 @@ class Coordinator:
         }
 
     @staticmethod
-    def write_atomic(path: str, data: bytes) -> None:
-        """Write, fsync, rename and fsync the directory: a crash leaves the
-        old file or the new one, never a torn one."""
+    def write_atomic(path: str, data: bytes, durable: bool = True) -> None:
+        """Write to a temporary file and rename it over the old one: a crash
+        of this process leaves the old file or the new one, never a torn one.
+        durable: also fsync the file and the directory, so a crash of the
+        host keeps the new file too."""
         directory = os.path.dirname(os.path.abspath(path))
         tmp = f"{path}.tmp.{os.getpid()}"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1166,7 +1170,8 @@ class Coordinator:
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
                 f.flush()
-                os.fsync(f.fileno())
+                if durable:
+                    os.fsync(f.fileno())
             os.replace(tmp, path)
         except BaseException:
             try:
@@ -1174,22 +1179,39 @@ class Coordinator:
             except OSError:
                 pass
             raise
+        if not durable:
+            return
         dfd = os.open(directory, os.O_RDONLY)
         try:
             os.fsync(dfd)
         finally:
             os.close(dfd)
 
+    def encode_state(self) -> tuple[bytes, bytes]:
+        """(content without the save time, the document to write)."""
+        doc = self.state_doc()
+        saved_at = doc.pop("saved_at")
+        body = json.dumps(doc, separators=(",", ":")).encode()
+        return body, json.dumps({"saved_at": saved_at, **doc}, separators=(",", ":")).encode()
+
     def save_state_soon(self) -> None:
-        """Encode now, write in a thread; one write at a time."""
+        """Encode now, write in a thread; one write at a time. Skipped when
+        nothing changed; fsynced at most every --state-fsync-s (the
+        periodic writes only guard against this process crashing; the save
+        on exit is always fsynced)."""
         if self.save_task is not None and not self.save_task.done():
             return
-        data = json.dumps(self.state_doc(), separators=(",", ":")).encode()
+        body, data = self.encode_state()
+        if body == self.last_state_body:
+            return
+        now = time.monotonic()
+        durable = now - self.last_fsync >= self.args.state_fsync_s
         loop = asyncio.get_running_loop()
-        self.save_task = loop.run_in_executor(None, self.write_atomic, self.args.state_file, data)
-        self.save_task.add_done_callback(self._saved)
+        self.save_task = loop.run_in_executor(None, self.write_atomic, self.args.state_file, data, durable)
+        self.save_task.add_done_callback(lambda fut: self._saved(fut, body, durable, now))
 
-    def _saved(self, fut: asyncio.Future[None]) -> None:
+    def _saved(self, fut: asyncio.Future[None], body: bytes = b"", durable: bool = True,
+               started: float = 0.0) -> None:
         if fut.cancelled():
             return
         err = fut.exception()
@@ -1197,11 +1219,15 @@ class Coordinator:
             self.event(ev="state_save_error", err=str(err))
         else:
             self.last_saved = time.monotonic()
+            self.last_state_body = body
+            if durable:
+                self.last_fsync = started
 
     def save_state_now(self) -> None:
         try:
-            self.write_atomic(self.args.state_file,
-                              json.dumps(self.state_doc(), separators=(",", ":")).encode())
+            body, data = self.encode_state()
+            self.write_atomic(self.args.state_file, data)
+            self.last_state_body, self.last_fsync = body, time.monotonic()
             self.event(ev="state_saved", path=self.args.state_file, bodies=len(self.checkpoints))
         except OSError as e:
             self.event(ev="state_save_error", err=str(e))
@@ -1844,7 +1870,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help="HTTP status endpoint (/status, /metrics, /healthz); '' disables it")
     ap.add_argument("--state-file", default="",
                     help="owner map, checkpoints and balancer state, saved for restarts")
-    ap.add_argument("--state-save-s", type=float, default=2.0)
+    ap.add_argument("--state-save-s", type=float, default=2.0,
+                    help="seconds between state writes (skipped when nothing changed)")
+    ap.add_argument("--state-fsync-s", type=float, default=30.0,
+                    help="periodic state writes are fsynced at most this often; the write on exit "
+                         "always is")
     ap.add_argument("--exit-hold-s", type=float, default=30.0,
                     help="lease hold sent to the workers on SIGTERM, so they wait for the restarted "
                          "coordinator instead of fencing themselves; 0: no hold (workers fence)")

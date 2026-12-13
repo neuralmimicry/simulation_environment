@@ -469,6 +469,14 @@ as long as the world had already run: the world froze. Now:
     their bodies from the state file's checkpoints (at most 1 s old).
     Expect about a minute for that path: Webots start, world load and
     imports.
+  - The state file is rewritten every `--state-save-s` (2 s) when it has
+    changed, by an atomic rename. To spare the disk, those periodic writes
+    are fsynced at most every `--state-fsync-s` (30 s); the write on exit
+    always is. A coordinator crash or SIGKILL loses nothing written, since
+    the page cache survives the process. A crash of the host can roll the
+    file back to the last fsynced copy (on a filesystem that does not
+    flush on rename-over, possibly to an unreadable file, and then the
+    coordinator starts from the config).
   - A crash, SIGKILL or a wedged event loop that misses SIGTERM still
     fences every worker, deliberately, so no body runs twice.
     `TimeoutStopSec=30` leaves room for the drain and the save.
