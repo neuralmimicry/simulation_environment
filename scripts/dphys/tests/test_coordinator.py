@@ -10,8 +10,13 @@ import asyncio
 import contextlib
 import io
 import json
+import os
+import signal
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -425,6 +430,205 @@ class LeaseHoldTest(QuietTest):
         self.assertEqual(c.owner[BALL], "w1")
         own = [m for m in writer.sent if m["type"] == "own"]
         self.assertEqual(own, [{"type": "own", "names": [BALL]}])  # it drops its FLY_N copy
+
+
+def webots_dummy() -> subprocess.Popen:
+    """A process that looks like a worker's Webots (its argv[0] says so),
+    in its own session and process group, as the launcher gives each worker."""
+    return subprocess.Popen(["webots-bin", "120"], executable="sleep", start_new_session=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+
+
+class PlannedExitEndToEndTest(unittest.TestCase):
+    """The real coordinator process, a socket client acting as a worker on
+    the same host, and SIGTERM: the planned exit must leave the worker's
+    Webots running (finding: asyncio.run's teardown fenced it)."""
+
+    def test_sigterm_holds_and_never_kills_a_local_worker(self) -> None:
+        here = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as d:
+            cfg = {"cells": CFG["cells"], "cell_worker": {"west": "w0", "east": "w0"},
+                   "initial_owner": {FLY_N: "w0"}}
+            Path(d, "cfg.json").write_text(json.dumps(cfg))
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            dummy = webots_dummy()
+            coord = subprocess.Popen(
+                [sys.executable, str(here / "coordinator.py"), "--config", f"{d}/cfg.json",
+                 "--listen", f"127.0.0.1:{port}", "--status-listen", "", "--state-file",
+                 f"{d}/state.json", "--events", f"{d}/events.jsonl", "--exit-drain-s", "0.3",
+                 "--exit-hold-s", "30", "--startup-grace-s", "100", "--checkpoint-s", "0.2"],
+                cwd=str(here), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
+            sock = None
+            try:
+                for _ in range(100):
+                    try:
+                        sock = socket.create_connection(("127.0.0.1", port), timeout=1)
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+                assert sock is not None, "coordinator did not listen"
+                got: list[dict] = []
+
+                def read() -> None:
+                    buf = b""
+                    while True:
+                        try:
+                            chunk = sock.recv(1 << 16)
+                        except OSError:
+                            return
+                        if not chunk:
+                            return
+                        buf += chunk
+                        while b"\n" in buf:
+                            line, buf = buf.split(b"\n", 1)
+                            got.append(json.loads(line))
+
+                threading.Thread(target=read, daemon=True).start()
+
+                def send(msg: dict) -> None:
+                    sock.sendall((json.dumps(msg) + "\n").encode())
+
+                send({"type": "hello", "worker": "w0", "host": "localhost", "basic_ms": 8,
+                      "agent_ms": 32, "webots_pid": dummy.pid, "pgid": os.getpgid(dummy.pid),
+                      "own_applied": False, "t_ms": 0.0})
+                t = 0.0
+                for i in range(20):
+                    t += 32.0
+                    send({"type": "state", "t_ms": t, "pace": 1.0, "own_applied": True,
+                          "ents": {FLY_N: {"p": [-5.0, 5.0, 0.1], "v": [0, 0, 0]}}})
+                    if i == 5:
+                        send({"type": "checkpoint", "t_ms": t, "states": {FLY_N: "Robot { }"}})
+                    time.sleep(0.03)
+                coord.send_signal(signal.SIGTERM)
+                self.assertEqual(coord.wait(timeout=20), 0)
+                time.sleep(0.3)
+                self.assertIsNone(dummy.poll(), "the planned exit killed the held worker's Webots")
+                self.assertIn("hold", [m.get("type") for m in got])
+                events = [json.loads(x) for x in Path(d, "events.jsonl").read_text().splitlines()]
+                names = [e["ev"] for e in events]
+                after = names[names.index("exit_hold"):]
+                self.assertIn("state_saved", after)
+                self.assertFalse({"fence", "worker_disconnected", "worker_dead"} & set(after))
+                state = json.loads(Path(d, "state.json").read_text())
+                self.assertEqual(state["owner"], {FLY_N: "w0"})
+                self.assertIn(FLY_N, state["checkpoints"])
+            finally:
+                if sock is not None:
+                    sock.close()
+                for proc in (coord, dummy):
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait()
+
+
+class FenceTargetTest(QuietTest):
+    """A local worker's Webots is killed only if the hello's pid names a
+    Webots process of the coordinator's own user."""
+
+    def fence_local(self, c: co.Coordinator, proc: subprocess.Popen) -> tuple[bool, str]:
+        add_worker(c, "w0", "localhost", "amd64", 2.0)
+        w = c.workers["w0"]
+        w.webots_pid, w.pgid = proc.pid, os.getpgid(proc.pid)
+        return asyncio.run(c.kill_worker(w))
+
+    def test_refuses_a_process_that_is_not_webots(self) -> None:
+        c = make()
+        proc = subprocess.Popen(["sleep", "60"], start_new_session=True, stdout=subprocess.DEVNULL)
+        try:
+            ok, how = self.fence_local(c, proc)
+            self.assertFalse(ok)
+            self.assertIn("refused", how)
+            self.assertIsNone(proc.poll())
+        finally:
+            proc.kill()
+            proc.wait()
+
+    def test_kills_a_webots_process(self) -> None:
+        c = make()
+        proc = webots_dummy()
+        try:
+            self.assertEqual(self.fence_local(c, proc), (True, "kill"))
+            proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+
+    def test_ssh_fence_ends_options_before_the_host(self) -> None:
+        c = make()
+        add_worker(c, "w0", "-oProxyCommand=evil", "amd64", 2.0)
+        w = c.workers["w0"]
+        w.webots_pid = 1234
+        seen: list[tuple] = []
+
+        async def fake_exec(*argv, **_kw):
+            seen.append(argv)
+            raise OSError("no ssh here")
+
+        orig = asyncio.create_subprocess_exec
+        asyncio.create_subprocess_exec = fake_exec  # type: ignore[assignment]
+        try:
+            self.assertEqual(asyncio.run(c.kill_worker(w)), (False, "ssh failed"))
+        finally:
+            asyncio.create_subprocess_exec = orig  # type: ignore[assignment]
+        argv = seen[0]
+        self.assertEqual(argv[argv.index("--") + 1], "-oProxyCommand=evil")
+
+
+class LinkHygieneTest(QuietTest):
+    def test_closed_observer_is_removed(self) -> None:
+        c = make()
+        run_session(c, [{"type": "observe"}])
+        self.assertEqual(c.observers, [])
+
+    def test_observer_whose_send_fails_is_dropped(self) -> None:
+        class Broken(FakeWriter):
+            def write(self, data: bytes) -> None:
+                raise ConnectionResetError("gone")
+
+        c = make()
+        c.observers.append(Broken())
+        c.broadcast_world()
+        self.assertEqual(c.observers, [])
+
+    def test_bad_line_closes_only_that_link(self) -> None:
+        c = make()
+        writer = FakeWriter()
+
+        async def go() -> None:
+            reader = asyncio.StreamReader()
+            reader.feed_data(b"{not json\n")
+            reader.feed_eof()
+            await c.handle(reader, writer)  # type: ignore[arg-type]
+
+        asyncio.run(go())
+        self.assertEqual(c.links, 0)
+
+    def test_connection_cap(self) -> None:
+        c = make("--max-links", "0")
+
+        class Closable(FakeWriter):
+            closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+            def get_extra_info(self, _key: str) -> None:
+                return None
+
+        writer = Closable()
+
+        async def go() -> None:
+            reader = asyncio.StreamReader()
+            reader.feed_eof()
+            await c.handle(reader, writer)  # type: ignore[arg-type]
+
+        asyncio.run(go())
+        self.assertTrue(writer.closed)
 
 
 class StatusTest(QuietTest):

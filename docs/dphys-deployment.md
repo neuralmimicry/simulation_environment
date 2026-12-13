@@ -123,10 +123,19 @@ A Webots container also needs:
     calibration cache use the name. `NM_DPHYS_HOST` overrides it when
     `--uts=host` is not wanted.
   - The coordinator also runs with `--pid=host`, so it can kill a worker on
-    its own host by PID. A worker on another host is fenced by ssh, which
+    its own host by PID. It kills only a process whose
+    `/proc/PID/cmdline` names Webots and whose owner is the coordinator's
+    own user, and the process group only if it is that process's group.
+    Otherwise it logs `fence_refused` and waits out the worker's lease.
+  - A worker on another host is fenced by ssh (`ssh ... -- HOST`), which
     needs an ssh client and keys between the service users. The role sets
     up neither, so remote workers are fenced by their lease: still safe,
     but slower (4 s, or 31 s while busy).
+  - The worker port accepts at most `--max-links` (64) connections at once.
+    A new connection must send its hello, or `observe`, within
+    `--hello-timeout-s` (10 s) in a line under 64 KiB. A malformed line
+    closes only its own link. The port has no authentication, so a
+    firewall must limit it to the worker hosts.
 - **A persistent Webots asset cache** at
   `/root/.cache/Cyberbotics/Webots/assets`, shared by the host's workers.
   R2027a downloads the official PROTOs a world names, such as `Nao` and
@@ -388,6 +397,12 @@ back to it.
   - It then sends every live worker `{"type": "hold", "s": 30}`
     (`--exit-hold-s`), saves the state file and exits. The `exit_hold`
     event lists the held workers and any handoff still in flight.
+  - From SIGTERM on, the coordinator declares no worker dead and fences
+    nobody: not a silent worker, and not a worker whose link closes as the
+    process ends. Until 13 December the links closing during the exit
+    marked every worker dead, and the fence SIGKILLed the Webots of every
+    worker on the coordinator's own host. Any other exit of the process
+    fences nobody either: without a hold, the workers fence themselves.
   - A held worker waits at its clock gate, does not fence when its link
     drops, and keeps reconnecting. The first lease on the new connection
     ends the hold. The restarted coordinator resumes each worker from its

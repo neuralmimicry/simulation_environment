@@ -192,6 +192,7 @@ class Coordinator:
         self.replica_needed = {}  # (wid, name) -> last wall time it was a likely owner
         self.yaw = {}
         self.observers = []
+        self.links = 0  # open TCP connections (workers and observers)
         self.fence_tasks = set()
         # Balanced placement.
         self.placement = args.placement
@@ -587,6 +588,9 @@ class Coordinator:
         line = (json.dumps({"type": "owners", "owners": self.owner}, separators=(",", ":")) + "\n").encode()
         for ob in list(self.observers):
             try:
+                closing = getattr(ob, "is_closing", None)
+                if closing is not None and closing():
+                    raise ConnectionError("observer closed")
                 ob.write(line)
             except Exception:
                 self.observers.remove(ob)
@@ -767,6 +771,10 @@ class Coordinator:
 
     # ----- failure handling
     def reap(self):
+        if self.stopping:
+            # A planned exit holds the workers; a silent one is the next
+            # coordinator's to judge, never fenced on the way out.
+            return
         now = time.monotonic()
         for w in list(self.workers.values()):
             # A busy worker, or one still starting (ghost imports, first
@@ -890,31 +898,61 @@ class Coordinator:
         except (OSError, IndexError):
             return False
 
+    @staticmethod
+    def webots_process(pid: int) -> str | None:
+        """None if pid is a Webots process of this coordinator's user, else
+        why it is not. A hello's pid is never trusted blindly: a stale or
+        forged one must not make the coordinator kill an unrelated process."""
+        try:
+            st = os.stat(f"/proc/{pid}")
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmdline = f.read()
+        except OSError:
+            return "no such process"
+        if st.st_uid != os.geteuid():
+            return f"owned by uid {st.st_uid}"
+        if b"webots" not in cmdline.lower():
+            return "not a Webots process"
+        return None
+
     async def kill_worker(self, w):
-        if not w.webots_pid:
+        try:
+            pid, pg = int(w.webots_pid or 0), int(w.pgid or 0)
+        except (TypeError, ValueError):
+            return False, "bad pid"
+        if pid <= 1:
             return False, "no pid"
         local = w.host in (socket.gethostname(), "localhost", "127.0.0.1")
         if local:
-            own_group = os.getpgid(0)
-            for target, kill in ((w.pgid, os.killpg), (w.webots_pid, os.kill)):
-                if not target or (kill is os.killpg and target == own_group):
+            if not self.pid_running(pid):
+                return True, "gone"
+            why = self.webots_process(pid)
+            if why is not None:
+                self.event(ev="fence_refused", worker=w.wid, webots_pid=pid, why=why)
+                return False, f"refused ({why})"
+            # The group only if it is Webots' own, and never this process's.
+            try:
+                group_ok = pg > 1 and pg != os.getpgid(0) and os.getpgid(pid) == pg
+            except OSError:
+                group_ok = False
+            for target, kill in ((pg if group_ok else 0, os.killpg), (pid, os.kill)):
+                if not target:
                     continue
                 try:
                     kill(target, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):
                     pass
             for _ in range(100):
-                if not self.pid_running(w.webots_pid):
+                if not self.pid_running(pid):
                     return True, "kill"
                 await asyncio.sleep(0.05)
             return False, "kill unconfirmed"
-        pid, pg = int(w.webots_pid), int(w.pgid or 0)
         script = (f"[ {pg} -gt 1 ] && kill -KILL -- -{pg} 2>/dev/null; kill -KILL {pid} 2>/dev/null; "
                   f"for i in $(seq 50); do s=$(ps -o stat= -p {pid}); "
                   f"case \"$s\" in ''|Z*) exit 0;; esac; sleep 0.1; done; exit 1")
         try:
             proc = await asyncio.create_subprocess_exec(
-                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", w.host, script,
+                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "--", w.host, script,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
             rc = await asyncio.wait_for(proc.wait(), 15.0)
         except (OSError, asyncio.TimeoutError):
@@ -1272,15 +1310,28 @@ class Coordinator:
 
     async def handle(self, reader, writer):
         w = None
+        if self.links >= self.args.max_links:
+            self.event(ev="link_refused", peer=str(writer.get_extra_info("peername")), links=self.links)
+            writer.close()
+            return
+        self.links += 1
         try:
             while True:
-                line = await reader.readline()
+                if w is None and writer not in self.observers:
+                    # A peer names itself (hello or observe) at once, in a
+                    # short line; an idle or oversized one is dropped.
+                    line = await asyncio.wait_for(reader.readline(), self.args.hello_timeout_s)
+                    if len(line) > 65536:
+                        raise ValueError("first line too long")
+                else:
+                    line = await reader.readline()
                 if not line:
                     break
                 msg = json.loads(line)
                 t = msg.get("type")
                 if t == "observe":
-                    self.observers.append(writer)
+                    if writer not in self.observers:
+                        self.observers.append(writer)
                     writer.write((json.dumps({"type": "owners", "owners": self.owner}) + "\n").encode())
                     continue
                 if t == "hello":
@@ -1410,10 +1461,21 @@ class Coordinator:
                         if (self.owner.get(name) == w.wid or name not in self.checkpoints
                                 or (m is not None and m["dst"] == w.wid)):
                             self.checkpoints[name] = (msg["t_ms"], wbt)
-        except (ConnectionError, json.JSONDecodeError) as e:
-            self.event(ev="link_error", worker=w.wid if w else None, err=str(e))
+        except (ConnectionError, ValueError, KeyError, TypeError, asyncio.TimeoutError) as e:
+            # ValueError: bad JSON, or a line over the stream limit.
+            self.event(ev="link_error", worker=w.wid if w else None, err=f"{type(e).__name__}: {e}")
         finally:
-            if w is not None and self.workers.get(w.wid) is w and w.alive:
+            self.links -= 1
+            if writer in self.observers:
+                self.observers.remove(writer)
+            if w is None or self.workers.get(w.wid) is not w or not w.alive:
+                pass
+            elif self.stopping:
+                # A planned exit: the worker is on a lease hold, waiting for
+                # the restarted coordinator. Its link closing as this process
+                # ends is no death, and a held worker is never fenced.
+                pass
+            else:
                 w.alive = False
                 self.event(ev="worker_disconnected", worker=w.wid, last_t_ms=w.t_ms)
                 self.start_fence(w, "disconnected")
@@ -1617,6 +1679,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "coordinator instead of fencing themselves; 0: no hold (workers fence)")
     ap.add_argument("--exit-drain-s", type=float, default=15.0,
                     help="on SIGTERM, how long to wait for handoffs in flight before the hold")
+    ap.add_argument("--max-links", type=int, default=64,
+                    help="open worker and observer connections accepted at once")
+    ap.add_argument("--hello-timeout-s", type=float, default=10.0,
+                    help="a new connection must name itself (hello or observe) within this")
     return ap
 
 
@@ -1652,6 +1718,10 @@ async def main() -> None:
     await asyncio.wait({control, stopper}, return_when=asyncio.FIRST_COMPLETED)
     if stop.is_set() and not control.done():
         await c.prepare_exit()  # the control loop keeps handoffs moving meanwhile
+    # Whatever ends this process, it fences nobody on the way out: asyncio.run
+    # cancels the open worker links below, and a held worker must survive
+    # that. Without a hold the workers fence themselves (their lease).
+    c.stopping = True
     control.cancel()
     stopper.cancel()
     for srv in servers:
