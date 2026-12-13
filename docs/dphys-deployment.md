@@ -103,14 +103,19 @@ In short:
   - Once the source has exported the body, only the destination matters.
     If it dies, the body is counted as its, and it is recovered from the
     exported checkpoint once the destination is fenced.
-- **Owner map follows the reports.** A live worker that reports a body
-  the owner map gives to nobody (`-`), to a dead or resuming worker, or to
-  another worker's pending import takes it (`body_found`), and that
-  import is cancelled. A copy that lands anyway, or any adoption nobody
-  asked for while a live owner holds the body, is removed again
-  (`duplicate_adopt`, then a `drop` release). Unhosted bodies are imported
-  only if no live worker reports them. A worker asked to import a body it
-  already holds answers at once (`adopted`, mode `already`).
+- **Owner map follows the reports: the first live copy wins.** A live
+  worker that reports a body (or answers an import nobody asked for now)
+  keeps it if the owner map gives it to nobody (`-`), to a dead or
+  resuming worker, or to another worker's import that has not landed
+  (`body_found`); that import is cancelled. A copy that lands while
+  another live worker holds the body is removed again (`duplicate_adopt`,
+  then a `drop` release). A copy being dropped is no holder: it is not
+  reported as a duplicate, and no path gives it the body. If the drop
+  removed the last copy (the holder died meanwhile), the dropped copy is
+  imported back (`drop_restore`); otherwise `drop_done`. Unhosted bodies
+  are imported only if no live worker reports them. A worker asked to
+  import a body it already holds answers at once (`adopted`, mode
+  `already`); a handoff completed that way is not counted as a handoff.
   - A swap whose destination has no replica falls back to the last
     checkpoint. With no checkpoint either, the body returns to the source's
     parked replica.
@@ -1024,7 +1029,7 @@ A failed criterion stops the cut-over. Fix it, then run the soak again.
   checks, and the stricter summary and tolerant driver. After a second
   review: the owner map follows the workers' reports (`body_found`,
   `duplicate_adopt`), restart notes carry their own window, and the
-  driver retries a failed undrain. 123 unit tests pass.
+  driver retries a failed undrain. 127 unit tests pass.
 - **Fork release:** neuralmimicry/webots `nm-r2027a-acoustics-1` (merge
   commit 2ee9256c, release run 48983263487). `dphys-images.yml` builds the
   images from its x86_64 and aarch64 tarballs, and swarmhpc#398 pins the

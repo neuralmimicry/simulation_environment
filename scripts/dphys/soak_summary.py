@@ -24,7 +24,9 @@ Measured:
   pace criterion and kept in the totals; a full hour without a single report
   fails the hourly criterion;
 - handoffs: completed and aborted, by architecture pair (arm64 -> amd64 and
-  back) and kind, with wall times;
+  back) and kind, with wall times; a handoff completed by an "already"
+  reply (the destination held the body already) moved nothing and is
+  counted apart;
 - coordinator restarts: planned (an exit_hold event first) and unplanned;
   after a planned restart every worker must come back with the same Webots
   PID (resumed, not restarted), the hold must list no handoff in flight, and
@@ -156,6 +158,7 @@ def summarise(events: list[dict], views: list[dict], perturbations: list[dict], 
     bodies: set[str] = set()
     reports = []
     handoffs, aborts, fences, dups, unhosted, adopt_timeouts, lost = [], [], [], [], [], [], []
+    already = 0
     webots_restarts = []
     starts = []
     for e in every:  # identities from before the window too
@@ -186,6 +189,8 @@ def summarise(events: list[dict], views: list[dict], perturbations: list[dict], 
                 pids[w] = pid
         elif ev == "report":
             reports.append(e)
+        elif ev == "migrate_done" and e.get("handoff") == "already":
+            already += 1
         elif ev == "migrate_done":
             handoffs.append({**e, "src_arch": arch.get(e.get("src"), "?"), "dst_arch": arch.get(e.get("dst"), "?")})
         elif ev == "migrate_abort":
@@ -281,7 +286,8 @@ def summarise(events: list[dict], views: list[dict], perturbations: list[dict], 
             "hourly_mean": hourly,
         },
         "handoffs": {
-            "done": len(handoffs), "aborted": len(aborts), "by_arch": dict(sorted(pairs.items())),
+            "done": len(handoffs), "aborted": len(aborts), "already_there": already,
+            "by_arch": dict(sorted(pairs.items())),
             "by_kind": dict(sorted(kinds.items())),
             "wall_ms_median": pct(walls, 0.5), "wall_ms_p95": pct(walls, 0.95),
             "abort_reasons": sorted({str(a.get("why")) for a in aborts}),

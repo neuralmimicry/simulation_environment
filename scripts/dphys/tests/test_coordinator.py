@@ -931,24 +931,183 @@ class DuplicateGuardTest(QuietTest):
         self.assertNotIn("body_lost", names)
         self.assertNotIn("adopt_unhosted", names)
 
-    def test_adopted_reply_pops_only_its_own_pending_adoption(self) -> None:
+    def test_first_live_copy_wins_over_a_pending_import(self) -> None:
         c = make()
         place(c, SPREAD)
         add_worker(c, "w0", "qc03", "arm64", 1.8)
         add_worker(c, "w1", "qc04", "arm64", 1.8)
+        w0, w1 = c.workers["w0"], c.workers["w1"]
         c.checkpoints[FLY_N] = (900.0, "Robot { }")
         c.owner[FLY_N] = co.UNHOSTED
         c.adopt_from_checkpoint(FLY_N, "w1", "adopt_unhosted")
-        # A reply from w0, which was never asked: w1's import stays pending,
-        # and w0's copy is removed.
-        c.on_adopted(c.workers["w0"], {"type": "adopted", "name": FLY_N, "t_ms": 1.0})
-        self.assertEqual(c.pending_adopt[FLY_N][0], "w1")
-        self.assertEqual(c.owner[FLY_N], "w1")
-        self.assertEqual(c.workers["w0"].writer.sent[-1], {"type": "release", "name": FLY_N, "tag": "drop"})
-        # The worker already holding it answers "already": it is its own.
-        c.on_adopted(c.workers["w1"], {"type": "adopted", "name": FLY_N, "mode": "already", "t_ms": 1.0})
-        self.assertEqual(c.owner[FLY_N], "w1")
+        # w0's copy lands first, though nobody asked it now: it keeps the
+        # body, and w1's import, not landed yet, is cancelled.
+        c.on_adopted(w0, {"type": "adopted", "name": FLY_N, "t_ms": 1.0})
+        self.assertEqual(c.owner[FLY_N], "w0")
         self.assertNotIn(FLY_N, c.pending_adopt)
+        self.assertNotIn({"type": "release", "name": FLY_N, "tag": "drop"}, w0.writer.sent)
+        # w1's import lands anyway: the second copy is dropped, and its
+        # answer imports nothing back while w0 holds the body.
+        c.on_adopted(w1, {"type": "adopted", "name": FLY_N, "t_ms": 2.0})
+        self.assertEqual(w1.writer.sent[-1], {"type": "release", "name": FLY_N, "tag": "drop"})
+        self.assertEqual(c.owner[FLY_N], "w0")
+        c.on_exported(w1, {"type": "exported", "name": FLY_N, "wbt": "Robot { }", "t_ms": 3.0, "tag": "drop"})
+        self.assertEqual(c.owner[FLY_N], "w0")
+        self.assertNotIn(FLY_N, c.pending_adopt)
+        self.assertEqual(c.dropping, {})
+        # A worker asked to import a body it already holds answers
+        # "already": that pops its own pending adoption.
+        c.adopt_from_checkpoint(FLY_N, "w0", "restore")
+        c.on_adopted(w0, {"type": "adopted", "name": FLY_N, "mode": "already", "t_ms": 4.0})
+        self.assertEqual(c.owner[FLY_N], "w0")
+        self.assertNotIn(FLY_N, c.pending_adopt)
+
+    def test_a_dropped_copy_that_was_the_last_one_is_imported_back(self) -> None:
+        c = make()
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 1.8)
+        add_worker(c, "w1", "qc04", "arm64", 1.8)
+        w0, w1 = c.workers["w0"], c.workers["w1"]
+        c.owner[FLY_N] = "w0"
+        w0.last_ents = {FLY_N}
+        c.on_adopted(w1, {"type": "adopted", "name": FLY_N, "t_ms": 1.0})  # a stale import
+        self.assertEqual(w1.writer.sent[-1], {"type": "release", "name": FLY_N, "tag": "drop"})
+        # w0 dies before the drop is answered; w1's copy, being dropped, is
+        # no holder, so the body is unhosted, not given to w1.
+        w0.alive = False
+        c.lost_body(FLY_N, "test")
+        self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+        c.on_exported(w1, {"type": "exported", "name": FLY_N, "wbt": "Robot { x }", "t_ms": 2.0, "tag": "drop"})
+        self.assertEqual(c.owner[FLY_N], "w1")
+        self.assertEqual(c.pending_adopt[FLY_N][0], "w1")
+        self.assertEqual(w1.writer.sent[-1], {"type": "adopt", "name": FLY_N, "wbt": "Robot { x }",
+                                              "tag": "drop_restore"})
+
+
+class SimWorker(LiveLink):
+    """A worker model in the controller's order, on the real handler: a
+    release is answered at once (export and remove); each step imports one
+    queued body, replies "adopted" ("already" if it holds it), then
+    reports its state."""
+
+    def __init__(self, c: co.Coordinator, wid: str, owned: set[str], resuming: bool = False) -> None:
+        super().__init__(c)
+        self.wid, self.owned, self.ops, self.t, self.read = wid, set(owned), [], 1000.0, 0
+        self.feed({"type": "hello", "worker": wid, "host": f"h{wid}", "basic_ms": 8, "agent_ms": 32,
+                   "webots_pid": 1000 + int(wid[1:]), "arch": "arm64", "own_applied": resuming,
+                   "t_ms": self.t})
+
+    def feed(self, msg: dict) -> None:
+        self.reader.feed_data((json.dumps(msg) + "\n").encode())
+
+    def state(self) -> None:
+        self.t += 32.0
+        self.feed({"type": "state", "t_ms": self.t, "pace": 1.0, "own_applied": True,
+                   "ents": {n: {"p": SPREAD.get(n, [0, 0, 0]), "v": [0, 0, 0]} for n in self.owned}})
+
+    def step(self) -> None:
+        new, self.read = self.writer.sent[self.read:], len(self.writer.sent)
+        for m in new:
+            if m["type"] == "adopt":
+                self.ops.append(m)
+            elif m["type"] == "release" and m.get("mode") != "swap":
+                if m["name"] in self.owned:
+                    self.owned.discard(m["name"])
+                    self.feed({"type": "exported", "name": m["name"], "wbt": "Robot { }", "t_ms": self.t,
+                               "tag": m.get("tag")})
+                else:
+                    self.feed({"type": "exported", "name": m["name"], "error": "not owned",
+                               "tag": m.get("tag")})
+        if self.ops:
+            m = self.ops.pop(0)
+            mode = "already" if m["name"] in self.owned else "import"
+            self.owned.add(m["name"])
+            self.feed({"type": "adopted", "name": m["name"], "t_ms": self.t, "mode": mode,
+                       "tag": m.get("tag")})
+        self.state()
+
+
+async def settle() -> None:
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
+class CopyCountTest(QuietTest):
+    """Through the real handler: once a body has a copy it never has none,
+    and a second copy lasts one step at most (the race between a drop and
+    the dropped worker's next report)."""
+
+    async def rounds(self, ws: list[SimWorker], n: int) -> list[list[str]]:
+        trace = []
+        for _ in range(n):
+            for w in ws:
+                w.step()
+            await settle()
+            trace.append(sorted(w.wid for w in ws if FLY_N in w.owned))
+        return trace
+
+    def check(self, c: co.Coordinator, trace: list[list[str]], seen: list[dict]) -> None:
+        first = next(i for i, t in enumerate(trace) if t)
+        self.assertTrue(all(trace[first:]), trace)
+        self.assertLessEqual(sum(len(t) > 1 for t in trace), 1, trace)
+        self.assertEqual(len(trace[-1]), 1, trace)
+        self.assertEqual(c.owner[FLY_N], trace[-1][0])
+        self.assertNotIn(FLY_N, c.pending_adopt)
+        self.assertEqual(c.dropping, {})
+        names = [e["ev"] for e in seen]
+        self.assertNotIn("duplicate_body", names)
+        self.assertNotIn("drop_restore", names)
+
+    def world(self) -> tuple[co.Coordinator, list[dict]]:
+        c = make()
+        place(c, SPREAD)
+        c.checkpoints = {n: (900.0, "Robot { }") for n in c.owner}
+        c.restore = set()
+        return c, record_events(c)
+
+    def test_a_late_import_lands_with_the_recovery_import(self) -> None:
+        # Probe A3: after a restart nobody holds FLY_N, so it is imported on
+        # w0 (w1 is drained); the import queued on w1 before the restart
+        # lands in the same step.
+        for w1_first in (True, False):
+            with self.subTest(w1_first=w1_first):
+                c, seen = self.world()
+
+                async def go() -> list[list[str]]:
+                    w0 = SimWorker(c, "w0", set(c.owner) - {FLY_N}, resuming=True)
+                    w1 = SimWorker(c, "w1", set(), resuming=True)
+                    await settle()
+                    w0.state()
+                    w1.state()
+                    await settle()
+                    c.workers["w1"].drained = True
+                    c.t0 -= 10_000
+                    c.adopt_unhosted(time.monotonic())
+                    self.assertEqual(c.pending_adopt[FLY_N][0], "w0")
+                    w1.ops.append({"type": "adopt", "name": FLY_N, "tag": "old"})
+                    return await self.rounds([w1, w0] if w1_first else [w0, w1], 6)
+
+                self.check(c, asyncio.run(go()), seen)
+
+    def test_an_unrequested_import_while_another_is_pending(self) -> None:
+        for stale_first in (True, False):
+            with self.subTest(stale_first=stale_first):
+                c, seen = self.world()
+
+                async def go() -> list[list[str]]:
+                    w0 = SimWorker(c, "w0", set(c.owner) - {FLY_N})
+                    w1, w2 = SimWorker(c, "w1", set()), SimWorker(c, "w2", set())
+                    await settle()
+                    for w in (w0, w1, w2):
+                        w.step()
+                    await settle()
+                    c.owner[FLY_N] = "w2"
+                    c.pending_adopt[FLY_N] = ("w2", time.monotonic())
+                    w2.ops.append({"type": "adopt", "name": FLY_N, "tag": "recover"})
+                    w1.ops.append({"type": "adopt", "name": FLY_N, "tag": "stale"})
+                    return await self.rounds([w0, w1, w2] if stale_first else [w0, w2, w1], 6)
+
+                self.check(c, asyncio.run(go()), seen)
 
 
 def webots_dummy() -> subprocess.Popen:

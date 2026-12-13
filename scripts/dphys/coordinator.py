@@ -244,6 +244,9 @@ class Coordinator:
         # Restart safety.
         self.restore: set[str] = set()  # bodies to import from checkpoints on their owner
         self.pending_adopt: dict[str, tuple[str, float]] = {}  # entity -> (worker, since)
+        # Second copies being removed (a "drop" release sent, no answer yet):
+        # entity -> {worker id: the link it was sent on}.
+        self.dropping: dict[str, dict[str, Worker]] = {}
         self.unhosted_logged: set[str] = set()
         self.group_logged: dict[str, float] = {}
         self.loop_tick = time.monotonic()
@@ -839,23 +842,65 @@ class Coordinator:
         """A body its owner does not hold: it goes to a live worker that
         reports holding it, else it is unhosted, and adopt_unhosted imports
         it from its checkpoint."""
-        holder = next((o for o in self.live() if o is not holder_not and o.reported
-                       and name in o.last_ents), None)
+        holder = next((o for o in self.live() if o is not holder_not and self.holds(o, name)), None)
         self.owner[name] = holder.wid if holder is not None else UNHOSTED
         self.unit_targets.pop(name, None)
         self.unhosted_logged.discard(name)
         self.event(ev="body_lost", name=name, why=why,
                    holder=holder.wid if holder is not None else None)
 
+    # One rule for every path (reconcile, on_adopted, lost_body,
+    # adopt_unhosted, a drop's answer): the first live copy the coordinator
+    # hears of keeps the body. An import still pending elsewhere is not a
+    # copy yet: it is cancelled, and removed ("drop") if it lands anyway. A
+    # copy being dropped never counts as a holder, and the copy dropped is
+    # imported back if it turns out to have been the last one.
+    def being_dropped(self, w: Worker, name: str) -> bool:
+        return self.dropping.get(name, {}).get(w.wid) is w
+
+    def holds(self, w: Worker, name: str) -> bool:
+        """A live copy: a live worker that reported the body (or whose
+        adoption of it was accepted) and is not having it dropped."""
+        return w.alive and name in w.last_ents and not self.being_dropped(w, name)
+
+    def drop_copy(self, w: Worker, name: str, **why: Any) -> None:
+        self.event(ev="duplicate_adopt", name=name, worker=w.wid, **why)
+        self.dropping.setdefault(name, {})[w.wid] = w
+        w.send({"type": "release", "name": name, "tag": "drop"})
+
+    def drop_answered(self, w: Worker, msg: dict[str, Any]) -> None:
+        """The answer to a drop: the second copy is gone. If no live copy is
+        left elsewhere and nothing is on its way (its owner died or lost it
+        meanwhile), the dropped copy was the last one: import it back."""
+        name = msg["name"]
+        left = self.dropping.get(name, {})
+        if left.get(w.wid) is w:
+            del left[w.wid]
+        if not left:
+            self.dropping.pop(name, None)
+        cur = self.owner.get(name)
+        holder = self.workers.get(cur) if cur is not None else None
+        kept = (holder is not None and holder is not w and self.holds(holder, name)) \
+            or name in self.pending_adopt or name in self.migrating
+        self.event(ev="drop_done", name=name, worker=w.wid, owner=cur, err=msg.get("error"),
+                   restore=not kept and "wbt" in msg)
+        if kept or "wbt" not in msg:
+            return
+        self.checkpoints[name] = (w.world(msg["t_ms"]), msg["wbt"])
+        if w.alive:
+            self.adopt_from_checkpoint(name, w.wid, "drop_restore")
+        else:
+            self.owner[name] = UNHOSTED
+
     def reconcile(self, w: Worker, names: set[str]) -> None:
         """Bodies a live worker reports holding that no live worker owns
         (unhosted, a gone or dead worker's, or awaiting an import elsewhere)
-        become its own, and an import of them elsewhere is cancelled (its
-        late reply is a duplicate_adopt). A handoff cut short by a restart
-        lands late, and must not leave the body imported twice."""
+        become its own, and an import of them elsewhere is cancelled (if it
+        lands, it is dropped). A handoff cut short by a restart lands late,
+        and must not leave the body imported twice."""
         for name in sorted(names):
             cur = self.owner.get(name)
-            if cur is None or cur == w.wid or name in self.migrating:
+            if cur is None or cur == w.wid or name in self.migrating or self.being_dropped(w, name):
                 continue
             holder = self.workers.get(cur)
             pend = self.pending_adopt.get(name)
@@ -874,6 +919,9 @@ class Coordinator:
         """A release answered after its handoff was aborted: the body has left
         the source. If the source still owns it, it is put back there."""
         name = msg["name"]
+        if msg.get("tag") == "drop":
+            self.drop_answered(w, msg)
+            return
         if "wbt" not in msg and "state" not in msg:
             self.event(ev="export_error", name=name, worker=w.wid, err=msg.get("error"), late=True)
             return
@@ -951,16 +999,20 @@ class Coordinator:
         expected = m is not None or (pend is not None and pend[0] == w.wid)
         cur = self.owner.get(name)
         holder = self.workers.get(cur) if cur not in (None, w.wid) else None
-        if not expected and ((pend is not None and pend[0] != w.wid)
-                             or (holder is not None and holder.alive and name in holder.last_ents)):
-            # Another worker is importing this body, or a live owner holds it,
-            # so the copy here is a second one (an import cancelled by
-            # body_found, or a stale reply): remove it; the release's answer
-            # comes back as a late export.
-            self.event(ev="duplicate_adopt", name=name, worker=w.wid, owner=cur, mode=msg.get("mode"),
-                       pending=pend[0] if pend is not None else None)
-            w.send({"type": "release", "name": name, "tag": "drop"})
+        if not expected and (name in self.migrating or (holder is not None and self.holds(holder, name))):
+            # A live copy exists elsewhere, or the body is on its way to
+            # another worker, so this one is the second (an import cancelled
+            # by body_found, or a stale one): remove it.
+            self.drop_copy(w, name, owner=cur, mode=msg.get("mode"))
             return
+        if not expected and pend is not None:
+            # The first live copy: an import still pending elsewhere is
+            # cancelled (and dropped if it lands), as in reconcile.
+            self.pending_adopt.pop(name, None)
+            self.unit_targets.pop(name, None)
+            self.event(ev="body_found", name=name, worker=w.wid, was=cur, cancelled_adopt=pend[0],
+                       mode=msg.get("mode"))
+            pend = None
         if m is not None:
             self.migrating.pop(name, None)
         self.owner[name] = w.wid
@@ -969,7 +1021,8 @@ class Coordinator:
             self.pending_adopt.pop(name, None)
         self.restore.discard(name)
         if m:
-            self.handoffs_total += 1
+            if msg.get("mode") != "already":  # already there: no body moved by this reply
+                self.handoffs_total += 1
             self.workers[m["src"]].hold_ms = None
             w.hold_ms = None
             self.event(ev="migrate_done", name=name, src=m["src"], dst=w.wid, T_ms=m["T"],
@@ -1608,6 +1661,8 @@ class Coordinator:
                         self.event(ev="rehello_refused", worker=msg["worker"], resuming=resuming)
                         continue
                     w = Worker(msg["worker"], writer)
+                    for name in [n for n, d in self.dropping.items() if d.pop(w.wid, None) and not d]:
+                        del self.dropping[name]  # a drop sent on the old link is answered there or never
                     self.register(w, msg)
                     clock = self.set_clock(w, old, w.t_ms)
                     if old is not None:
@@ -1672,9 +1727,11 @@ class Coordinator:
                         self.observe_load(w, now_m)
                     # Before it applies its start-up ownership a worker still
                     # holds every entity of the world file.
+                    # A copy being dropped is a known duplicate (duplicate_adopt).
                     dup = sorted(n for n in names
                                  if msg.get("own_applied", True)
-                                 and self.owner.get(n) not in (None, w.wid) and n not in self.migrating)
+                                 and self.owner.get(n) not in (None, w.wid) and n not in self.migrating
+                                 and not self.being_dropped(w, n))
                     if dup:
                         self.event(ev="duplicate_body", worker=w.wid, t_ms=t_world, names=dup,
                                    owners={n: self.owner.get(n) for n in dup})

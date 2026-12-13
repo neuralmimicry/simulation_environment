@@ -213,6 +213,17 @@ class SoakSummaryTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertFalse(s["criteria"]["fences_only_after_kill"])
 
+    def test_a_handoff_completed_by_an_already_reply_is_not_evidence(self) -> None:
+        events, perturb = soak()
+        rc, s = self.run_cli(events, perturb)
+        done, by_arch = s["handoffs"]["done"], s["handoffs"]["by_arch"]
+        extra = [{"ev": "migrate_done", "t": T0 + 7200 + i, "name": "AARNN_NETWORK_NAO_0", "src": "w0",
+                  "dst": "w2", "wall_ms": 300.0, "handoff": "already"} for i in range(5)]
+        rc, s = self.run_cli(events + extra, perturb)
+        self.assertEqual(rc, 0, s["criteria"])
+        self.assertEqual((s["handoffs"]["done"], s["handoffs"]["by_arch"]), (done, by_arch))
+        self.assertEqual(s["handoffs"]["already_there"], 5)
+
     def test_bodies_not_hosted_after_the_kill_fail(self) -> None:
         rc, s = self.run_cli(*soak(rehost=False))
         self.assertEqual(rc, 1)
