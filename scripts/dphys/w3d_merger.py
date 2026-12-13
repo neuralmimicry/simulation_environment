@@ -211,6 +211,7 @@ class Merger:
         self.gated = gated
         self.ready = None
         self.ready_seq = 0
+        self.tasks = []  # strong references (start_tasks)
         self.last_time = 0.0
         self.t0 = time.monotonic()
 
@@ -355,6 +356,28 @@ async def follow_coordinator(m, addr):
         await asyncio.sleep(1.0)
 
 
+def start_tasks(m, coordinator=""):
+    """Start the source tasks and the coordinator link; keep the list.
+
+    The event loop holds tasks only weakly, and a client stream's protocol
+    holds its reader weakly too, so an unreferenced task waiting on a read
+    can be garbage-collected mid-wait, closing its socket without a word.
+    The coordinator link went that way at the soak start (13 Dec), which
+    froze the ready list and left six sources waiting.
+    """
+    tasks = [asyncio.create_task(s.run()) for s in m.sources]
+    if coordinator:
+        tasks.append(asyncio.create_task(follow_coordinator(m, coordinator)))
+
+    def ended(t):
+        if not t.cancelled():
+            m.log(f"task ended: {t.get_coro()!r} {t.exception()!r}")
+    for t in tasks:
+        t.add_done_callback(ended)
+    m.tasks = tasks
+    return tasks
+
+
 async def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--listen", default="0.0.0.0:47392")
@@ -364,10 +387,7 @@ async def main():
     args = ap.parse_args()
     asset_base = args.sources[0].replace("ws://", "http://").rstrip("/")
     m = Merger(args.sources, asset_base, gated=bool(args.coordinator))
-    for s in m.sources:
-        asyncio.create_task(s.run())
-    if args.coordinator:
-        asyncio.create_task(follow_coordinator(m, args.coordinator))
+    tasks = start_tasks(m, args.coordinator)  # noqa: F841 (held for the loop's lifetime)
     h, p = args.listen.rsplit(":", 1)
     async with websockets.serve(m.serve_client, h, int(p), max_size=None, process_request=m.http):
         m.log(f"listening on {args.listen}; sources {args.sources}")

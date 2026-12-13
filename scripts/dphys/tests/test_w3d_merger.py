@@ -127,5 +127,47 @@ class ReadyGateTest(unittest.TestCase):
                 server.close()
         asyncio.run(go())
 
+    def test_the_coordinator_link_survives_garbage_collection(self) -> None:
+        """An unreferenced task waiting on a stream read can be collected
+        mid-wait; start_tasks keeps them, so the link lives through gc."""
+        import gc
+
+        async def go() -> None:
+            send_next = asyncio.Event()
+
+            async def serve(reader, writer) -> None:
+                await reader.readline()
+                writer.write(b'{"type":"owners","owners":{},"ready":["w0"]}\n')
+                await writer.drain()
+                await send_next.wait()
+                writer.write(b'{"type":"owners","owners":{},"ready":["w0","w1"]}\n')
+                await writer.drain()
+                await asyncio.sleep(5)
+
+            server = await asyncio.start_server(serve, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            m = merger()
+            m.sources = []  # the link only
+            wm.start_tasks(m, f"127.0.0.1:{port}")
+            try:
+                for _ in range(100):
+                    await asyncio.sleep(0.02)
+                    if m.ready_seq >= 1:
+                        break
+                self.assertEqual(m.ready, {"w0"})
+                for _ in range(3):
+                    gc.collect()  # the link waits on its read meanwhile
+                send_next.set()
+                for _ in range(100):
+                    await asyncio.sleep(0.02)
+                    if m.ready_seq >= 2:
+                        break
+                self.assertEqual(m.ready, {"w0", "w1"})
+            finally:
+                for task in m.tasks:
+                    task.cancel()
+                server.close()
+        asyncio.run(go())
+
 if __name__ == "__main__":
     unittest.main()
