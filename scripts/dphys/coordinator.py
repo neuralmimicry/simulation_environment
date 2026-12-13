@@ -791,6 +791,26 @@ class Coordinator:
                 # A release nobody answers must not block every later handoff.
                 self.abort_migration(name, "timeout")
 
+    def start_next_handoff(self, now: float) -> str | None:
+        """Start one handoff towards the desired owners (one at a time)."""
+        for name, target in self.desired_owners().items():
+            if (target == self.owner.get(name) or name in self.migrating
+                    or name in self.pending_adopt or not self.migration_ready(name, target, now)):
+                continue
+            src = self.workers.get(self.owner.get(name, ""))
+            if src is None or not src.alive:
+                # Unhosted, or its worker is dead: adopt_unhosted or the
+                # fenced recovery re-creates it. Picking it here would start
+                # nothing and block every other handoff.
+                continue
+            reason = "group/cell"
+            if self.placement == "balanced":
+                planned = self.unit_targets.get(name)
+                reason = planned[2] if planned and planned[0] == target else "group"
+            self.start_migration(name, self.owner[name], target, reason)
+            return name
+        return None
+
     def abort_migration(self, name: str, why: str, owner: str | None = None) -> None:
         """End a handoff without completing it. Before the source has given
         the body up (hold, export) it stays the source's. After (import,
@@ -1703,16 +1723,7 @@ class Coordinator:
                 last_balance = now
                 self.balance_round(now)
             if not self.migrating and not self.stopping:
-                for name, target in self.desired_owners().items():
-                    if (target == self.owner.get(name) or name in self.migrating
-                            or name in self.pending_adopt or not self.migration_ready(name, target, now)):
-                        continue
-                    reason = "group/cell"
-                    if self.placement == "balanced":
-                        planned = self.unit_targets.get(name)
-                        reason = planned[2] if planned and planned[0] == target else "group"
-                    self.start_migration(name, self.owner[name], target, reason)
-                    break  # one handoff at a time
+                self.start_next_handoff(now)
             if self.args.state_file and now - last_save >= self.args.state_save_s:
                 last_save = now
                 self.save_state_soon()

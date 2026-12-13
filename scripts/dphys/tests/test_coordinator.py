@@ -725,6 +725,15 @@ class MigrationAbortTest(QuietTest):
         adopts = [m for m in _w0.sent + w2.sent if m["type"] == "adopt"]
         self.assertEqual(adopts[-1]["wbt"], "Robot { new }")
 
+    def test_an_unhosted_body_does_not_block_other_handoffs(self) -> None:
+        c, _w0, _w1 = self.two_workers()
+        now = time.monotonic()
+        c.owner[FLY_N] = co.UNHOSTED
+        c.unit_targets[FLY_N] = ("w1", now, "balance")
+        c.unit_targets[FLY_S] = ("w1", now, "balance")
+        c.replicas["w1"] = {FLY_N, FLY_S}
+        self.assertEqual(c.start_next_handoff(now), FLY_S)
+
     def test_late_export_puts_the_body_back_on_its_source(self) -> None:
         c, w0, _w1 = self.two_workers("--migrate-timeout-s", "5")
         c.start_migration(FLY_N, "w0", "w1", "test")
