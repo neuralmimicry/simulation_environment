@@ -17,9 +17,17 @@
 #            w3d_merger.py needs; the world host runs the coordinator and the
 #            merger from it. Ubuntu 24.04's python3-websockets (10.4) lacks
 #            the asyncio server API the merger uses.
+#   worker   runtime plus the C++ controllers of one simulation_environment
+#            commit (nm_ecology_supervisor, nm_api_robot_controller), built
+#            in the devel stage against this image's libController, under
+#            /opt/nm-dphys/controllers/NAME/NAME. The deployment copies them
+#            into that commit's project directory, so worker hosts compile
+#            nothing.
 # BASE must be the Ubuntu release the tarball was built on: 24.04 (default)
-# or 26.04. Build context: a directory holding only the tarball. Use
-# build_runtime.sh, which checks the tarball's checksum and names the image.
+# or 26.04. Build context: a directory holding the tarball and, for worker,
+# controllers/ (the commit's controller directories) and aarnn-include/
+# (aarnn_rust's include directory). Use build_runtime.sh, which checks the
+# tarball's checksum, assembles the context and names the image.
 # Unlike the fork's image this one leaves out Java (no worker controller uses
 # it) and adds libcurl (nm_api_robot_controller) and util-linux (flock, used
 # by the calibration).
@@ -69,3 +77,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3-pip \
  && python3 -m pip install --no-cache-dir --break-system-packages websockets==15.0.1 \
  && apt-get purge -y python3-pip && apt-get autoremove -y && rm -rf /var/lib/apt/lists/* \
  && python3 -c 'import websockets.asyncio.server, websockets.http11'
+
+FROM devel AS controllers
+COPY controllers /opt/nm-dphys/src/controllers
+COPY aarnn-include /opt/aarnn/include
+RUN set -e; for c in nm_ecology_supervisor nm_api_robot_controller; do \
+      make -C "/opt/nm-dphys/src/controllers/$c" -j2 AARNN_INCLUDE_ROOT=/opt/aarnn/include; \
+      install -D -m 0755 "/opt/nm-dphys/src/controllers/$c/$c" "/opt/nm-dphys/controllers/$c/$c"; \
+    done
+
+FROM runtime AS worker
+COPY --from=controllers /opt/nm-dphys/controllers /opt/nm-dphys/controllers

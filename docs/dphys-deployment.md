@@ -156,12 +156,15 @@ the world leaves out (`--exclude`).
 
 ### Worker hosts (qc04, qc03; sm01 in the soak)
 
-- Worker units as above, with the arm64 or amd64 runtime image, and
-  `--memory=3g` per worker on the qc nodes.
-- The controllers are built once per project directory, in the `-devel`
-  image of the same tarball (an Ansible step, not a unit):
-  `nm_ecology_supervisor`, plus `nm_api_robot_controller` with the AARNN
-  link.
+- Worker units as above, with the arm64 or amd64 `worker` image (the
+  runtime plus this commit's compiled controllers), and `--memory=3g` per
+  worker on the qc nodes.
+- The controllers are compiled in CI, in the `worker` image build, against
+  that image's libController: `nm_ecology_supervisor` and
+  `nm_api_robot_controller`. The role copies them from the image into the
+  project directory (an Ansible step, not a unit) after checking that the
+  image's controller source trees match the deployed commit's. No host
+  compiles anything.
 - **Priority: a cgroup weight, not Slurm.**
   - The service user's systemd instance runs in a top-level
     `nm-dphys.slice` with `CPUWeight=10` and `IOWeight=10`, against 100 for
@@ -189,27 +192,59 @@ the world leaves out (`--exclude`).
 
 ## Images
 
-- **Build.** `scripts/dphys/images/build_runtime.sh TARBALL` builds
-  natively, at low priority.
-  - It checks `TARBALL.sha256` and tags
-    `localhost/webots-nm-runtime:r2027a-acoustics-1-<arch>`, with `-devel`
-    for the toolchain target and `-tools` for the target with the Python
-    `websockets` library the merger needs (Ubuntu 24.04's
-    `python3-websockets` 10.4 lacks the asyncio server API). The
-    coordinator and the merger run from `-tools`.
-  - Then it runs a smoke test: every Webots and controller library
-    resolves, and Webots reports its version.
-  - On qc nodes, use `images/slurm_build.sh` under Slurm (`--nice=10000`,
-    4 CPUs, 6 GB). It yields to `mn-*` and `gail-*` jobs. Rootless podman
-    in a Slurm job needs the submitting user's runtime directory: give the
-    user linger, or keep a login session open for the job's length. The
-    script exits with a message if the directory is missing.
-- **arm64.** Built on qc04 in phase 1: image `5963c45b5ae9`, 1.86 GB. It was
-  also saved to `~/dphys-images/webots-nm-runtime-r2027a-acoustics-1-arm64.tar`
-  on qc04, so qc03 can `podman load` it.
-- **amd64.** To be built on the laptop from the release's x86_64 tarball,
-  under `systemd-run --user --scope -p MemoryMax=8G nice -n 10`, then the
-  ghost repro. Not built yet: see "Status after phase 2" below.
+Images are built in CI only. No qc host builds images or controllers
+outside CI.
+
+- **CI.** `.github/workflows/dphys-images.yml` builds the images on
+  GitHub-hosted runners, natively per architecture: `ubuntu-24.04` for
+  amd64 and `ubuntu-24.04-arm` for arm64 (this repository is public, and the
+  fork's release workflow uses the same runners). It runs on pushes to
+  `main` that touch the images or the compiled controllers, and on demand
+  (`workflow_dispatch`).
+  - It downloads each architecture's tarball from the fork release and
+    checks the sha256 pinned in the workflow before anything uses it.
+  - It runs `build_runtime.sh` at the pushed commit for the `runtime`,
+    `devel`, `tools` and `worker` targets. Each build ends with the smoke
+    test.
+  - On arm64 it checks that a 64 KiB-page kernel can load every ELF file
+    in the devel, tools and worker images (`check_elf_alignment.py`; qc03
+    and qc04 run 64k kernels, and the runner has 4 KiB pages).
+  - It pushes them to the private package
+    `ghcr.io/neuralmimicry/webots-nm-runtime` with the workflow's
+    `GITHUB_TOKEN`. Tags never move. Each names the build, the target, the
+    commit and the tarball sha256, for example
+    `r2027a-acoustics-1-worker-src<commit12>-arm64-tb<tarball12>`. A tag
+    that already exists is kept, never pushed again.
+  - It joins the two architectures of each target into a multi-arch
+    manifest,
+    `r2027a-acoustics-1-<target>-src<commit12>-tb<amd64 tarball12>-<arm64 tarball12>`.
+  - The job summary lists every digest, plus the pins for the swarmhpc role
+    (`webots_dphys_images_by_arch`). The `dphys-images` artifact holds the
+    same data as JSON.
+- **Targets.**
+  - `runtime`: Webots, Xvfb, Mesa and Python 3.
+  - `devel`: adds the toolchain.
+  - `tools`: adds the Python `websockets` library the merger needs
+    (Ubuntu 24.04's `python3-websockets` 10.4 lacks the asyncio server
+    API). The coordinator and the merger run from `tools`.
+  - `worker`: the runtime plus the commit's compiled controllers. The
+    workers run from `worker`. Its labels
+    `ai.neuralmimicry.dphys.controller.<name>` hold the git tree hashes of
+    the controller sources, and `ai.neuralmimicry.dphys.aarnn-include`
+    holds the aarnn_rust commit of the headers.
+  - Every image carries `org.opencontainers.image.revision` (the commit),
+    `ai.neuralmimicry.webots.fork` (the fork release) and
+    `ai.neuralmimicry.webots.tarball-sha256`.
+- **Local build** (debugging only, never on a qc host):
+  `scripts/dphys/images/build_runtime.sh TARBALL` builds natively. It
+  checks `TARBALL.sha256`, tags
+  `localhost/webots-nm-runtime:r2027a-acoustics-1-<arch>[-<target>]` and
+  runs the smoke test. `worker` also needs `--controllers` and
+  `--aarnn-include`. `images/slurm_build.sh` was the phase-1 path on qc04
+  and is superseded by CI.
+- **Phase 1 (arm64).** Built on qc04 (64k pages) from a CI-run artifact of
+  the fork: image `5963c45b5ae9`, 1.86 GB, ghost repro SAFE. The release
+  images from CI replace it.
 - **Release tarballs.** neuralmimicry/webots `nm-r2027a-acoustics-1`
   (merge commit 2ee9256c, release run 48983263487). These are fresh builds,
   so they differ from the CI-run artifacts that phase 1 and the smoke test
@@ -223,23 +258,24 @@ the world leaves out (`--exclude`).
 
   The images use the Ubuntu 24.04 x86_64 tarball whatever the host runs,
   because the image base is Ubuntu 24.04.
-- **Deployment.** The role builds each host's images itself, from the fork
-  tarball of its architecture, pinned by name, release URL and sha256
-  (`webots_dphys_webots_tarballs`). Each host downloads its tarball from the
-  public release (or the role copies it from a controller directory with
-  `webots_dphys_webots_artifact_dir`), then runs `build_runtime.sh` as the
-  service user at idle priority, inside a 6 GB scope.
-  - An image is rebuilt only when its `tarball-sha256` label differs from
-    the pinned value.
-  - Swapping in the tagged fork release means changing the name, the sha256
-    and the source only.
-  - No registry and no registry credential are involved. That beats GHCR
-    here: the build is native per architecture and needs only the tarball,
-    and nothing has to be pushed or pulled with a token.
-- **Multi-arch name.** The units reference the per-arch tags. Once a
-  registry is chosen, one manifest list names both:
-  `podman manifest create localhost/webots-nm-runtime:r2027a-acoustics-1`,
-  then `podman manifest add` each arch image. Phase 1 pushes nothing.
+- **Deployment.** The role pulls each host's images by digest
+  (`webots_dphys_images_by_arch`: `worker` on worker hosts, `tools` on the
+  world host), as the service user, at low priority in a memory-capped
+  scope. It never builds them.
+  - The credential is `GITHUB_USER`/`GITHUB_TOKEN` from the controller's
+    environment, as for the continuum tenant roles. The token needs
+    `read:packages`. It is used only in `no_log` tasks. It goes to
+    `podman login` on stdin, into an auth file in the service user's
+    runtime directory (`/run/user/UID`, tmpfs, mode 0600), and the role
+    logs out and deletes that file after the pulls. The units use
+    `Pull=never`, so they never need it.
+  - The role checks each pulled image's architecture, and that its
+    `tarball-sha256` label matches the pinned tarball for that
+    architecture (`webots_dphys_webots_tarballs`).
+  - Moving to new images means a CI run, then copying the pins from its
+    job summary into the role defaults.
+  - This replaces the earlier per-host builds: building on the qc hosts
+    outside CI is not allowed.
 - **Rollback image.** `scripts/dphys/aarch64/Containerfile.runtime` (R2025a
   aarch64) stays for rollback.
 
@@ -475,8 +511,8 @@ neuralmimicry/swarmhpc#398 (draft; not run against any host).
   - narrow UFW rules if UFW is present;
   - the deployed commit unpacked by `git archive` into a project directory;
   - the worker world and the coordinator configuration generated there;
-  - the images built from the pinned tarball;
-  - the controllers built in the devel image;
+  - the CI images pulled by digest, checked against the pinned tarballs;
+  - the CI-compiled controllers copied from the worker image;
   - Quadlet units, started in topology order.
 - **Restarts.** Changed units of running services are staged, never
   restarted unattended. `-e webots_dphys_restart=true` applies them one
@@ -540,10 +576,10 @@ without touching production, and show five things:
   - The slice takes at most 10 GiB of that: the two workers' 3 GiB caps,
     plus 4 GiB for the user manager, conmon and Podman. That leaves at
     least 18 GB for a model load or the next Gail job.
-  - The role builds the images before it starts the workers, so the
-    build's own 6 GiB scope does not overlap them (the soak never changes
-    the tarball). That is why the cap is below the role's default of 12
-    (workers plus 6 GiB build headroom).
+  - The role pulls the images before it starts the workers, so the pull's
+    own 2 GiB scope does not overlap them (the soak never changes the
+    images). That is why the cap is below the role's default of 12
+    (workers plus 6 GiB headroom).
   - The kernel enforces the cap. If the slice overruns it, the OOM killer
     picks a process inside `nm-dphys.slice`: a worker, which the
     coordinator fences, and whose islands move. Never `aarnn-node` or Gail.
@@ -569,8 +605,8 @@ without touching production, and show five things:
    host downloads its own, so nothing needs to be on the controller. Check
    that the pins still match the release:
    `gh release view nm-r2027a-acoustics-1 --repo neuralmimicry/webots --json assets --jq '.assets[] | [.name, .digest] | @tsv'`.
-3. **amd64 image.** The image is built and its ghost repro is SAFE (status
-   below). Otherwise keep `x86_64: park` for the whole soak.
+3. **amd64 image.** CI builds it (`dphys-images.yml`). Keep `x86_64: park`
+   for the whole soak unless its ghost repro is SAFE (status below).
 4. **Real-time pacing A/B, R2027a against R2025a.**
    - Why: upstream #6898 replaced the adaptive real-time sleep with a
      fixed `Qt::PreciseTimer` at `basicTimeStep`. That affects real-time
@@ -589,7 +625,10 @@ without touching production, and show five things:
      world (schedule below).
 5. **Hosts.**
    - qc03, qc04 and sm01 each have at least 10 GB free on `/`; the images
-     take about 4 GB per host.
+     take about 2-4 GB per host.
+   - The controller exports `GITHUB_USER` and a `GITHUB_TOKEN` with
+     `read:packages` for the pulls (the token in `~/GitHub-pat`; the gh
+     CLI token lacks the packages scope).
    - `squeue -w qc03,qc04,sm01` shows the `mn-*` and `gail-*` schedule.
      Agree the 24 h window: the workers yield by weight, and a host can be
      drained for an `mn-*` job.
@@ -613,9 +652,10 @@ export ANSIBLE_CONFIG=$PWD/ansible.cfg ANSIBLE_LOG_PATH=/dev/null
   -e webots_dphys_enable=true -e webots_dphys_source_ref="$SE_COMMIT"
 ```
 
-- **First run.** It builds the images (tens of minutes per qc host at idle
-  priority) and the controllers. Then it starts the units: the coordinator
-  and the merger, then w0-w2 on qc03, w3-w4 on qc04 and w5-w6 on sm01.
+- **First run.** It pulls the images by digest (about 1-2 GB per host) and
+  copies the controllers out of the worker image. Then it starts the units:
+  the coordinator and the merger, then w0-w2 on qc03, w3-w4 on qc04 and
+  w5-w6 on sm01.
   Each worker calibrates its host first, which takes about a minute.
 - **t = 0** is when `curl -s http://127.0.0.1:47493/status` on qc03 shows
   all seven workers `alive` and `reported`.
@@ -711,8 +751,8 @@ A failed criterion stops the cut-over. Fix it, then run the soak again.
    `merge_checkpoints.py`.
 3. Images stay on qc03, qc04 and sm01 for a rerun or the cut-over. When
    they are no longer needed, remove them as `nm-dphys`:
-   `podman rmi localhost/webots-nm-runtime:r2027a-acoustics-1-<arch>{,-devel,-tools}`
-   (the tools image exists only on qc03).
+   `podman rmi ghcr.io/neuralmimicry/webots-nm-runtime@sha256:<digest>`
+   (worker images on every worker host; the tools image only on qc03).
 
 ## Status after phase 2, and what is still blocked
 
@@ -725,33 +765,30 @@ A failed criterion stops the cut-over. Fix it, then run the soak again.
 
   80 unit tests pass.
 - **Fork release:** neuralmimicry/webots `nm-r2027a-acoustics-1` (merge
-  commit 2ee9256c, release run 48983263487). swarmhpc#398 pins its
-  x86_64 and aarch64 tarballs (release URL plus sha256) for the role's
-  image builds. swarmhpc#397 pins its Ubuntu 26.04 tarball for sm00's
+  commit 2ee9256c, release run 48983263487). `dphys-images.yml` builds the
+  images from its x86_64 and aarch64 tarballs, and swarmhpc#398 pins the
+  resulting digests. swarmhpc#397 pins its Ubuntu 26.04 tarball for sm00's
   shared world, but still selects R2025a there: the sm00 cut-over is a
   separate, announced step.
 - **Role (swarmhpc#398, draft):** written and tested on the controller.
   `--check` runs on qc04 and sm01 changed nothing. Not run against any
   host.
-- **arm64:** image `5963c45b5ae9` on qc04, ghost repro SAFE (two runs),
-  calibration 1.63 under qc04's load. qc03 gets podman from the role.
-- **amd64:** not built yet. The build needs the laptop to itself, and it was
-  never free during phase 2: other test runs and two virus scans kept it
-  busy. When it is free, download the release's x86_64 tarball, write its
-  pinned `.sha256` next to it, then run, one after the other:
+- **arm64:** CI builds the image from the release tarball
+  (`dphys-images.yml`), with the 64 KiB-page load check. Phase 1's image
+  `5963c45b5ae9`, built on qc04 from a CI-run artifact of the fork, passed
+  the ghost repro twice on qc04 (64k pages), calibration 1.63 under qc04's
+  load. The release image has not yet run on a 64k host. qc03 gets podman
+  from the role.
+- **amd64:** CI builds the image (`dphys-images.yml`). The ghost repro on
+  it has not run yet. Until it passes, amd64 workers run with `park`:
 
   ```bash
-  systemd-run --user --scope -p MemoryMax=8G nice -n 10 \
-    scripts/dphys/images/build_runtime.sh --commit nm-r2027a-acoustics-1@2ee9256c14b1 \
-    <dir>/webots-nm-R2027a-x86_64.tar.xz
   NM_GHOST_REPRO_CYCLES=200 systemd-run --user --scope -p MemoryMax=8G nice -n 10 \
     scripts/dphys/ghost_repro/run_repro.sh \
-    --image localhost/webots-nm-runtime:r2027a-acoustics-1-amd64 --out <dir>/repro-amd64
+    --image ghcr.io/neuralmimicry/webots-nm-runtime@sha256:<amd64 runtime digest> --out <dir>/repro-amd64
   ```
 
-  Soak step 3 waits for these. Remove the image and the tarball from the
-  laptop afterwards. Calibration on the real amd64 hosts waits for the
-  soak.
+  Calibration on the real amd64 hosts waits for the soak.
 - **Blocked or open:**
   - the real-time pacing A/B (step 4 above). The fast-mode A/B is done:
     no meaningful per-core regression on arm64 (0.999) or amd64 (0.97,

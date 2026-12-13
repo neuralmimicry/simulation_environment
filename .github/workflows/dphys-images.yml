@@ -1,0 +1,334 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+#
+# Distributed-physics images: runtime, devel, tools and worker for linux/amd64
+# and linux/arm64, built natively from the neuralmimicry Webots fork release
+# tarballs with scripts/dphys/images/build_runtime.sh at this commit, pushed
+# to GHCR (private package ghcr.io/neuralmimicry/webots-nm-runtime) and
+# joined into one multi-arch manifest per target. The deployment
+# (swarmhpc webots_distributed_physics) pulls them by digest, so no host
+# builds anything. The job summary lists every digest and the role defaults.
+#
+# Tags never move: each names the build, the target, this commit and the
+# tarball sha256 (short), and a tag that already exists is kept, never pushed
+# again. Per architecture:
+#   r2027a-acoustics-1-TARGET-srcCOMMIT12-ARCH-tbTARBALL12
+# and the multi-arch manifest:
+#   r2027a-acoustics-1-TARGET-srcCOMMIT12-tbAMD64TARBALL12-ARM64TARBALL12
+name: dphys-images
+
+on:
+  push:
+    branches: [main, ci/dphys-images]
+    paths:
+      - .github/workflows/dphys-images.yml
+      - scripts/dphys/images/**
+      - webots_world/controllers/nm_ecology_supervisor/**
+      - webots_world/controllers/nm_api_robot_controller/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dphys-images-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/neuralmimicry/webots-nm-runtime
+  WEBOTS_BUILD: r2027a-acoustics-1
+  WEBOTS_RELEASE_URL: https://github.com/neuralmimicry/webots/releases/download/nm-r2027a-acoustics-1
+  # Fork release nm-r2027a-acoustics-1: merge commit 2ee9256c, release run
+  # 48983263487.
+  WEBOTS_FORK: nm-r2027a-acoustics-1@2ee9256c14b1
+  AMD64_TARBALL_SHA256: 270a0877e5ebc18ebb706b2255758b605eabf2124aeb102476a6e9a5fbc258d0
+  ARM64_TARBALL_SHA256: 4218aca5b1d457c52a76e607bb94913a94b263f1be945733ec5e75e01c0bbe13
+  # nm_api_robot_controller includes AARNN's public DeviceMapper headers.
+  AARNN_RUST_REPOSITORY: https://github.com/neuralmimicry/aarnn_rust.git
+  AARNN_RUST_REF: main
+  TARGETS: runtime devel tools worker
+
+jobs:
+  build:
+    name: Build and push the ${{ matrix.arch }} images
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The Ubuntu 24.04 x86_64 build matches the image base.
+          - arch: amd64
+            runner: ubuntu-24.04
+            tarball: webots-nm-R2027a-x86_64.tar.xz
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            tarball: webots-nm-R2027a-aarch64.tar.xz
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      packages: write
+    env:
+      ARCH: ${{ matrix.arch }}
+      TARBALL: ${{ matrix.tarball }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Podman, skopeo and the native architecture
+        run: |
+          set -euo pipefail
+          if ! command -v podman >/dev/null || ! command -v skopeo >/dev/null || ! command -v jq >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends podman skopeo jq uidmap fuse-overlayfs
+          fi
+          podman --version
+          skopeo --version
+          case "$(uname -m):$ARCH" in
+            x86_64:amd64 | aarch64:arm64) ;;
+            *) echo "runner is $(uname -m), not $ARCH" >&2; exit 1 ;;
+          esac
+          echo "page size $(getconf PAGESIZE)"
+          df -h / "$RUNNER_TEMP"
+
+      - name: Name the images
+        run: |
+          set -euo pipefail
+          case "$ARCH" in
+            amd64) sha="$AMD64_TARBALL_SHA256" ;;
+            arm64) sha="$ARM64_TARBALL_SHA256" ;;
+          esac
+          {
+            echo "TARBALL_SHA256=$sha"
+            echo "TAG_SUFFIX=src${GITHUB_SHA:0:12}-${ARCH}-tb${sha:0:12}"
+          } >> "$GITHUB_ENV"
+
+      - name: Log in to GHCR
+        env:
+          REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$REGISTRY_PASSWORD" | podman login --authfile "$RUNNER_TEMP/ghcr-auth.json" \
+            --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          echo "REGISTRY_AUTH_FILE=$RUNNER_TEMP/ghcr-auth.json" >> "$GITHUB_ENV"
+
+      - name: Find the tags already pushed
+        id: existing
+        run: |
+          set -euo pipefail
+          : > "$RUNNER_TEMP/digests.tsv"
+          missing=""
+          for t in $TARGETS; do
+            ref="$IMAGE:$WEBOTS_BUILD-$t-$TAG_SUFFIX"
+            if digest=$(skopeo inspect --format '{{.Digest}}' "docker://$ref" 2>/dev/null); then
+              echo "$ref exists ($digest): kept, not rebuilt"
+              printf '%s\t%s\t%s\texisting\n' "$t" "$ref" "$digest" >> "$RUNNER_TEMP/digests.tsv"
+            else
+              missing="$missing $t"
+            fi
+          done
+          echo "missing=${missing# }" >> "$GITHUB_OUTPUT"
+          echo "to build:${missing:- nothing}"
+
+      - name: Download and verify the fork tarball
+        if: steps.existing.outputs.missing != ''
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tarball"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tarball/$TARBALL" "$WEBOTS_RELEASE_URL/$TARBALL"
+          # The pinned digest is the reference, never the release's .sha256.
+          echo "$TARBALL_SHA256  $TARBALL" > "$RUNNER_TEMP/tarball/$TARBALL.sha256"
+          (cd "$RUNNER_TEMP/tarball" && sha256sum -c "$TARBALL.sha256")
+
+      - name: Fetch the AARNN controller headers
+        if: steps.existing.outputs.missing != ''
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$AARNN_RUST_REF" --filter=blob:none --sparse \
+            "$AARNN_RUST_REPOSITORY" "$RUNNER_TEMP/aarnn_rust"
+          git -C "$RUNNER_TEMP/aarnn_rust" sparse-checkout set include
+          echo "AARNN_INCLUDE_COMMIT=$(git -C "$RUNNER_TEMP/aarnn_rust" rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Build the images (each with build_runtime.sh's smoke test)
+        if: steps.existing.outputs.missing != ''
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          for t in $TARGETS; do
+            args=(--target "$t" --build "$WEBOTS_BUILD" --commit "$GITHUB_SHA"
+                  --label "ai.neuralmimicry.webots.fork=$WEBOTS_FORK"
+                  --label "ai.neuralmimicry.webots.tarball=$TARBALL")
+            if [ "$t" = worker ]; then
+              args+=(--controllers webots_world/controllers --aarnn-include "$RUNNER_TEMP/aarnn_rust/include"
+                     --label "ai.neuralmimicry.dphys.aarnn-include=$AARNN_INCLUDE_COMMIT")
+              # Git tree hashes of the controller sources: the deployment
+              # copies these binaries only into a commit whose trees match.
+              for c in nm_ecology_supervisor nm_api_robot_controller; do
+                args+=(--label "ai.neuralmimicry.dphys.controller.$c=$(git rev-parse "HEAD:webots_world/controllers/$c")")
+              done
+            fi
+            echo "::group::$t"
+            scripts/dphys/images/build_runtime.sh "${args[@]}" "$RUNNER_TEMP/tarball/$TARBALL"
+            echo "::endgroup::"
+          done
+          rm -f "$RUNNER_TEMP/tarball/$TARBALL"
+          podman images
+          df -h /
+
+      - name: Check that a 64 KiB-page kernel can load every ELF file
+        if: steps.existing.outputs.missing != '' && matrix.arch == 'arm64'
+        run: |
+          set -euo pipefail
+          # qc03 and qc04 run 64 KiB-page kernels; this runner has 4 KiB pages.
+          for t in devel tools worker; do
+            echo "== $t"
+            podman run --rm --network=none \
+              --volume "$PWD/scripts/dphys/images/check_elf_alignment.py:/tmp/check_elf_alignment.py:ro" \
+              "localhost/webots-nm-runtime:$WEBOTS_BUILD-$ARCH-$t" \
+              python3 /tmp/check_elf_alignment.py /usr /opt
+          done
+
+      - name: Push the images
+        if: steps.existing.outputs.missing != ''
+        env:
+          MISSING: ${{ steps.existing.outputs.missing }}
+        run: |
+          set -euo pipefail
+          for t in $MISSING; do
+            local_tag="localhost/webots-nm-runtime:$WEBOTS_BUILD-$ARCH"
+            [ "$t" = runtime ] || local_tag="$local_tag-$t"
+            ref="$IMAGE:$WEBOTS_BUILD-$t-$TAG_SUFFIX"
+            podman tag "$local_tag" "$ref"
+            podman push --digestfile "$RUNNER_TEMP/digest-$t" "$ref"
+            printf '%s\t%s\t%s\tpushed\n' "$t" "$ref" "$(cat "$RUNNER_TEMP/digest-$t")" >> "$RUNNER_TEMP/digests.tsv"
+          done
+
+      - name: Record the digests
+        run: |
+          set -euo pipefail
+          sort "$RUNNER_TEMP/digests.tsv" > "$RUNNER_TEMP/digests-sorted.tsv"
+          jq -Rn --arg arch "$ARCH" --arg tarball "$TARBALL" --arg sha "$TARBALL_SHA256" '
+            {arch: $arch, tarball: $tarball, tarball_sha256: $sha,
+             images: ([inputs | split("\t") | {key: .[0], value: {tag: .[1], digest: .[2], state: .[3]}}]
+                      | from_entries)}' "$RUNNER_TEMP/digests-sorted.tsv" > "digests-$ARCH.json"
+          cat "digests-$ARCH.json"
+          # Every target has a digest, and every pushed digest resolves.
+          for t in $TARGETS; do
+            digest=$(jq -er --arg t "$t" '.images[$t].digest' "digests-$ARCH.json")
+            skopeo inspect --raw "docker://$IMAGE@$digest" >/dev/null
+          done
+          {
+            echo "### $ARCH images ($TARBALL, sha256 \`${TARBALL_SHA256:0:12}\`)"
+            echo
+            echo "| target | tag | digest | |"
+            echo "|---|---|---|---|"
+            jq -r '.images | to_entries[] | "| \(.key) | `\(.value.tag | split(":")[1])` | `\(.value.digest)` | \(.value.state) |"' \
+              "digests-$ARCH.json"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: digests-${{ matrix.arch }}.json
+
+      - name: Log out of GHCR
+        if: always()
+        run: |
+          podman logout --authfile "$RUNNER_TEMP/ghcr-auth.json" ghcr.io || true
+          rm -f "$RUNNER_TEMP/ghcr-auth.json"
+
+  manifest:
+    name: Multi-arch manifests and the role pins
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Log in to GHCR
+        env:
+          REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$REGISTRY_PASSWORD" | podman login --authfile "$RUNNER_TEMP/ghcr-auth.json" \
+            --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          echo "REGISTRY_AUTH_FILE=$RUNNER_TEMP/ghcr-auth.json" >> "$GITHUB_ENV"
+
+      - name: Create or verify one manifest per target
+        run: |
+          set -euo pipefail
+          suffix="src${GITHUB_SHA:0:12}-tb${AMD64_TARBALL_SHA256:0:12}-${ARM64_TARBALL_SHA256:0:12}"
+          : > manifests.tsv
+          for t in $TARGETS; do
+            amd64=$(jq -er --arg t "$t" '.images[$t].digest' digests-amd64.json)
+            arm64=$(jq -er --arg t "$t" '.images[$t].digest' digests-arm64.json)
+            ref="$IMAGE:$WEBOTS_BUILD-$t-$suffix"
+            if ! skopeo inspect --raw "docker://$ref" > "index-$t.json" 2>/dev/null; then
+              list="localhost/dphys-index-$t"
+              podman manifest rm "$list" >/dev/null 2>&1 || true
+              podman manifest create "$list"
+              podman manifest add "$list" "docker://$IMAGE@$amd64"
+              podman manifest add "$list" "docker://$IMAGE@$arm64"
+              # The arch images are already in the repository: push the
+              # index only, so their digests stay exactly as pushed.
+              podman manifest push --all=false "$list" "docker://$ref"
+              skopeo inspect --raw "docker://$ref" > "index-$t.json"
+              state=pushed
+            else
+              state=existing
+            fi
+            # The index names exactly the two arch digests above.
+            jq -e --arg a "$amd64" --arg b "$arm64" '
+              [.manifests[] | select(.platform.os == "linux") | {(.platform.architecture): .digest}] | add
+              == {amd64: $a, arm64: $b}' "index-$t.json" >/dev/null
+            printf '%s\t%s\tsha256:%s\t%s\t%s\t%s\n' "$t" "$ref" "$(sha256sum < "index-$t.json" | cut -d' ' -f1)" \
+              "$amd64" "$arm64" "$state" >> manifests.tsv
+          done
+          cat manifests.tsv
+
+      - name: Summarise the images and the role pins
+        run: |
+          set -euo pipefail
+          jq -Rn --arg commit "$GITHUB_SHA" --arg image "$IMAGE" --arg run "$GITHUB_RUN_ID" '
+            {commit: $commit, image: $image, run_id: $run,
+             targets: ([inputs | split("\t") | {key: .[0], value: {manifest: .[1], index_digest: .[2],
+                         amd64: .[3], arm64: .[4], state: .[5]}}] | from_entries)}' manifests.tsv > dphys-images.json
+          cat dphys-images.json
+          {
+            echo "### Multi-arch manifests (commit \`$GITHUB_SHA\`)"
+            echo
+            echo "| target | manifest tag | index digest | amd64 | arm64 | |"
+            echo "|---|---|---|---|---|---|"
+            jq -r '.targets | to_entries[] | "| \(.key) | `\(.value.manifest | split(":")[1])` | `\(.value.index_digest)` | `\(.value.amd64)` | `\(.value.arm64)` | \(.value.state) |"' dphys-images.json
+            echo
+            echo "### swarmhpc webots_distributed_physics pins"
+            echo
+            echo '```yaml'
+            echo "webots_dphys_images_commit: $GITHUB_SHA"
+            echo "webots_dphys_images_by_arch:"
+            for pair in x86_64:amd64 aarch64:arm64; do
+              echo "  ${pair%%:*}:"
+              for t in worker tools; do
+                echo "    $t: $IMAGE@$(jq -r --arg t "$t" --arg a "${pair##*:}" '.targets[$t][$a]' dphys-images.json)"
+              done
+            done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dphys-images
+          path: dphys-images.json
+
+      - name: Log out of GHCR
+        if: always()
+        run: |
+          podman logout --authfile "$RUNNER_TEMP/ghcr-auth.json" ghcr.io || true
+          rm -f "$RUNNER_TEMP/ghcr-auth.json"
