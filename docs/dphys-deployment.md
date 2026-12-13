@@ -1006,7 +1006,7 @@ A failed criterion stops the cut-over. Fix it, then run the soak again.
   The 13 December fixes after an independent review (branch
   `fix/dphys-soak-blockers`): no fencing on a planned exit, per-worker
   clock offsets, aborted handoffs, unclaimed bodies on resume, kill-target
-  checks, and the stricter summary and tolerant driver. 113 unit tests
+  checks, and the stricter summary and tolerant driver. 114 unit tests
   pass.
 - **Fork release:** neuralmimicry/webots `nm-r2027a-acoustics-1` (merge
   commit 2ee9256c, release run 48983263487). `dphys-images.yml` builds the
