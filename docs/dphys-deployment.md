@@ -375,6 +375,38 @@ coordinator accepts a restarted worker's fresh hello once the old instance
 is fenced. The new instance starts empty, and the balancer moves islands
 back to it.
 
+**World clock and worker clocks.** A restarted Webots starts its sim clock
+at 0, Webots cannot set it, and in real-time mode a worker that is behind
+never catches up. Until 13 December a fresh worker's hello lowered the
+window base to its own clock, so every other worker waited at its gate for
+as long as the world had already run: the world froze. Now:
+- Each worker has a clock offset: world time = its own sim time + offset.
+  The coordinator applies it to every time the worker reports (state,
+  export, adoption, checkpoint) and to every gate it sends. Event and
+  `/status` times are world times; `/status` shows each worker's
+  `offset_ms`.
+- The world clock is the highest window base seen. The state file keeps
+  it (`world_t_ms`).
+- A worker whose hello is more than `--align-ms` (10 s) behind the world
+  clock is offset onto it (`clock_align` event, stage `hello`). It stays out
+  of the window base until its first report and, having not reported, out
+  of placement. At that report it is offset again by whatever it fell
+  behind while it started (stage `first report`), and joins the window.
+  Islands then reach it by ordinary handoffs, whose times line up.
+- Within `--align-ms` the offset stays 0 and the world waits for the
+  worker, as before. The usual case is a fresh world start, where the
+  workers' clocks start within seconds of each other.
+- The same Webots process keeps its offset when it reconnects: same host,
+  same pid, and a clock that has not gone back. After a planned
+  coordinator restart the offset comes from the state file (`clocks`), so a
+  resumed worker's clock stays continuous with the world's.
+- What remains: robot controllers read their own Webots clock. After a
+  worker restart, a controller on that worker sees a time offset from the
+  rest of the world. `nm_dphys_load` takes its gait phase from that clock,
+  so a body handed between workers with different offsets jumps in phase
+  once (synthetic load only). Production controllers must not compare
+  their sim time across workers.
+
 ## Quiet restarts
 
 - **Worker host (qc03, qc04, a worker on sm00):**

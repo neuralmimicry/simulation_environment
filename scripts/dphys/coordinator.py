@@ -50,6 +50,20 @@ Clock: every worker may run at most WINDOW ms ahead of the slowest live one.
 A worker silent for DEAD_S seconds is dropped from the window, and its
 entities are re-adopted elsewhere from their last checkpoint.
 
+World clock and worker clocks: Webots cannot set its own sim clock, and in
+real-time mode a worker behind the world never catches up. So each worker
+has a clock offset, world time = its own sim time + offset, applied to every
+time it reports (state, export, adoption, checkpoint) and to every gate sent
+to it. The offset is 0 unless the worker joins more than --align-ms behind
+the world clock (the highest window base seen, kept in the state file): a
+restarted Webots starts at 0 while the world may be hours on. Such a worker
+is offset onto the world clock at its hello, stays out of the window base
+(and, not having reported, out of placement) until its first report, and is
+then offset again by what it fell behind while it started. The same Webots
+process (same host and pid, its clock not gone back) keeps its offset when
+it reconnects: to this coordinator, or after a coordinator restart from the
+state file, so a resumed worker's clock stays continuous.
+
 Handoff: the source and target workers are held at a common sim time T; the
 source exports the node (pose, hidden joint positions and body velocities)
 and removes it; the target imports it. The robot's controller restarts in
@@ -154,6 +168,12 @@ class Worker:
         self.fence_started = False
         self.fenced = False
         self.last_ents = set()
+        # World time = this worker's sim time + offset_ms (see "World clock").
+        self.offset_ms = 0.0
+        self.aligning = False  # offset onto the world clock at hello; out of the window until it reports
+
+    def world(self, local_ms: float) -> float:
+        return float(local_ms) + self.offset_ms
 
     def send(self, msg):
         if not self.alive:
@@ -222,6 +242,8 @@ class Coordinator:
         self.save_task: asyncio.Future[None] | None = None
         self.world_t_ms: float | None = None
         self.world_pace: float | None = None
+        self.world_floor_ms: float | None = None  # highest window base seen: the world clock
+        self.saved_clocks: dict[str, dict[str, Any]] = {}  # worker -> clock of its Webots, from the state file
         self.stopping = False  # planned exit: no new handoffs, plans or adoptions
         if args.state_file:
             self.load_state(args.state_file)
@@ -609,7 +631,7 @@ class Coordinator:
         exempt = self.args.handoff != "hold"
 
         def base_of():
-            parts = [w for w in live if not (exempt and (w.busy or w.catching_up))]
+            parts = [w for w in live if not w.aligning and not (exempt and (w.busy or w.catching_up))]
             return min(w.t_ms for w in (parts or live))
 
         base = base_of()
@@ -635,11 +657,50 @@ class Coordinator:
         g = self.window_gate()
         if g is None:
             return
+        base = g - self.args.window_ms
+        if self.world_floor_ms is None or base > self.world_floor_ms:
+            self.world_floor_ms = base
         for w in self.live():
             gate = g if w.hold_ms is None else min(g, w.hold_ms)
             if gate != w.gate_sent:
                 w.gate_sent = gate
-                w.send({"type": "gate", "t_ms": gate})
+                w.send({"type": "gate", "t_ms": gate - w.offset_ms})  # in the worker's own clock
+
+    @staticmethod
+    def clock_of(w: Worker) -> dict[str, Any]:
+        return {"webots_pid": w.webots_pid, "host": w.host, "offset_ms": round(w.offset_ms, 3),
+                "local_t_ms": round(w.t_ms - w.offset_ms, 3)}
+
+    def set_clock(self, w: Worker, old: Worker | None, local_ms: float) -> str:
+        """Set a new link's clock offset (see "World clock" above); returns
+        how: kept (same Webots), aligned (joined far behind) or zero."""
+        known = self.clock_of(old) if old is not None else self.saved_clocks.get(w.wid)
+        if (known and w.webots_pid and known.get("webots_pid") == w.webots_pid
+                and known.get("host") == w.host
+                and local_ms + self.args.window_ms >= float(known.get("local_t_ms") or 0.0)):
+            w.offset_ms = float(known.get("offset_ms") or 0.0)
+            how = "kept"
+        else:
+            lag = 0.0 if self.world_floor_ms is None else self.world_floor_ms - local_ms
+            how = "zero"
+            if lag > self.args.align_ms:
+                w.offset_ms, w.aligning, how = lag, True, "aligned"
+                self.event(ev="clock_align", worker=w.wid, stage="hello", lag_ms=round(lag, 1),
+                           offset_ms=round(w.offset_ms, 1))
+        w.t_ms = local_ms + w.offset_ms
+        return how
+
+    def end_alignment(self, w: Worker) -> None:
+        """An aligning worker's first report: offset it again by what it fell
+        behind while it started, then let it into the window."""
+        w.aligning = False
+        lag = 0.0 if self.world_floor_ms is None else self.world_floor_ms - w.t_ms
+        if lag > self.args.window_ms:
+            w.offset_ms += lag
+            w.t_ms += lag
+            w.gate_sent = None  # the same world gate is another time in its clock now
+            self.event(ev="clock_align", worker=w.wid, stage="first report", lag_ms=round(lag, 1),
+                       offset_ms=round(w.offset_ms, 1))
 
     def track_world_hold(self):
         """Accumulate intervals in which every live worker is blocked."""
@@ -723,7 +784,7 @@ class Coordinator:
             m["phase"] = "swap"
             m["pos_export"] = msg.get("pos")
             m["vel_export"] = msg.get("vel")
-            m["t_export"] = msg.get("t_ms")
+            m["t_export"] = w.world(msg["t_ms"]) if msg.get("t_ms") is not None else None
             self.workers[m["dst"]].send({"type": "swap_in", "name": name, "state": msg["state"],
                                          "tag": "swap"})
             return
@@ -733,9 +794,9 @@ class Coordinator:
         m["export_ms"] = msg.get("export_ms")
         m["phase"] = "import"
         m["pos_export"] = msg.get("pos")
-        m["t_export"] = msg.get("t_ms")
+        m["t_export"] = w.world(msg["t_ms"])
         m["vel_export"] = msg.get("vel")
-        self.checkpoints[name] = (msg["t_ms"], msg["wbt"])
+        self.checkpoints[name] = (m["t_export"], msg["wbt"])
         self.workers[m["dst"]].send({"type": "adopt", "name": name, "wbt": msg["wbt"], "tag": m["T"]})
 
     def on_adopted(self, w, msg):
@@ -761,7 +822,8 @@ class Coordinator:
                        world_hold_ms=round(m.get("world_hold_ms", 0.0), 1),
                        handoff=msg.get("mode", "import"),
                        dst_busy_ms=round(msg.get("busy_ms") or 0, 1),
-                       t_export_ms=m.get("t_export"), t_adopt_ms=msg.get("t_ms"),
+                       t_export_ms=m.get("t_export"),
+                       t_adopt_ms=w.world(msg["t_ms"]) if msg.get("t_ms") is not None else None,
                        export_ms=round(m.get("export_ms") or 0, 2),
                        import_ms=round(msg.get("import_ms") or 0, 2),
                        pos_export=m.get("pos_export"), pos_adopt=msg.get("pos"),
@@ -1004,6 +1066,10 @@ class Coordinator:
             "pos": {n: [round(c, 4) for c in p] for n, p in self.pos.items()},
             "region_owner": dict(self.balancer.region_owner),
             "correction": {w: round(c, 4) for w, c in self.balancer.correction.items()},
+            # The world clock and each live Webots' offset onto it, so a
+            # resumed worker keeps its clock and a fresh one joins the world's.
+            "world_t_ms": self.world_floor_ms,
+            "clocks": {w.wid: self.clock_of(w) for w in self.live() if w.webots_pid},
         }
 
     @staticmethod
@@ -1083,6 +1149,10 @@ class Coordinator:
                 self.pos[name] = list(p)
         self.balancer.region_owner.update(doc.get("region_owner") or {})
         self.balancer.correction.update({w: float(c) for w, c in (doc.get("correction") or {}).items()})
+        if isinstance(doc.get("world_t_ms"), (int, float)):
+            self.world_floor_ms = float(doc["world_t_ms"])
+        self.saved_clocks = {str(w): dict(c) for w, c in (doc.get("clocks") or {}).items()
+                             if isinstance(c, dict)}
         self.restore = set(self.checkpoints)
         self.event(ev="state_loaded", path=path, saved_at=doc.get("saved_at"),
                    bodies=sorted(self.checkpoints), owner=self.owner)
@@ -1102,7 +1172,8 @@ class Coordinator:
                 "world_host": w.world_host, "basic_ms": w.basic_ms, "agent_ms": w.agent_ms,
                 "alive": w.alive, "reported": w.reported, "busy": w.busy, "drained": w.drained,
                 "fenced": w.fenced, "eligible": self.balancer.eligible(state),
-                "t_ms": w.t_ms, "pace": round(w.pace, 4), "silent_s": round(now - w.seen, 2),
+                "t_ms": w.t_ms, "offset_ms": round(w.offset_ms, 1), "aligning": w.aligning,
+                "pace": round(w.pace, 4), "silent_s": round(now - w.seen, 2),
                 "step_ms": w.step_ms,
                 "speed": round(self.balancer.speed(state), 4),
                 "correction": round(self.balancer.correction.get(w.wid, 1.0), 4),
@@ -1347,6 +1418,7 @@ class Coordinator:
                         continue
                     w = Worker(msg["worker"], writer)
                     self.register(w, msg)
+                    clock = self.set_clock(w, old, w.t_ms)
                     if old is not None:
                         w.drained = old.drained
                     self.workers[w.wid] = w
@@ -1373,7 +1445,7 @@ class Coordinator:
                                webots_pid=w.webots_pid, pgid=w.pgid, slurm_job=msg.get("slurm_job"),
                                arch=w.arch, cores=w.cores, mem_mb=w.mem_mb, step_rate=w.step_rate,
                                webots=w.webots, ghost_removal=w.ghost_removal, resuming=resuming,
-                               restore=w.restore_names)
+                               restore=w.restore_names, clock=clock, offset_ms=round(w.offset_ms, 1))
                     self.send_leases()
                     if self.args.watch:
                         w.send({"type": "watch_contacts", "names": self.args.watch.split(",")})
@@ -1386,8 +1458,9 @@ class Coordinator:
                     # Physics after death: a worker declared dead that still
                     # steps runs bodies that may exist elsewhere too.
                     names = set(msg["ents"])
+                    t_world = w.world(msg["t_ms"])
                     if not w.alive:
-                        self.event(ev="zombie_state", worker=w.wid, t_ms=msg["t_ms"],
+                        self.event(ev="zombie_state", worker=w.wid, t_ms=t_world,
                                    ents=sorted(names))
                     if w.resuming and w.alive:
                         self.claim_resumed(w, names)
@@ -1410,11 +1483,13 @@ class Coordinator:
                                  if msg.get("own_applied", True)
                                  and self.owner.get(n) not in (None, w.wid) and n not in self.migrating)
                     if dup:
-                        self.event(ev="duplicate_body", worker=w.wid, t_ms=msg["t_ms"], names=dup,
+                        self.event(ev="duplicate_body", worker=w.wid, t_ms=t_world, names=dup,
                                    owners={n: self.owner.get(n) for n in dup})
                     w.last_ents = names
                     w.reported = True
-                    w.t_ms = msg["t_ms"]
+                    w.t_ms = t_world
+                    if w.aligning:
+                        self.end_alignment(w)
                     w.pace = msg.get("pace", 0.0)
                     for name, e in msg["ents"].items():
                         if self.owner.get(name) == w.wid:
@@ -1460,7 +1535,7 @@ class Coordinator:
                         m = self.migrating.get(name)
                         if (self.owner.get(name) == w.wid or name not in self.checkpoints
                                 or (m is not None and m["dst"] == w.wid)):
-                            self.checkpoints[name] = (msg["t_ms"], wbt)
+                            self.checkpoints[name] = (w.world(msg["t_ms"]), wbt)
         except (ConnectionError, ValueError, KeyError, TypeError, asyncio.TimeoutError) as e:
             # ValueError: bad JSON, or a line over the stream limit.
             self.event(ev="link_error", worker=w.wid if w else None, err=f"{type(e).__name__}: {e}")
@@ -1597,7 +1672,7 @@ class Coordinator:
                 last_report = now
                 live = self.live()
                 if live:
-                    min_t = min(w.t_ms for w in live)
+                    min_t = min(w.t_ms for w in ([x for x in live if not x.aligning] or live))
                     world_pace = None
                     if last_min_t is not None and now > last_min_wall:
                         world_pace = (min_t - last_min_t) / 1000.0 / (now - last_min_wall)
@@ -1656,6 +1731,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "its bodies; --no-fence is for control trials only")
     ap.add_argument("--max-lag-ms", type=float, default=500.0,
                     help="sim-time lag after which a catching-up worker rejoins the window")
+    ap.add_argument("--align-ms", type=float, default=10000.0,
+                    help="a worker joining more than this behind the world clock (a restarted "
+                         "Webots) gets a clock offset instead of holding the world back")
     ap.add_argument("--placement", choices=("balanced", "static"), default="balanced",
                     help="balanced: islands placed by balancer.py; static: the config's cell map "
                          "(the prototype trials)")

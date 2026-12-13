@@ -95,6 +95,47 @@ def run_session(c: co.Coordinator, lines: list[dict]) -> FakeWriter:
     return writer
 
 
+class LiveLink:
+    """A worker connection that stays open: feed lines, let the handler run."""
+
+    def __init__(self, c: co.Coordinator) -> None:
+        self.reader = asyncio.StreamReader()
+        self.writer = FakeWriter()
+        self.task = asyncio.ensure_future(c.handle(self.reader, self.writer))  # type: ignore[arg-type]
+
+    async def send(self, *msgs: dict) -> None:
+        for msg in msgs:
+            self.reader.feed_data((json.dumps(msg) + "\n").encode())
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+    async def close(self) -> None:
+        self.reader.feed_eof()
+        await self.task
+
+    def gates(self) -> list[float]:
+        return [m["t_ms"] for m in self.writer.sent if m["type"] == "gate"]
+
+
+def record_events(c: co.Coordinator) -> list[dict]:
+    seen: list[dict] = []
+    orig = c.event
+
+    def event(**kw: object) -> None:
+        seen.append(dict(kw))
+        orig(**kw)
+
+    c.event = event  # type: ignore[method-assign]
+    return seen
+
+
+HOUR_MS = 3_600_000.0
+
+
+def last_gate(writer: FakeWriter) -> float:
+    return [m["t_ms"] for m in writer.sent if m["type"] == "gate"][-1]
+
+
 SPREAD = {NAO_A: [5.0, -5.0, 0.3], NAO_B: [-5.0, -5.0, 0.3], FLY_N: [-5.0, 5.0, 0.1],
           FLY_S: [5.0, 5.0, 0.1], BALL: [5.2, -5.0, 0.1]}
 
@@ -430,6 +471,156 @@ class LeaseHoldTest(QuietTest):
         self.assertEqual(c.owner[BALL], "w1")
         own = [m for m in writer.sent if m["type"] == "own"]
         self.assertEqual(own, [{"type": "own", "names": [BALL]}])  # it drops its FLY_N copy
+
+
+class ClockOffsetTest(QuietTest):
+    """A restarted (fresh) Webots starts its clock at 0 while the world is
+    hours on; in real-time mode it never catches up. It gets a clock offset
+    instead of dragging the world's window base back."""
+
+    def world_at_one_hour(self) -> tuple[co.Coordinator, FakeWriter]:
+        c = make()
+        place(c, SPREAD)
+        w0 = add_worker(c, "w0", "qc03", "arm64", 1.8)
+        c.workers["w0"].t_ms = HOUR_MS
+        c.push_gates()
+        return c, w0
+
+    def hello(self, wid: str, t_ms: float, pid: int, own_applied: bool = False) -> dict:
+        return {"type": "hello", "worker": wid, "host": "qc04", "arch": "arm64", "basic_ms": 8,
+                "agent_ms": 32, "webots_pid": pid, "own_applied": own_applied, "t_ms": t_ms}
+
+    def test_fresh_worker_joining_far_behind_does_not_stall_the_world(self) -> None:
+        c, w0 = self.world_at_one_hour()
+        self.assertEqual(last_gate(w0), HOUR_MS + 64)
+
+        async def go() -> None:
+            link = LiveLink(c)
+            await link.send(self.hello("w1", 0.0, 4242))
+            w1 = c.workers["w1"]
+            self.assertEqual(w1.offset_ms, HOUR_MS)
+            self.assertTrue(w1.aligning)
+            self.assertEqual(last_gate(w0), HOUR_MS + 64)  # w0's gate did not drop
+            # The world goes on while w1 starts; it stays out of the window.
+            c.workers["w0"].t_ms = HOUR_MS + 500
+            c.push_gates()
+            self.assertEqual(last_gate(w0), HOUR_MS + 564)
+            # Its first report, 300 ms into its own clock: offset again by
+            # the 200 ms it fell behind while starting, then in the window.
+            await link.send({"type": "state", "t_ms": 300.0, "own_applied": True, "ents": {}})
+            self.assertFalse(w1.aligning)
+            self.assertEqual(w1.offset_ms, HOUR_MS + 200)
+            self.assertEqual(w1.t_ms, HOUR_MS + 500)
+            self.assertEqual(last_gate(w0), HOUR_MS + 564)
+            self.assertEqual(link.gates()[-1], 364.0)  # its gate, in its own clock
+            # Both advance together from here.
+            c.workers["w0"].t_ms = HOUR_MS + 532
+            await link.send({"type": "state", "t_ms": 340.0, "own_applied": True, "ents": {}})
+            self.assertEqual(last_gate(w0), HOUR_MS + 596)
+            await link.close()
+
+        asyncio.run(go())
+
+    def test_small_lag_keeps_offset_zero(self) -> None:
+        c = make()
+        add_worker(c, "w0", "qc03", "arm64", 1.8)
+        c.workers["w0"].t_ms = 5000.0
+        c.push_gates()
+
+        async def go() -> None:
+            link = LiveLink(c)
+            await link.send(self.hello("w1", 0.0, 4242))
+            self.assertEqual(c.workers["w1"].offset_ms, 0.0)  # within --align-ms: the world waits
+            await link.close()
+
+        asyncio.run(go())
+
+    def test_aligned_worker_takes_a_handoff_with_matching_timestamps(self) -> None:
+        c, w0 = self.world_at_one_hour()
+        c.owner[FLY_N] = "w0"
+        seen = record_events(c)
+
+        async def go() -> None:
+            link = LiveLink(c)
+            await link.send(self.hello("w1", 0.0, 4242),
+                            {"type": "state", "t_ms": 0.0, "own_applied": True, "ents": {}})
+            w1 = c.workers["w1"]
+            self.assertEqual(w1.offset_ms, HOUR_MS)
+            c.workers["w0"].t_ms = HOUR_MS + 32
+            c.start_migration(FLY_N, "w0", "w1", "test")
+            self.assertEqual(w0.sent[-1]["type"], "release")
+            c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "wbt": "Robot { }",
+                                            "t_ms": HOUR_MS + 32, "pos": [-5, 5, 0.1]})
+            self.assertEqual(c.checkpoints[FLY_N], (HOUR_MS + 32, "Robot { }"))
+            self.assertEqual(link.writer.sent[-1]["type"], "adopt")
+            await link.send({"type": "adopted", "name": FLY_N, "t_ms": 32.0, "pos": [-5, 5, 0.1]},
+                            {"type": "checkpoint", "t_ms": 64.0, "states": {FLY_N: "Robot { moved }"}})
+            self.assertEqual(c.owner[FLY_N], "w1")
+            done = next(e for e in seen if e["ev"] == "migrate_done")
+            self.assertEqual(done["t_export_ms"], HOUR_MS + 32)
+            self.assertEqual(done["t_adopt_ms"], HOUR_MS + 32)
+            self.assertEqual(c.checkpoints[FLY_N], (HOUR_MS + 64, "Robot { moved }"))
+            await link.close()
+
+        asyncio.run(go())
+
+    def test_coordinator_restart_keeps_a_resumed_workers_offset(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/coordinator-state.json"
+            old = make("--state-file", path)
+            add_worker(old, "w0", "qc03", "arm64", 1.8)
+            add_worker(old, "w1", "qc04", "arm64", 1.8)
+            old.workers["w0"].t_ms = HOUR_MS + 5000
+            old.workers["w0"].webots_pid = 1111
+            w1 = old.workers["w1"]
+            w1.webots_pid, w1.offset_ms, w1.t_ms = 4242, HOUR_MS, HOUR_MS + 5000
+            old.owner[FLY_N] = "w1"
+            old.checkpoints[FLY_N] = (HOUR_MS + 4000, "Robot { }")
+            old.push_gates()
+            old.save_state_now()
+
+            new = make("--state-file", path)
+            self.assertEqual(new.world_floor_ms, HOUR_MS + 5000)
+
+            async def go() -> None:
+                link = LiveLink(new)
+                # Same Webots (pid), its clock went on: the offset is kept.
+                await link.send(self.hello("w1", 5010.0, 4242, own_applied=True))
+                self.assertEqual(new.workers["w1"].offset_ms, HOUR_MS)
+                self.assertEqual(new.workers["w1"].t_ms, HOUR_MS + 5010)
+                self.assertEqual(link.gates()[-1], 5074.0)  # its own clock
+                await link.send({"type": "state", "t_ms": 5042.0, "own_applied": True,
+                                 "ents": {FLY_N: {"p": [-5, 5, 0.1], "v": [0, 0, 0]}}})
+                self.assertEqual(new.owner[FLY_N], "w1")
+                self.assertNotIn("adopt", link.writer.types())
+                # A fresh w0 (new pid, clock at 0) joins the saved world clock.
+                fresh = LiveLink(new)
+                await fresh.send(self.hello("w0", 0.0, 2222))
+                self.assertGreaterEqual(new.workers["w0"].offset_ms, HOUR_MS + 5000)
+                self.assertEqual(link.gates()[-1], 5106.0)  # w1 is not held back
+                await fresh.close()
+                await link.close()
+
+            asyncio.run(go())
+
+    def test_restarted_webots_with_the_same_id_is_not_given_the_old_offset(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/coordinator-state.json"
+            old = make("--state-file", path)
+            add_worker(old, "w1", "qc04", "arm64", 1.8)
+            w1 = old.workers["w1"]
+            w1.webots_pid, w1.offset_ms, w1.t_ms = 4242, 1000.0, HOUR_MS
+            old.push_gates()
+            old.save_state_now()
+            new = make("--state-file", path)
+
+            async def go() -> None:
+                link = LiveLink(new)
+                await link.send(self.hello("w1", 0.0, 4242))  # pid reused, but the clock went back
+                self.assertEqual(new.workers["w1"].offset_ms, HOUR_MS)
+                await link.close()
+
+            asyncio.run(go())
 
 
 def webots_dummy() -> subprocess.Popen:
