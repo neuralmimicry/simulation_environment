@@ -678,8 +678,8 @@ without touching production, and show five things:
 
 | Host | Arch | Units | Caps |
 |---|---|---|---|
-| qc03 | arm64, 46 cores, 64 GB | coordinator, merger, w0 (scenery, ecology supervisor), w1, w2 | 2 CPUs and 3 GB per worker; slice 17G at CPUWeight 10 |
-| qc04 | arm64, 46 cores, 32 GB | w3, w4 | 2 CPUs and 3 GB per worker; slice 12G |
+| qc03 | arm64, 46 cores, 64 GB | coordinator, merger, w0 (scenery, ecology supervisor), w1, w2, w4 | 2 CPUs and 3 GB per worker; slice 20G at CPUWeight 10; start-time memory floor 30 GiB |
+| qc04 | arm64, 46 cores, 32 GB | w3 | 2 CPUs and 3 GB; slice 7G; start-time memory floor 9 GiB. qc04 also serves a Gail advisor model (about 14 GB resident), so it keeps one worker and w4 runs on qc03 (swarmhpc#401) |
 | sm01 (Gail's host) | amd64, 32 cores, 76 GB, Ubuntu 26.04 | w5, w6 | 2 CPUs and 3 GB per worker; slice 10G at CPUWeight 10; at most 40 % of the world's physics cost |
 
 - **World.** The shared fleet world without the shared NAO and the unbound
@@ -842,6 +842,12 @@ without touching production, and show five things:
        wall second than R2025a, so a world close to its CPU limit has
        that much less headroom after the switch.
 5. **Hosts.**
+   - qc03 has no Gail Slurm job for the soak's 25 h. Gail's QLoRA jobs (40
+     GiB per node on qc02, qc03, sm00 and sm01) ran back to back from 12
+     December, and Slurm does not count the soak's slice. Take qc03 out of
+     Slurm for the soak (owner decision; Gail's jobs then run on other
+     nodes) or start in a gap between training campaigns. The role's 30
+     GiB start-time floor on qc03 refuses to start beside a running job.
    - qc03, qc04 and sm01 each have at least 10 GB free on `/`; the images
      take about 2-4 GB per host.
    - Podman is at least 4.9 (qc04 4.9.3, sm01 5.7.0; qc03 gets Ubuntu
@@ -896,8 +902,11 @@ stops the units. The source ref comes from the soak inventory's pin (step
 
 - **First run.** It pulls the images by digest (about 1-2 GB per host) and
   copies the controllers out of the worker image. Then it starts the units:
-  the coordinator and the merger, then w0-w2 on qc03, w3-w4 on qc04 and
-  w5-w6 on sm01.
+  the coordinator and the merger, then w0-w2 and w4 on qc03, w3 on qc04
+  and w5-w6 on sm01. Before any unit starts, each host gets the role's
+  nftables guard (table `inet nm_dphys`, swarmhpc#403): the coordinator,
+  merger and worker W3D ports are reachable only from the topology hosts
+  and loopback.
   Each worker calibrates its host first, which takes about a minute.
 - **t = 0** is when `curl -s http://127.0.0.1:47493/status` on qc03 shows
   all seven workers `alive` and `reported`.
