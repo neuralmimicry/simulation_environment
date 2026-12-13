@@ -1326,6 +1326,32 @@ class LinkHygieneTest(QuietTest):
         self.assertTrue(writer.closed)
 
 
+class ObserverReadyTest(QuietTest):
+    """The merger opens a worker's W3D stream only once the coordinator names
+    it ready: a W3D client during world load crashes webots-bin."""
+
+    def test_observe_reply_names_only_reporting_workers(self) -> None:
+        c = make()
+        add_worker(c, "w0", "qc03", "aarch64", 1.0)
+        add_worker(c, "w1", "sm01", "x86_64", 1.0)
+        c.workers["w1"].reported = False  # registered, still loading the world
+        reply = run_session(c, [{"type": "observe"}])
+        self.assertEqual(reply.sent[0]["type"], "owners")
+        self.assertEqual(reply.sent[0]["ready"], ["w0"])
+        self.assertIn("owners", reply.sent[0])
+
+    def test_broadcast_follows_reports_and_deaths(self) -> None:
+        c = make()
+        add_worker(c, "w0", "qc03", "aarch64", 1.0)
+        add_worker(c, "w1", "sm01", "x86_64", 1.0)
+        ob = FakeWriter()
+        c.observers.append(ob)
+        c.workers["w0"].alive = False  # its Webots went
+        c.broadcast_world()
+        self.assertEqual(ob.sent[-1]["type"], "owners")
+        self.assertEqual(ob.sent[-1]["ready"], ["w1"])
+
+
 class StatusTest(QuietTest):
     def test_status_and_metrics(self) -> None:
         c = make()

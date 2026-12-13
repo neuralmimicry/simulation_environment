@@ -289,6 +289,21 @@ class Coordinator:
     def live(self):
         return [w for w in self.workers.values() if w.alive]
 
+    def ready_ids(self) -> list[str]:
+        """Workers whose Webots has loaded its world: alive and reporting.
+
+        A worker reports (a state message) only from its supervisor, which
+        Webots starts once the world has loaded. Observers get the list with
+        the owners: the merger opens a worker's W3D stream only once it is
+        named here, because a W3D client that connects while Webots is still
+        loading the world crashes webots-bin (R2027a, soak start 13 Dec).
+        """
+        return sorted(w.wid for w in self.live() if w.reported)
+
+    def owners_line(self) -> bytes:
+        return (json.dumps({"type": "owners", "owners": self.owner, "ready": self.ready_ids()},
+                           separators=(",", ":")) + "\n").encode()
+
     # ----- placement
     def entity_cost(self, name: str) -> float:
         if name in self.entity_costs:
@@ -621,7 +636,7 @@ class Coordinator:
                "yaw": {n: round(y, 4) for n, y in self.yaw.items()}}
         for w in self.live():
             w.send(msg)
-        line = (json.dumps({"type": "owners", "owners": self.owner}, separators=(",", ":")) + "\n").encode()
+        line = self.owners_line()
         for ob in list(self.observers):
             try:
                 closing = getattr(ob, "is_closing", None)
@@ -1647,7 +1662,7 @@ class Coordinator:
                 if t == "observe":
                     if writer not in self.observers:
                         self.observers.append(writer)
-                    writer.write((json.dumps({"type": "owners", "owners": self.owner}) + "\n").encode())
+                    writer.write(self.owners_line())
                     continue
                 if t == "hello":
                     old = self.workers.get(msg["worker"])

@@ -181,7 +181,7 @@ Everything lives in `/var/lib/nm-dphys`, the service user's home.
 | Unit | Image and command | Notes |
 |---|---|---|
 | `nm-dphys-coordinator.service` | `-tools` image: `coordinator.py --config .../etc/coordinator.json --listen 0.0.0.0:PORT --status-listen 127.0.0.1:STATUS --state-file .../state/coordinator-state.json --events .../state/events.jsonl --exit-hold-s 30 --exit-drain-s 15` | `--network=host --uts=host --pid=host`; `Restart=on-failure`; `--stop-timeout=25` (through `PodmanArgs`: Podman 4.9's Quadlet, on qc03 and qc04, has no `StopTimeout` key and skips a unit with an unknown key), `TimeoutStopSec=30` (SIGTERM drains handoffs, holds the workers and saves the state file) |
-| `nm-dphys-merger.service` | `-tools` image: `w3d_merger.py --listen 0.0.0.0:PORT --coordinator 127.0.0.1:PORT ws://IP:43101 ...` (every worker, in id order) | `--init`; restarting it has no physics impact. It takes port 1234 only at the cut-over, which the role does not do |
+| `nm-dphys-merger.service` | `-tools` image: `w3d_merger.py --listen 0.0.0.0:PORT --coordinator 127.0.0.1:PORT ws://IP:43101 ...` (every worker, in id order) | `--init`; restarting it has no physics impact. With `--coordinator` it opens a worker's W3D stream only once the coordinator names the worker ready (alive and reporting): a W3D client that connects while Webots is still loading the world crashes `webots-bin` (seen at the soak start, 13 Dec). It takes port 1234 only at the cut-over, which the role does not do |
 | `nm-dphys-worker-w0.service` ... | runtime image: `launch_worker.sh wN PORT WORLD realtime` | real-time mode, like the single-process world (the soak checks R2027a's real-time timer); `--cpus=2 --memory=4g`; `NM_DPHYS_COORD`, `NM_DPHYS_STATE_DIR`, `NM_DPHYS_WORLD_HOST_WORKER=w0`, `NM_DPHYS_GHOST_REMOVAL` per architecture; with the AARNN link, the environment of `nm-webots-shared-world.service` (camera periods, fleet config, capabilities, play area) |
 
 Ports: the parallel run and the soak use coordinator 47491, status 47493
@@ -678,8 +678,7 @@ without touching production, and show five things:
 
 | Host | Arch | Units | Caps |
 |---|---|---|---|
-| qc03 | arm64, 46 cores, 64 GB | coordinator, merger, w0 (scenery, ecology supervisor), w1, w2, w4 | 2 CPUs and 3 GB per worker; slice 20G at CPUWeight 10; start-time memory floor 30 GiB |
-| qc04 | arm64, 46 cores, 32 GB | w3 | 2 CPUs and 3 GB; slice 7G; start-time memory floor 9 GiB. qc04 also serves a Gail advisor model (about 14 GB resident), so it keeps one worker and w4 runs on qc03 (swarmhpc#401) |
+| qc03 | arm64, 46 cores, 64 GB | coordinator, merger, w0 (scenery, ecology supervisor), w1-w4 | 2 CPUs and 3 GB per worker; slice 23G at CPUWeight 10; start-time memory floor 34 GiB; drained in Slurm for the soak (Gail's jobs all name qc03) |
 | sm01 (Gail's host) | amd64, 32 cores, 76 GB, Ubuntu 26.04 | w5, w6 | 2 CPUs and 3 GB per worker; slice 10G at CPUWeight 10; at most 40 % of the world's physics cost |
 
 - **World.** The shared fleet world without the shared NAO and the unbound
@@ -692,7 +691,7 @@ without touching production, and show five things:
 - **sm01's share.** Gail's Slurm jobs, llama-cpp, ollama and sm01's
   `aarnn-node` run in `system.slice`. The workers' slice has `CPUWeight=10`
   against its 100, so under contention Gail gets about ten times the
-  workers' CPU, and the balancer moves islands to qc03 and qc04. The
+  workers' CPU, and the balancer moves islands to qc03. The
   coordinator's policy also holds sm01 to at most 40 % of the world's
   physics cost.
 - **sm01's memory cap: 10 GiB for the slice** (swarmhpc
@@ -902,8 +901,9 @@ stops the units. The source ref comes from the soak inventory's pin (step
 
 - **First run.** It pulls the images by digest (about 1-2 GB per host) and
   copies the controllers out of the worker image. Then it starts the units:
-  the coordinator and the merger, then w0-w2 and w4 on qc03, w3 on qc04
-  and w5-w6 on sm01. Before any unit starts, each host gets the role's
+  the coordinator and the merger, then w0-w4 on qc03 and w5-w6 on sm01
+  (qc04 left the soak: its Gail advisor model and AARNN worker left too
+  little room, swarmhpc#401 and #405). Before any unit starts, each host gets the role's
   nftables guard (table `inet nm_dphys`, swarmhpc#403): the coordinator,
   merger and worker W3D ports are reachable only from the topology hosts
   and loopback.

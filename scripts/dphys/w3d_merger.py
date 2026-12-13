@@ -73,14 +73,36 @@ class Source:
         self.index = index
         self.url = url
         self.off = index * OFFSET
+        self.wid = f"w{index}"
         self.entities = {}  # entity name -> (root id, set(ids), xml)
         self.id_owner = {}  # local id -> entity name
         self.static_ids = set()
         self.ready = False
         self.updates = 0
 
+    async def wait_ready(self, need):
+        """With a coordinator, wait until an owners message numbered `need` or
+        later names this worker ready (its Webots has loaded the world).
+
+        A W3D client that connects while Webots is still loading the world
+        crashes webots-bin, and the retry loop would hit that window on every
+        restart. A coordinator without the ready list (older) does not gate.
+        """
+        waited = False
+        while self.m.gated:
+            if self.m.ready_seq >= need and (self.m.ready is None or self.wid in self.m.ready):
+                break
+            if not waited:
+                self.m.log(f"source {self.index}: waiting for {self.wid} to load its world")
+                waited = True
+            await asyncio.sleep(0.25)
+        if waited:
+            self.m.log(f"source {self.index}: {self.wid} ready")
+
     async def run(self):
+        need = 1
         while True:
+            await self.wait_ready(need)
             try:
                 async with websockets.connect(self.url, max_size=None, open_timeout=10) as ws:
                     await ws.send("w3d;broadcast")
@@ -90,8 +112,12 @@ class Source:
                         await self.on_message(msg)
             except Exception as e:  # worker down: keep its last entities until another worker adopts them
                 self.m.log(f"source {self.index} {self.url}: {e!r}; retrying")
-                self.ready = False
-                await asyncio.sleep(1.0)
+            self.ready = False
+            await asyncio.sleep(1.0)
+            # A list sent after the pause: the coordinator has seen the old
+            # Webots go (its supervisor's link closes with it), so a worker
+            # named ready is a Webots that has loaded the world since.
+            need = self.m.ready_seq + 1
 
     async def on_message(self, msg):
         if msg.startswith("model:"):
@@ -164,7 +190,7 @@ class Source:
 
 
 class Merger:
-    def __init__(self, urls, asset_base):
+    def __init__(self, urls, asset_base, gated=False):
         self.sources = [Source(self, i, u) for i, u in enumerate(urls)]
         self.asset_base = asset_base
         self.clients = set()
@@ -180,6 +206,11 @@ class Merger:
         # handoff onto a pre-built replica adds or deletes no node, so the
         # stream alone cannot tell which copy is live.
         self.coord_owner = {}
+        # Workers the coordinator names ready (None: it sends no list), and
+        # how many owners messages have come; with gated, sources wait for it.
+        self.gated = gated
+        self.ready = None
+        self.ready_seq = 0
         self.last_time = 0.0
         self.t0 = time.monotonic()
 
@@ -311,6 +342,8 @@ async def follow_coordinator(m, addr):
                 msg = json.loads(line)
                 if msg.get("type") != "owners":
                     continue
+                m.ready = set(msg["ready"]) if isinstance(msg.get("ready"), list) else None
+                m.ready_seq += 1
                 for n, wid in msg["owners"].items():
                     key = n.lower() if n.startswith("NM_PLAY_") else n
                     idx = int(wid[1:]) if wid and wid[1:].isdigit() else None
@@ -330,7 +363,7 @@ async def main():
     ap.add_argument("sources", nargs="+", help="ws://host:port of each worker; the first is the world host")
     args = ap.parse_args()
     asset_base = args.sources[0].replace("ws://", "http://").rstrip("/")
-    m = Merger(args.sources, asset_base)
+    m = Merger(args.sources, asset_base, gated=bool(args.coordinator))
     for s in m.sources:
         asyncio.create_task(s.run())
     if args.coordinator:
