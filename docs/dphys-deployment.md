@@ -98,10 +98,19 @@ In short:
     the body loses it: the body goes to a live worker that reports it,
     else it is unhosted and imported from its checkpoint (`body_lost`).
   - A release answered after its abort puts the body back on the source
-    (`late_export`).
+    (`late_export`). An error that answers an earlier release once the body
+    has left the source changes nothing (`export_error` with `stale`).
   - Once the source has exported the body, only the destination matters.
     If it dies, the body is counted as its, and it is recovered from the
     exported checkpoint once the destination is fenced.
+- **Owner map follows the reports.** A live worker that reports a body
+  the owner map gives to nobody (`-`), to a dead or resuming worker, or to
+  another worker's pending import takes it (`body_found`), and that
+  import is cancelled. A copy that lands anyway, or any adoption nobody
+  asked for while a live owner holds the body, is removed again
+  (`duplicate_adopt`, then a `drop` release). Unhosted bodies are imported
+  only if no live worker reports them. A worker asked to import a body it
+  already holds answers at once (`adopted`, mode `already`).
   - A swap whose destination has no replica falls back to the last
     checkpoint. With no checkpoint either, the body returns to the source's
     parked replica.
@@ -415,7 +424,9 @@ as long as the world had already run: the world froze. Now:
 - The same Webots process keeps its offset when it reconnects: same host,
   same pid, and a clock that has not gone back. After a planned
   coordinator restart the offset comes from the state file (`clocks`), so a
-  resumed worker's clock stays continuous with the world's.
+  resumed worker's clock stays continuous with the world's. A worker that
+  was still aligning keeps that state and is offset again at its first
+  report.
 - What remains: robot controllers read their own Webots clock. After a
   worker restart, a controller on that worker sees a time offset from the
   rest of the world. `nm_dphys_load` takes its gait phase from that clock,
@@ -461,8 +472,9 @@ as long as the world had already run: the world froze. Now:
     saved owner map gives it that it does not hold goes to a live worker
     that reports it, or becomes unhosted (`body_lost`). Another resuming
     worker that holds it claims it, which is the case of a handoff cut
-    short by the restart. Otherwise it is imported from its checkpoint once
-    the start-up grace (`--startup-grace-s`, 120 s) is over. `soak_summary.py`
+    short by the restart, and so does any live worker that reports it
+    (`body_found`). Otherwise it is imported from its checkpoint once the
+    start-up grace (`--startup-grace-s`, 120 s) is over. `soak_summary.py`
     fails a planned restart whose `exit_hold` lists handoffs in flight.
   - If the coordinator is not back within 30 s, each worker fences, as
     after a crash. The units restart the workers, and fresh workers import

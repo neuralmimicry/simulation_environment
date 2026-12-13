@@ -651,6 +651,13 @@ def _run_one_op(deferred):
                 ops.appendleft(op)  # import on the next step
                 return True
             if name in owned:
+                # Already here (an import queued twice, or a handoff that
+                # landed before a coordinator restart): say so, or the
+                # coordinator waits for a reply that never comes.
+                node = owned[name]
+                link.send({"type": "adopted", "name": name, "t_ms": sup.getTime() * 1000.0,
+                           "mode": "already", "pos": node.getPosition(), "import_ms": 0.0,
+                           "busy_ms": 0.0, "tag": msg.get("tag")})
                 continue
             stale = replicas.pop(name, None)
             if stale is not None:

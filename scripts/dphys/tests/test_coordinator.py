@@ -637,6 +637,38 @@ class ClockOffsetTest(QuietTest):
 
             asyncio.run(go())
 
+    def test_restart_while_aligning_re_aligns_at_the_first_report(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/coordinator-state.json"
+            old = make("--state-file", path)
+            add_worker(old, "w0", "qc03", "arm64", 1.8)
+            old.workers["w0"].t_ms, old.workers["w0"].webots_pid = 2 * HOUR_MS, 1111
+            old.push_gates()
+
+            async def first() -> None:
+                link = LiveLink(old)
+                await link.send(self.hello("w5", 0.0, 4242))  # loading: no report yet
+                old.workers["w0"].t_ms = 2 * HOUR_MS + 20_000
+                old.push_gates()
+                old.save_state_now()
+                await link.close()
+
+            asyncio.run(first())
+            new = make("--state-file", path)
+
+            async def second() -> None:
+                l0, l5 = LiveLink(new), LiveLink(new)
+                await l0.send(self.hello("w0", 2 * HOUR_MS + 20_010, 1111))
+                await l5.send(self.hello("w5", 40.0, 4242))
+                self.assertTrue(new.workers["w5"].aligning)
+                self.assertEqual(last_gate(l0.writer), 2 * HOUR_MS + 20_074)  # not dragged back 20 s
+                await l5.send({"type": "state", "t_ms": 72.0, "own_applied": True, "ents": {}})
+                self.assertGreaterEqual(new.workers["w5"].t_ms, 2 * HOUR_MS + 20_000)
+                await l0.close()
+                await l5.close()
+
+            asyncio.run(second())
+
     def test_restarted_webots_with_the_same_id_is_not_given_the_old_offset(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             path = f"{d}/coordinator-state.json"
@@ -788,6 +820,135 @@ class ResumeUnclaimedTest(QuietTest):
         c.workers["w1"].resuming = True
         c.claim_resumed(c.workers["w1"], {FLY_N})  # a handoff cut short by the restart
         self.assertEqual(c.owner[FLY_N], "w1")
+
+
+class DuplicateGuardTest(QuietTest):
+    """An unhosted body (owner "-") that a live worker reports is its own,
+    and no path imports a second copy of it."""
+
+    def resumed(self, *argv: str) -> co.Coordinator:
+        c = make(*argv)
+        place(c, SPREAD)
+        c.checkpoints = {n: (900.0, "Robot { }") for n in c.owner}
+        return c
+
+    @staticmethod
+    def hello(wid: str, pid: int) -> dict:
+        return {"type": "hello", "worker": wid, "host": "qc04", "basic_ms": 8, "agent_ms": 32,
+                "webots_pid": pid, "own_applied": True, "t_ms": 1000.0}
+
+    @staticmethod
+    def state(t: float, names: list[str]) -> dict:
+        return {"type": "state", "t_ms": t, "own_applied": True,
+                "ents": {n: {"p": SPREAD[n], "v": [0, 0, 0]} for n in names}}
+
+    def test_handoff_cut_short_by_a_restart_lands_late_without_a_copy(self) -> None:
+        # Probe A: the drain ran out with FLY_N on its way from w0 to w1. After
+        # the restart w0 no longer holds it (unhosted); w1's import lands after
+        # w1's first report.
+        c = self.resumed("--startup-grace-s", "0")
+        seen = record_events(c)
+        others = [n for n in c.owner if n != FLY_N]
+
+        async def go() -> None:
+            l0, l1 = LiveLink(c), LiveLink(c)
+            await l0.send(self.hello("w0", 101), self.state(1032.0, others))
+            self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+            await l1.send(self.hello("w1", 102), self.state(1032.0, []))
+            await l1.send(self.state(1064.0, [FLY_N]))
+            self.assertEqual(c.owner[FLY_N], "w1")
+            c.adopt_unhosted(time.monotonic() + 1)
+            self.assertEqual(c.pending_adopt, {})
+            await l0.close()
+            await l1.close()
+
+        asyncio.run(go())
+        names = [e["ev"] for e in seen]
+        self.assertIn("body_found", names)
+        self.assertNotIn("duplicate_body", names)
+        self.assertNotIn("adopt_unhosted", names)
+
+    def test_late_import_before_the_sources_claim_wins(self) -> None:
+        c = self.resumed()
+        c.owner[FLY_N] = "w0"
+
+        async def go() -> None:
+            l0, l1 = LiveLink(c), LiveLink(c)
+            await l0.send(self.hello("w0", 101))  # w0 back, not reported yet
+            await l1.send(self.hello("w1", 102), self.state(1032.0, [FLY_N]))
+            self.assertEqual(c.owner[FLY_N], "w1")
+            await l0.send(self.state(1032.0, [n for n in c.owner if n != FLY_N]))
+            self.assertEqual(c.owner[FLY_N], "w1")
+            await l0.close()
+            await l1.close()
+
+        asyncio.run(go())
+
+    def test_cancelled_import_elsewhere_is_removed_when_it_lands(self) -> None:
+        c = self.resumed("--startup-grace-s", "0")
+        w2 = add_worker(c, "w2", "qc05", "arm64", 1.8)
+        c.owner[FLY_N] = co.UNHOSTED
+        c.adopt_from_checkpoint(FLY_N, "w2", "adopt_unhosted")  # sent before w1's report
+
+        async def go() -> None:
+            l1 = LiveLink(c)
+            await l1.send(self.hello("w1", 102), self.state(1032.0, [FLY_N]))
+            self.assertEqual(c.owner[FLY_N], "w1")
+            self.assertNotIn(FLY_N, c.pending_adopt)
+            await l1.close()
+
+        asyncio.run(go())
+        c.workers["w1"].alive = True  # the link closing above is not the point here
+        c.on_adopted(c.workers["w2"], {"type": "adopted", "name": FLY_N, "t_ms": 1100.0})
+        self.assertEqual(c.owner[FLY_N], "w1")
+        self.assertEqual(w2.sent[-1], {"type": "release", "name": FLY_N, "tag": "drop"})
+
+    def test_stale_release_answers_never_import_a_body_twice(self) -> None:
+        # Probe E: a release times out, the body is handed off again from the
+        # same source, the first release's late export arrives and then the
+        # second release's "not owned".
+        c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 1.8)
+        add_worker(c, "w1", "qc04", "arm64", 1.8)
+        w2 = add_worker(c, "w2", "qc05", "arm64", 1.8)
+        c.checkpoints = {n: (900.0, "Robot { }") for n in c.owner}
+        src = c.workers["w0"]
+        src.last_ents = set(c.owner)
+        seen = record_events(c)
+        c.start_migration(FLY_N, "w0", "w1", "t1")
+        c.abort_migration(FLY_N, "timeout")
+        c.start_migration(FLY_N, "w0", "w2", "t2")
+        c.on_exported(src, {"type": "exported", "name": FLY_N, "wbt": "Robot { }", "t_ms": 1100.0})
+        src.last_ents = set(c.owner) - {FLY_N}
+        c.on_exported(src, {"type": "exported", "name": FLY_N, "error": "not owned"})
+        self.assertEqual(c.migrating[FLY_N]["dst"], "w2")  # the handoff goes on
+        c.adopt_unhosted(time.monotonic() + 1)
+        c.on_adopted(c.workers["w2"], {"type": "adopted", "name": FLY_N, "t_ms": 1150.0})
+        self.assertEqual(c.owner[FLY_N], "w2")
+        self.assertEqual([m["type"] for m in w2.sent if m["type"] == "adopt"], ["adopt"])
+        names = [e["ev"] for e in seen]
+        self.assertNotIn("body_lost", names)
+        self.assertNotIn("adopt_unhosted", names)
+
+    def test_adopted_reply_pops_only_its_own_pending_adoption(self) -> None:
+        c = make()
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 1.8)
+        add_worker(c, "w1", "qc04", "arm64", 1.8)
+        c.checkpoints[FLY_N] = (900.0, "Robot { }")
+        c.owner[FLY_N] = co.UNHOSTED
+        c.adopt_from_checkpoint(FLY_N, "w1", "adopt_unhosted")
+        # A reply from w0, which was never asked: w1's import stays pending,
+        # and w0's copy is removed.
+        c.on_adopted(c.workers["w0"], {"type": "adopted", "name": FLY_N, "t_ms": 1.0})
+        self.assertEqual(c.pending_adopt[FLY_N][0], "w1")
+        self.assertEqual(c.owner[FLY_N], "w1")
+        self.assertEqual(c.workers["w0"].writer.sent[-1], {"type": "release", "name": FLY_N, "tag": "drop"})
+        # The worker already holding it answers "already": it is its own.
+        c.on_adopted(c.workers["w1"], {"type": "adopted", "name": FLY_N, "mode": "already", "t_ms": 1.0})
+        self.assertEqual(c.owner[FLY_N], "w1")
+        self.assertNotIn(FLY_N, c.pending_adopt)
 
 
 def webots_dummy() -> subprocess.Popen:

@@ -680,7 +680,7 @@ class Coordinator:
     @staticmethod
     def clock_of(w: Worker) -> dict[str, Any]:
         return {"webots_pid": w.webots_pid, "host": w.host, "offset_ms": round(w.offset_ms, 3),
-                "local_t_ms": round(w.t_ms - w.offset_ms, 3)}
+                "local_t_ms": round(w.t_ms - w.offset_ms, 3), "aligning": w.aligning}
 
     def set_clock(self, w: Worker, old: Worker | None, local_ms: float) -> str:
         """Set a new link's clock offset (see "World clock" above); returns
@@ -690,6 +690,8 @@ class Coordinator:
                 and known.get("host") == w.host
                 and local_ms + self.args.window_ms >= float(known.get("local_t_ms") or 0.0)):
             w.offset_ms = float(known.get("offset_ms") or 0.0)
+            # Still starting when its link dropped: it re-aligns at its first report.
+            w.aligning = bool(known.get("aligning"))
             how = "kept"
         else:
             lag = 0.0 if self.world_floor_ms is None else self.world_floor_ms - local_ms
@@ -845,6 +847,29 @@ class Coordinator:
         self.event(ev="body_lost", name=name, why=why,
                    holder=holder.wid if holder is not None else None)
 
+    def reconcile(self, w: Worker, names: set[str]) -> None:
+        """Bodies a live worker reports holding that no live worker owns
+        (unhosted, a gone or dead worker's, or awaiting an import elsewhere)
+        become its own, and an import of them elsewhere is cancelled (its
+        late reply is a duplicate_adopt). A handoff cut short by a restart
+        lands late, and must not leave the body imported twice."""
+        for name in sorted(names):
+            cur = self.owner.get(name)
+            if cur is None or cur == w.wid or name in self.migrating:
+                continue
+            holder = self.workers.get(cur)
+            pend = self.pending_adopt.get(name)
+            # A resuming owner that has not claimed yet loses it to the first
+            # claim, as in claim_resumed.
+            if (cur == UNHOSTED or holder is None or not holder.alive or holder.resuming
+                    or (pend is not None and pend[0] != w.wid)):
+                self.owner[name] = w.wid
+                if pend is not None and pend[0] != w.wid:
+                    self.pending_adopt.pop(name, None)
+                self.unit_targets.pop(name, None)
+                self.event(ev="body_found", name=name, worker=w.wid, was=cur,
+                           cancelled_adopt=pend[0] if pend is not None and pend[0] != w.wid else None)
+
     def late_export(self, w: Worker, msg: dict[str, Any]) -> None:
         """A release answered after its handoff was aborted: the body has left
         the source. If the source still owns it, it is put back there."""
@@ -879,8 +904,14 @@ class Coordinator:
                                          "tag": "swap"})
             return
         if "wbt" not in msg:
-            # The source still holds the body, or never did ("not owned").
             err = msg.get("error")
+            if m["phase"] in ("import", "swap"):
+                # A stale answer to an earlier release (one aborted after a
+                # timeout, whose late export this handoff took): the body is
+                # already on its way to the destination.
+                self.event(ev="export_error", name=name, worker=w.wid, err=err, stale=True)
+                return
+            # The source still holds the body, or never did ("not owned").
             self.event(ev="export_error", name=name, worker=w.wid, err=err)
             self.abort_migration(name, f"export error: {err}")
             if err == "not owned" and name not in w.last_ents:
@@ -913,9 +944,29 @@ class Coordinator:
                 if ws is not None and ws.alive and m.get("state") is not None:
                     ws.send({"type": "swap_in", "name": name, "state": m["state"], "tag": "abort_restore"})
             return
-        m = self.migrating.pop(name, None)
+        m = self.migrating.get(name)
+        if m is not None and m["dst"] != w.wid:
+            m = None  # someone else's handoff of this body: not completed by this reply
+        pend = self.pending_adopt.get(name)
+        expected = m is not None or (pend is not None and pend[0] == w.wid)
+        cur = self.owner.get(name)
+        holder = self.workers.get(cur) if cur not in (None, w.wid) else None
+        if not expected and ((pend is not None and pend[0] != w.wid)
+                             or (holder is not None and holder.alive and name in holder.last_ents)):
+            # Another worker is importing this body, or a live owner holds it,
+            # so the copy here is a second one (an import cancelled by
+            # body_found, or a stale reply): remove it; the release's answer
+            # comes back as a late export.
+            self.event(ev="duplicate_adopt", name=name, worker=w.wid, owner=cur, mode=msg.get("mode"),
+                       pending=pend[0] if pend is not None else None)
+            w.send({"type": "release", "name": name, "tag": "drop"})
+            return
+        if m is not None:
+            self.migrating.pop(name, None)
         self.owner[name] = w.wid
-        self.pending_adopt.pop(name, None)
+        w.last_ents = set(w.last_ents) | {name}  # it holds the body from now on
+        if pend is not None and pend[0] == w.wid:
+            self.pending_adopt.pop(name, None)
         self.restore.discard(name)
         if m:
             self.handoffs_total += 1
@@ -994,8 +1045,12 @@ class Coordinator:
             return
         if not any(w.alive and w.reported for w in self.workers.values()):
             return
+        # A body a live worker reports holding is its own at that worker's
+        # next report (reconcile), never imported a second time.
+        held = set().union(*(w.last_ents for w in self.live() if w.reported))
         lost = [n for n, wid in self.owner.items()
-                if wid not in self.workers and n not in self.pending_adopt and n not in self.migrating]
+                if wid not in self.workers and n not in self.pending_adopt and n not in self.migrating
+                and n not in held]
         if not lost:
             return
         targets = self.recovery_targets(lost)
@@ -1600,6 +1655,8 @@ class Coordinator:
                                    ents=sorted(names))
                     if w.resuming and w.alive:
                         self.claim_resumed(w, names)
+                    if msg.get("own_applied") and w.alive:
+                        self.reconcile(w, names)
                     if w.restore_names and msg.get("own_applied") and w.alive:
                         for name in w.restore_names:
                             if self.owner.get(name) == w.wid and name in self.checkpoints:
