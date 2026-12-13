@@ -730,6 +730,12 @@ without touching production, and show five things:
    change, never with `-e`. Fetch the commit into the controller's
    checkout first: `git -C ~/Developer/neuralmimicry/simulation_environment
    fetch origin 55d5de02e464dfc42bf9f73a155b9e5d61a5d8c6`.
+   - **`55d5de02e464` is not fit for the soak.** Its planned coordinator
+     restart SIGKILLs the workers on the world host, and the h 12 worker
+     restart freezes the world (both fixed on 13 December, "Status" below).
+     Move the pin to a reviewed commit with those fixes. They change only
+     `coordinator.py`, the soak tools and the docs, none of the controllers
+     compiled into the images, so the images stay as pinned.
 2. **Images.** Hosts download no tarball and build nothing. Each pulls its
    CI images by digest (`webots_dphys_images_by_arch` in the role
    defaults: `worker` on worker hosts, `tools` on qc03) from the private
@@ -887,7 +893,10 @@ stops the units. The source ref comes from the soak inventory's pin (step
 
 `soak_driver.sh` runs everything below except the hourly checks and the
 ghost-removal switch. It logs each perturbation to
-`~/dphys-soak/perturbations.jsonl`.
+`~/dphys-soak/perturbations.jsonl`, after a `start` record that marks the
+soak's t = 0. A failed `curl`, `systemctl`, `podman` or `kill` (the
+coordinator restarting, say) is logged as `driver_error` and the soak goes
+on; only Ctrl-C stops the driver.
 
 | When | Action | Exercises |
 |---|---|---|
@@ -897,7 +906,7 @@ ghost-removal switch. It logs each perturbation to
 | h 6:40 and h 18:40 | stop w3's Webots for 2 s (`kill -STOP`, `kill -CONT`) | overrun behaviour under the coordinator |
 | hourly at :50 | on qc03, in the merger's container (it has the `websockets` the checker needs): `sudo -u nm-dphys env XDG_RUNTIME_DIR=/run/user/$(id -u nm-dphys) podman exec nm-dphys-merger python3 /opt/nm-dphys/project/scripts/dphys/check_merged_view.py ws://127.0.0.1:47492 60 > ~/dphys-soak/views/$(date +%H%M).json` | ghosts, avatars shown twice, unknown update ids |
 | hourly | `podman stats --no-stream` as `nm-dphys` on each host, plus `free -m` and `uptime`; on sm01 also `systemctl show aarnn-node -p MemoryCurrent` and `squeue -w sm01` | memory growth, host load, the stop rule on sm01 |
-| h 12 | the amd64 repro was SAFE (13 December), so rerun the play on sm01 with ghost removal on for amd64, from `swarmhpc/ansible` with the environment of the start (`ANSIBLE_CONFIG`, `ANSIBLE_LOG_PATH`): `/usr/bin/ansible-playbook -i inventory/webots-dphys-soak webots_distributed_physics_site.yml --limit sm01 -e webots_dphys_enable=true -e webots_dphys_restart=true -e '{"webots_dphys_ghost_removal": {"aarch64": "auto", "x86_64": "auto"}}'`. It drains, restarts and undrains w5, then w6. It pulls nothing, so it needs no registry credential; it uses the pinned source ref; sm01's memory guard applies (30 GiB, the workers' slice counted as available) | ghost removal on amd64 |
+| h 12 | the amd64 repro was SAFE (13 December), so rerun the play on sm01 with ghost removal on for amd64, from `swarmhpc/ansible` with the environment of the start (`ANSIBLE_CONFIG`, `ANSIBLE_LOG_PATH`): `/usr/bin/ansible-playbook -i inventory/webots-dphys-soak webots_distributed_physics_site.yml --limit sm01 -e webots_dphys_enable=true -e webots_dphys_restart=true -e '{"webots_dphys_ghost_removal": {"aarch64": "auto", "x86_64": "auto"}}'`. It drains, restarts and undrains w5, then w6. It pulls nothing, so it needs no registry credential; it uses the pinned source ref; sm01's memory guard applies (30 GiB, the workers' slice counted as available). Log it first, from the deployed project directory on qc03: `scripts/dphys/soak_driver.sh --note worker_restart w5` and `... --note worker_restart w6`. Without those records the summary fails the two workers' fences and new Webots PIDs. Each restarted worker starts its clock at 0 and joins with a clock offset (`clock_align` events; "World clock and worker clocks" above); the world does not wait for it | ghost removal on amd64; a fresh worker joining a running world |
 
 The driver never starts a drain within 5 min of a coordinator restart, nor
 in the hour after the kill. It undrains on exit.
@@ -914,6 +923,12 @@ python3 scripts/dphys/soak_summary.py --events events.jsonl \
 
 It prints the metrics and a verdict per criterion. It exits 0 only when
 every criterion passes.
+
+- Both logs are appended across runs. Only events and perturbations from
+  the driver's last `start` record on count; `--since` and `--until`
+  (epoch seconds or ISO 8601 UTC) set another window. The view checks have
+  no time, so give each soak a fresh `views/` directory.
+- A line torn by the SIGKILL is skipped and counted (`skipped_lines`).
 
 - **Pace.**
   - World pace from the coordinator's reports (every 5 s): median, 5th
@@ -937,8 +952,9 @@ every criterion passes.
 - **Overruns.** The clock deficit 10 s and 60 s after each 2 s stall,
   compared with the A/B in step 4.
 - **Also:**
-  - fences (reason and method);
-  - Webots restarts;
+  - fences (reason and method), Webots restarts and lost bodies, each
+    marked expected or not (see the fencing criterion);
+  - aborted handoffs, with their reasons;
   - adoption timeouts;
   - worker memory per hour from `podman stats`;
   - host load;
@@ -950,11 +966,11 @@ every criterion passes.
 | Criterion | Pass |
 |---|---|
 | duration | at least 22 h of coordinator events |
-| pace | median world pace at least 0.98; at least 95 % of reports at 0.9 or above outside the 60 s after a perturbation; every full hour's mean at least 0.9 |
+| pace | median world pace at least 0.98; at least 95 % of reports at 0.9 or above outside the 60 s after a perturbation; every full hour's mean at least 0.9 (an hour without a report fails) |
 | handoffs | at least 50 arm64-to-amd64 and 50 amd64-to-arm64; at least 3 worm handoffs (export/import); aborts at most 2 %; p95 wall time at most 2 s |
 | ghosts | no ghost node and no robot shown twice in any hourly view check; no `duplicate_body` event |
-| coordinator restarts | at least 10 planned restarts. In each, no worker's Webots restarts (same PIDs) and the world pauses at most 30 s. The only unplanned restart is the deliberate kill, after which every body is hosted again |
-| fencing | fences only after the deliberate kill; no adoption timeout |
+| coordinator restarts | at least 10 planned restarts. In each, no worker's Webots restarts (same PIDs), the `exit_hold` lists no handoff in flight, and the world pauses at most 30 s. The only unplanned restart is the deliberate kill, after which every body is hosted again (all in one report's owners) within 10 min |
+| fencing | fences, Webots restarts (a new Webots PID) and lost bodies (`body_lost`) only within 10 min of the deliberate kill or of a logged restart of that worker (h 12); no adoption timeout |
 | memory | each worker's memory at h 23 within 20 % of h 2, and below its 3 GB cap |
 | neighbours | no `mn-*` or `gail-*` job on qc03, qc04 or sm01 slower than usual by more than its normal spread; sm01's stop rule never fired; `aarnn-node` on sm01 never reached its `MemoryHigh` |
 | overruns | recorded, not pass or fail. If R2027a never catches up after a stall while R2025a does, decide before the cut-over whether the coordinator should compensate (for example by pacing the window to wall time) |
@@ -987,7 +1003,11 @@ A failed criterion stops the cut-over. Fix it, then run the soak again.
   - the `tools` image target;
   - `soak_driver.sh` and `soak_summary.py`.
 
-  80 unit tests pass.
+  The 13 December fixes after an independent review (branch
+  `fix/dphys-soak-blockers`): no fencing on a planned exit, per-worker
+  clock offsets, aborted handoffs, unclaimed bodies on resume, kill-target
+  checks, and the stricter summary and tolerant driver. 113 unit tests
+  pass.
 - **Fork release:** neuralmimicry/webots `nm-r2027a-acoustics-1` (merge
   commit 2ee9256c, release run 48983263487). `dphys-images.yml` builds the
   images from its x86_64 and aarch64 tarballs, and swarmhpc#398 pins the

@@ -8,6 +8,9 @@
 # soak_summary.py --perturbations reads.
 #
 # usage: soak_driver.sh [--dry-run] [--hours 24] [--log FILE]
+#        soak_driver.sh [--log FILE] --note KIND [WORKER]
+#   --note           only log a perturbation done by hand and exit, e.g.
+#                    "--note worker_restart w5" before the h 12 restart
 #   --status URL     coordinator status (default http://127.0.0.1:47493)
 #   --user NAME      service user (default nm-dphys)
 #   --rotation LIST  workers to drain in turn (default w3,w5,w1,w4,w6,w2)
@@ -22,19 +25,25 @@
 #   400 and 1120    stall the stall worker's Webots for 2 s.
 # Drains never start within 5 min of a coordinator restart, nor in the hour
 # after the kill. Stop it with Ctrl-C: it undrains whatever it drained.
+# A failed curl, systemctl, podman or kill is logged ("driver_error") and the
+# soak goes on; it never stops the driver.
 set -euo pipefail
-dry=0 hours=24 log="$HOME/dphys-soak/perturbations.jsonl"
+dry=0 hours=24 log="$HOME/dphys-soak/perturbations.jsonl" note_only="" note_worker=""
 status=http://127.0.0.1:47493 svc=nm-dphys rotation=w3,w5,w1,w4,w6,w2 stall_worker=w3
+usage() { sed -n '/^# Drive/,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0" >&2; exit 2; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1; shift ;;
+    --note)
+      note_only=${2:?--note needs a kind}; shift 2
+      if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then note_worker=$1; shift; fi ;;
     --hours) hours=$2; shift 2 ;;
     --log) log=$2; shift 2 ;;
     --status) status=$2; shift 2 ;;
     --user) svc=$2; shift 2 ;;
     --rotation) rotation=$2; shift 2 ;;
     --stall-worker) stall_worker=$2; shift 2 ;;
-    *) sed -n '5,23p' "$0" >&2; exit 2 ;;
+    *) usage ;;
   esac
 done
 mkdir -p "$(dirname "$log")"
@@ -43,14 +52,26 @@ uid=$(id -u "$svc" 2>/dev/null || echo 0)
 drained=""
 
 note() { printf '{"t": %s, "kind": "%s", "worker": "%s"}\n' "$(date +%s.%N)" "$1" "${2:-}" >> "$log"; echo "$(date -u +%H:%M:%S) $1 ${2:-}"; }
-run() { if [ "$dry" = 1 ]; then echo "  would run: $*"; else "$@"; fi; }
+if [ -n "$note_only" ]; then note "$note_only" "$note_worker"; exit 0; fi
+# A transient failure is logged and the soak goes on.
+run() {
+  if [ "$dry" = 1 ]; then echo "  would run: $*"; return 0; fi
+  local rc=0
+  "$@" || rc=$?
+  if [ "$rc" != 0 ]; then
+    printf '{"t": %s, "kind": "driver_error", "rc": %s, "what": "%s"}\n' "$(date +%s.%N)" "$rc" "$(printf '%s' "$*" | tr -d '"\\' | cut -c1-200)" >> "$log"
+    echo "$(date -u +%H:%M:%S) failed (rc $rc): $*" >&2
+  fi
+  return 0
+}
 as_svc() { run sudo -u "$svc" env XDG_RUNTIME_DIR="/run/user/$uid" "$@"; }
 post() { run curl -fsS -X POST "$status/$1?worker=$2" -o /dev/null; }
-owns() { curl -fsS "$status/status" | python3 -c "import json,sys; print(len(json.load(sys.stdin)['workers'].get(sys.argv[1], {}).get('owns', ['?'])))" "$1"; }
+owns() { curl -fsS "$status/status" 2>/dev/null | python3 -c "import json,sys; print(len(json.load(sys.stdin)['workers'].get(sys.argv[1], {}).get('owns', ['?'])))" "$1" 2>/dev/null || echo "?"; }
 worker_field() { curl -fsS "$status/status" | python3 -c "import json,sys; print(json.load(sys.stdin)['workers'][sys.argv[1]][sys.argv[2]])" "$1" "$2"; }
 cleanup() { if [ -n "$drained" ]; then post undrain "$drained" || true; note undrain "$drained"; fi; }
 trap cleanup EXIT
 
+[ "$dry" = 1 ] || note start  # soak_summary.py's window starts here
 start=$(date +%s) next_drain=0 next_restart=15 killed=0 stalls="400 1120" i=0
 end=$((start + hours * 3600))
 while [ "$(date +%s)" -lt "$end" ]; do
