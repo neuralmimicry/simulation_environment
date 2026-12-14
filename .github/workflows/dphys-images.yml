@@ -14,9 +14,9 @@
 # Tags never move: each names the build, the target, this commit and the
 # tarball sha256 (short), and a tag that already exists is kept, never pushed
 # again. Per architecture:
-#   r2027a-acoustics-1-TARGET-srcCOMMIT12-ARCH-tbTARBALL12
+#   r2027a-acoustics-2-TARGET-srcCOMMIT12-ARCH-tbTARBALL12
 # and the multi-arch manifest:
-#   r2027a-acoustics-1-TARGET-srcCOMMIT12-tbAMD64TARBALL12-ARM64TARBALL12
+#   r2027a-acoustics-2-TARGET-srcCOMMIT12-tbAMD64TARBALL12-ARM64TARBALL12
 name: dphys-images
 
 on:
@@ -38,13 +38,13 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/neuralmimicry/webots-nm-runtime
-  WEBOTS_BUILD: r2027a-acoustics-1
-  WEBOTS_RELEASE_URL: https://github.com/neuralmimicry/webots/releases/download/nm-r2027a-acoustics-1
-  # Fork release nm-r2027a-acoustics-1: merge commit 2ee9256c, release run
-  # 48983263487.
-  WEBOTS_FORK: nm-r2027a-acoustics-1@2ee9256c14b1
-  AMD64_TARBALL_SHA256: 270a0877e5ebc18ebb706b2255758b605eabf2124aeb102476a6e9a5fbc258d0
-  ARM64_TARBALL_SHA256: 4218aca5b1d457c52a76e607bb94913a94b263f1be945733ec5e75e01c0bbe13
+  WEBOTS_BUILD: r2027a-acoustics-2
+  WEBOTS_RELEASE_URL: https://github.com/neuralmimicry/webots/releases/download/nm-r2027a-acoustics-2
+  # Fork release nm-r2027a-acoustics-2: merge commit 30579ec9, release run
+  # 49318715319. It adds the Hinge2Joint second-axis stop fix to acoustics-1.
+  WEBOTS_FORK: nm-r2027a-acoustics-2@30579ec93b96
+  AMD64_TARBALL_SHA256: e99f91480e23d7bf4d23d9a59aa344f9e24c3a1175d6379561d93180e21de573
+  ARM64_TARBALL_SHA256: f62af0c1d9affc44be00352540417856280ca66fbda94b43360a15535786315b
   # nm_api_robot_controller includes AARNN's public DeviceMapper headers.
   AARNN_RUST_REPOSITORY: https://github.com/neuralmimicry/aarnn_rust.git
   AARNN_RUST_REF: main
