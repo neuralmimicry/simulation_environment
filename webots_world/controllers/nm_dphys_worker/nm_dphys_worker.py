@@ -235,6 +235,17 @@ class Link:
             self.next_try = time.monotonic() + 1.0
 
     def drop(self, why):
+        if self.sock:
+            # The coordinator's last messages may still be unread: a planned
+            # exit resets the link, and the reset can surface on a send
+            # before the hold that preceded it was read. Without this a held
+            # worker fenced itself (w6, 14 December soak).
+            msgs, self.buf = dphys_runtime.salvage(self.sock, self.buf)
+            for msg in msgs:
+                if msg.get("type") == "hold":
+                    start_hold(msg, ack=False)
+                elif msg.get("type") == "fenced":
+                    fence_self("the coordinator has declared this worker dead")
         holding = hold.active(time.monotonic())
         if self.sock and lease["fence"] and not holding:
             fence_self(f"coordinator link lost ({why})")
@@ -651,6 +662,13 @@ def _run_one_op(deferred):
                 ops.appendleft(op)  # import on the next step
                 return True
             if name in owned:
+                # Already here (an import queued twice, or a handoff that
+                # landed before a coordinator restart): say so, or the
+                # coordinator waits for a reply that never comes.
+                node = owned[name]
+                link.send({"type": "adopted", "name": name, "t_ms": sup.getTime() * 1000.0,
+                           "mode": "already", "pos": node.getPosition(), "import_ms": 0.0,
+                           "busy_ms": 0.0, "tag": msg.get("tag")})
                 continue
             stale = replicas.pop(name, None)
             if stale is not None:
@@ -855,6 +873,17 @@ def write_ownership(msg):
     os.replace(tmp, ownership_path)
 
 
+def start_hold(msg, ack=True):
+    """A planned coordinator restart: hold, and say so. The coordinator waits
+    for the answer before it exits, so its exit cannot overtake the hold."""
+    if not hold.start(msg.get("s", 0), link.generation, time.monotonic()):
+        return False
+    log(f"lease hold for {float(msg['s']):.0f} s: the coordinator is restarting")
+    if ack:
+        link.send({"type": "hold_ack", "s": float(msg["s"])})
+    return True
+
+
 def handle(msg):
     global gate_ms, pending_own
     kind = msg.get("type")
@@ -867,8 +896,7 @@ def handle(msg):
         if hold.on_lease(link.generation):
             log("coordinator is back; lease hold over")
     elif kind == "hold":
-        if hold.start(msg.get("s", 0), link.generation, time.monotonic()):
-            log(f"lease hold for {float(msg['s']):.0f} s: the coordinator is restarting")
+        start_hold(msg)
     elif kind == "fenced":
         fence_self("the coordinator has declared this worker dead")
     elif kind == "gate":

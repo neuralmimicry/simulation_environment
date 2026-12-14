@@ -10,11 +10,13 @@ Pure functions with no Webots import, so they are unit-tested outside Webots
   is safe on it;
 - the worker's architecture, CPUs and memory as its cgroup sees them;
 - a small exponentially weighted mean for the step-time report;
-- the lease hold that lets a worker outlive a planned coordinator restart.
+- the lease hold that lets a worker outlive a planned coordinator restart,
+  and the messages still readable from a link that has just failed.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import re
@@ -189,3 +191,35 @@ class LeaseHold:
             self.until = 0.0
             return True
         return False
+
+
+def salvage(sock, buf: bytes = b"", limit: int = 64) -> tuple[list[dict], bytes]:
+    """The complete messages still readable from a link that has just failed,
+    and the bytes left over.
+
+    A coordinator that exits with worker reports unread resets its links.
+    The reset can surface on this side's next send, before this side has
+    read what the coordinator sent last (its lease hold). Linux still hands
+    over queued data before it reports the reset, so read until it runs out.
+    """
+    try:
+        sock.setblocking(False)
+    except OSError:
+        return [], buf
+    for _ in range(limit):
+        try:
+            chunk = sock.recv(1 << 20)
+        except OSError:  # BlockingIOError: nothing more; anything else: gone
+            break
+        if not chunk:
+            break
+        buf += chunk
+    out = []
+    while b"\n" in buf:
+        line, buf = buf.split(b"\n", 1)
+        if line.strip():
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+    return out, buf

@@ -14,8 +14,14 @@ on the reference core (sm01, Xeon E5-2620 v4, 8 ms step; the "Measured"
 table in docs/distributed-physics.md). A worker's speed is its calibrated
 step rate (one waving NAO, scripts/dphys/calibration) over the reference
 core's, times a correction learnt from the step times it reports, times its
-CPU share when it has less than one CPU. Its load is wall seconds per sim
-second::
+CPU share when it has less than one CPU. The correction only learns
+"slower" from a step that took longer than the physics step itself: a worker
+in Webots' realtime mode (or waiting for the world's pace) reports at least
+real time however little it carries, so a step at or under
+``basic_ms * realtime_floor`` says only that the worker is fast enough. A
+worker that holds nothing measures nothing, so its correction relaxes back
+toward 1 with a half-life of ``idle_relax_s``; a stale penalty cannot keep a
+host empty for good. Its load is wall seconds per sim second::
 
     load = (base_ms + world_host_ms + sum(cost_ms)) / (basic_ms * speed)
 
@@ -119,6 +125,8 @@ class BalancerConfig:
     correction_alpha: float = 0.2
     correction_min: float = 0.5
     correction_max: float = 2.0
+    realtime_floor: float = 1.02
+    idle_relax_s: float = 1800.0
     min_mem_mb: int = 1536
     share_tolerance: float = 0.02
 
@@ -133,6 +141,8 @@ class BalancerConfig:
             raise ValueError("balancer: reference_rate > 0, max_moves >= 0, 0 <= hysteresis < 1")
         if not 0.0 < cfg.correction_min <= 1.0 <= cfg.correction_max:
             raise ValueError("balancer: correction_min <= 1 <= correction_max")
+        if cfg.realtime_floor < 1.0 or cfg.idle_relax_s <= 0:
+            raise ValueError("balancer: realtime_floor >= 1, idle_relax_s > 0")
         return cfg
 
 
@@ -226,8 +236,23 @@ class Balancer:
         target = (self.overhead_ms(w) + cost_ms) / (rate * share * measured_ms_per_step)
         target = min(max(target, self.cfg.correction_min), self.cfg.correction_max)
         old = self.correction.get(w.wid, 1.0)
+        if measured_ms_per_step <= max(w.basic_ms, 1) * self.cfg.realtime_floor:
+            # Paced, not loaded: real time (or the world's pace) bounds the
+            # step from below, so it can show the worker faster, never slower.
+            target = max(target, old)
         new = old + self.cfg.correction_alpha * (target - old)
         self.correction[w.wid] = new
+        return new
+
+    def relax(self, wid: str, dt_s: float) -> float:
+        """Let an idle worker's correction decay toward 1 (half-life
+        ``idle_relax_s``): with nothing to measure, an old penalty or bonus
+        would otherwise last for ever. Returns the new correction."""
+        old = self.correction.get(wid)
+        if old is None or dt_s <= 0:
+            return 1.0 if old is None else old
+        new = 1.0 + (old - 1.0) * 0.5 ** (dt_s / self.cfg.idle_relax_s)
+        self.correction[wid] = new
         return new
 
     def forget(self, wid: str) -> None:

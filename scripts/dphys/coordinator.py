@@ -36,11 +36,15 @@ Restart safety: with ``--state-file`` the owner map, the latest checkpoint of
 every body and the balancer's sticky state are saved every few seconds and on
 SIGTERM. A restarted coordinator reloads them; fresh workers then remove
 those bodies at start-up and import them from the checkpoints, and resuming
-workers keep the bodies they still hold.
+workers keep the bodies they still hold. A body the saved map gives a
+resuming worker that it does not hold becomes unhosted: another resuming
+worker may claim it, else it is imported from its checkpoint after the
+start-up grace.
 
 Lease hold: on SIGTERM (a planned restart) the coordinator stops planning,
 lets the handoffs in flight finish (``--exit-drain-s``), sends every worker
-a hold of ``--exit-hold-s``, saves its state and exits. Held workers wait at
+a hold of ``--exit-hold-s``, waits for each to acknowledge it (up to
+``--exit-hold-ack-s``), saves its state and exits. Held workers wait at
 their clock gates instead of fencing themselves and reconnect to the
 restarted coordinator, which resumes them with the bodies they hold: the
 world pauses for the restart but is not restarted. A coordinator that dies
@@ -50,10 +54,26 @@ Clock: every worker may run at most WINDOW ms ahead of the slowest live one.
 A worker silent for DEAD_S seconds is dropped from the window, and its
 entities are re-adopted elsewhere from their last checkpoint.
 
+World clock and worker clocks: Webots cannot set its own sim clock, and in
+real-time mode a worker behind the world never catches up. So each worker
+has a clock offset, world time = its own sim time + offset, applied to every
+time it reports (state, export, adoption, checkpoint) and to every gate sent
+to it. The offset is 0 unless the worker joins more than --align-ms behind
+the world clock (the highest window base seen, kept in the state file): a
+restarted Webots starts at 0 while the world may be hours on. Such a worker
+is offset onto the world clock at its hello, stays out of the window base
+(and, not having reported, out of placement) until its first report, and is
+then offset again by what it fell behind while it started. The same Webots
+process (same host and pid, its clock not gone back) keeps its offset when
+it reconnects: to this coordinator, or after a coordinator restart from the
+state file, so a resumed worker's clock stays continuous.
+
 Handoff: the source and target workers are held at a common sim time T; the
 source exports the node (pose, hidden joint positions and body velocities)
 and removes it; the target imports it. The robot's controller restarts in
-the target from the shared world clock.
+the target from the shared world clock. A handoff whose source answers with
+an error, or exports nothing within --migrate-timeout-s, is aborted and the
+body stays with the source; once exported, the body belongs to the target.
 """
 
 from __future__ import annotations
@@ -82,6 +102,10 @@ from balancer import (
 )
 
 STATE_VERSION = 1
+# Owner of a body no live worker is known to hold. adopt_unhosted imports it
+# from its checkpoint (after the start-up grace), unless a resuming worker
+# claims it first.
+UNHOSTED = "-"
 # Hosts the balancer leaves alone unless the config's "hosts" says otherwise:
 # sm01 is Gail's host, and Gail has priority there.
 DEFAULT_HOSTS: dict[str, dict[str, Any]] = {"sm01": {"enabled": False}}
@@ -153,7 +177,14 @@ class Worker:
         self.pgid = None
         self.fence_started = False
         self.fenced = False
+        self.hold_acked = False  # answered the lease hold of a planned exit
         self.last_ents = set()
+        # World time = this worker's sim time + offset_ms (see "World clock").
+        self.offset_ms = 0.0
+        self.aligning = False  # offset onto the world clock at hello; out of the window until it reports
+
+    def world(self, local_ms: float) -> float:
+        return float(local_ms) + self.offset_ms
 
     def send(self, msg):
         if not self.alive:
@@ -192,6 +223,7 @@ class Coordinator:
         self.replica_needed = {}  # (wid, name) -> last wall time it was a likely owner
         self.yaw = {}
         self.observers = []
+        self.links = 0  # open TCP connections (workers and observers)
         self.fence_tasks = set()
         # Balanced placement.
         self.placement = args.placement
@@ -214,13 +246,20 @@ class Coordinator:
         # Restart safety.
         self.restore: set[str] = set()  # bodies to import from checkpoints on their owner
         self.pending_adopt: dict[str, tuple[str, float]] = {}  # entity -> (worker, since)
+        # Second copies being removed (a "drop" release sent, no answer yet):
+        # entity -> {worker id: the link it was sent on}.
+        self.dropping: dict[str, dict[str, Worker]] = {}
         self.unhosted_logged: set[str] = set()
         self.group_logged: dict[str, float] = {}
         self.loop_tick = time.monotonic()
         self.last_saved = 0.0
+        self.last_fsync = -math.inf
+        self.last_state_body = b""  # last state written, without its save time
         self.save_task: asyncio.Future[None] | None = None
         self.world_t_ms: float | None = None
         self.world_pace: float | None = None
+        self.world_floor_ms: float | None = None  # highest window base seen: the world clock
+        self.saved_clocks: dict[str, dict[str, Any]] = {}  # worker -> clock of its Webots, from the state file
         self.stopping = False  # planned exit: no new handoffs, plans or adoptions
         if args.state_file:
             self.load_state(args.state_file)
@@ -251,6 +290,21 @@ class Coordinator:
 
     def live(self):
         return [w for w in self.workers.values() if w.alive]
+
+    def ready_ids(self) -> list[str]:
+        """Workers whose Webots has loaded its world: alive and reporting.
+
+        A worker reports (a state message) only from its supervisor, which
+        Webots starts once the world has loaded. Observers get the list with
+        the owners: the merger opens a worker's W3D stream only once it is
+        named here, because a W3D client that connects while Webots is still
+        loading the world crashes webots-bin (R2027a, soak start 13 Dec).
+        """
+        return sorted(w.wid for w in self.live() if w.reported)
+
+    def owners_line(self) -> bytes:
+        return (json.dumps({"type": "owners", "owners": self.owner, "ready": self.ready_ids()},
+                           separators=(",", ":")) + "\n").encode()
 
     # ----- placement
     def entity_cost(self, name: str) -> float:
@@ -462,9 +516,17 @@ class Coordinator:
 
     def observe_load(self, w: Worker, now: float) -> None:
         """Feed a worker's measured step time to the balancer's speed
-        correction once its bodies have been unchanged for a while."""
+        correction once its bodies have been unchanged for a while. A worker
+        that holds nothing measures nothing; its correction relaxes toward 1
+        instead, so a host once measured slow is tried again."""
+        if not w.comp:
+            if w.last_observe and now - w.last_observe >= 2.0:
+                self.balancer.relax(w.wid, now - w.last_observe)
+            if not w.last_observe or now - w.last_observe >= 2.0:
+                w.last_observe = now
+            return
         if (w.step_ms is None or w.busy or w.catching_up or now - w.comp_since < self.args.observe_settle_s
-                or now - w.last_observe < 2.0 or not w.comp):
+                or now - w.last_observe < 2.0):
             return
         if any(m["src"] == w.wid or m["dst"] == w.wid for m in self.migrating.values()):
             return
@@ -584,9 +646,12 @@ class Coordinator:
                "yaw": {n: round(y, 4) for n, y in self.yaw.items()}}
         for w in self.live():
             w.send(msg)
-        line = (json.dumps({"type": "owners", "owners": self.owner}, separators=(",", ":")) + "\n").encode()
+        line = self.owners_line()
         for ob in list(self.observers):
             try:
+                closing = getattr(ob, "is_closing", None)
+                if closing is not None and closing():
+                    raise ConnectionError("observer closed")
                 ob.write(line)
             except Exception:
                 self.observers.remove(ob)
@@ -605,7 +670,7 @@ class Coordinator:
         exempt = self.args.handoff != "hold"
 
         def base_of():
-            parts = [w for w in live if not (exempt and (w.busy or w.catching_up))]
+            parts = [w for w in live if not w.aligning and not (exempt and (w.busy or w.catching_up))]
             return min(w.t_ms for w in (parts or live))
 
         base = base_of()
@@ -631,11 +696,52 @@ class Coordinator:
         g = self.window_gate()
         if g is None:
             return
+        base = g - self.args.window_ms
+        if self.world_floor_ms is None or base > self.world_floor_ms:
+            self.world_floor_ms = base
         for w in self.live():
             gate = g if w.hold_ms is None else min(g, w.hold_ms)
             if gate != w.gate_sent:
                 w.gate_sent = gate
-                w.send({"type": "gate", "t_ms": gate})
+                w.send({"type": "gate", "t_ms": gate - w.offset_ms})  # in the worker's own clock
+
+    @staticmethod
+    def clock_of(w: Worker) -> dict[str, Any]:
+        return {"webots_pid": w.webots_pid, "host": w.host, "offset_ms": round(w.offset_ms, 3),
+                "local_t_ms": round(w.t_ms - w.offset_ms, 3), "aligning": w.aligning}
+
+    def set_clock(self, w: Worker, old: Worker | None, local_ms: float) -> str:
+        """Set a new link's clock offset (see "World clock" above); returns
+        how: kept (same Webots), aligned (joined far behind) or zero."""
+        known = self.clock_of(old) if old is not None else self.saved_clocks.get(w.wid)
+        if (known and w.webots_pid and known.get("webots_pid") == w.webots_pid
+                and known.get("host") == w.host
+                and local_ms + self.args.window_ms >= float(known.get("local_t_ms") or 0.0)):
+            w.offset_ms = float(known.get("offset_ms") or 0.0)
+            # Still starting when its link dropped: it re-aligns at its first report.
+            w.aligning = bool(known.get("aligning"))
+            how = "kept"
+        else:
+            lag = 0.0 if self.world_floor_ms is None else self.world_floor_ms - local_ms
+            how = "zero"
+            if lag > self.args.align_ms:
+                w.offset_ms, w.aligning, how = lag, True, "aligned"
+                self.event(ev="clock_align", worker=w.wid, stage="hello", lag_ms=round(lag, 1),
+                           offset_ms=round(w.offset_ms, 1))
+        w.t_ms = local_ms + w.offset_ms
+        return how
+
+    def end_alignment(self, w: Worker) -> None:
+        """An aligning worker's first report: offset it again by what it fell
+        behind while it started, then let it into the window."""
+        w.aligning = False
+        lag = 0.0 if self.world_floor_ms is None else self.world_floor_ms - w.t_ms
+        if lag > self.args.window_ms:
+            w.offset_ms += lag
+            w.t_ms += lag
+            w.gate_sent = None  # the same world gate is another time in its clock now
+            self.event(ev="clock_align", worker=w.wid, stage="first report", lag_ms=round(lag, 1),
+                       offset_ms=round(w.offset_ms, 1))
 
     def track_world_hold(self):
         """Accumulate intervals in which every live worker is blocked."""
@@ -698,40 +804,198 @@ class Coordinator:
         self.push_gates()
 
     def progress_migrations(self):
+        now = time.monotonic()
         for name, m in list(self.migrating.items()):
             ws, wd = self.workers.get(m["src"]), self.workers.get(m["dst"])
             if m["phase"] == "hold" and ws and wd and ws.t_ms >= m["T"] and wd.t_ms >= m["T"]:
                 m["phase"] = "export"
                 ws.send({"type": "release", "name": name, "tag": m["T"]})
-            if not (ws and ws.alive) or not (wd and wd.alive):
-                self.event(ev="migrate_abort", name=name)
-                if ws:
-                    ws.hold_ms = None
-                if wd:
-                    wd.hold_ms = None
-                self.migrating.pop(name)
+            # Once exported (import or swap phase) the body is on its way to
+            # the destination, and the source no longer matters.
+            given_up = m["phase"] in ("import", "swap")
+            if not (wd and wd.alive):
+                self.abort_migration(name, "destination dead")
+            elif not given_up and not (ws and ws.alive):
+                self.abort_migration(name, "source dead")
+            elif not given_up and now - m["wall0"] > self.args.migrate_timeout_s:
+                # A release nobody answers must not block every later handoff.
+                self.abort_migration(name, "timeout")
+
+    def start_next_handoff(self, now: float) -> str | None:
+        """Start one handoff towards the desired owners (one at a time)."""
+        for name, target in self.desired_owners().items():
+            if (target == self.owner.get(name) or name in self.migrating
+                    or name in self.pending_adopt or not self.migration_ready(name, target, now)):
+                continue
+            src = self.workers.get(self.owner.get(name, ""))
+            if src is None or not src.alive:
+                # Unhosted, or its worker is dead: adopt_unhosted or the
+                # fenced recovery re-creates it. Picking it here would start
+                # nothing and block every other handoff.
+                continue
+            reason = "group/cell"
+            if self.placement == "balanced":
+                planned = self.unit_targets.get(name)
+                reason = planned[2] if planned and planned[0] == target else "group"
+            self.start_migration(name, self.owner[name], target, reason)
+            return name
+        return None
+
+    def abort_migration(self, name: str, why: str, owner: str | None = None) -> None:
+        """End a handoff without completing it. Before the source has given
+        the body up (hold, export) it stays the source's. After (import,
+        swap) it is the destination's: a destination that died with it is
+        recovered from the checkpoint once fenced, like its other bodies."""
+        m = self.migrating.pop(name, None)
+        if m is None:
+            return
+        for wid in (m["src"], m["dst"]):
+            w = self.workers.get(wid)
+            if w is not None:
+                w.hold_ms = None
+        if owner is not None:
+            self.owner[name] = owner
+        elif m["phase"] in ("import", "swap"):
+            self.owner[name] = m["dst"]
+        self.unit_targets.pop(name, None)
+        self.event(ev="migrate_abort", name=name, src=m["src"], dst=m["dst"], phase=m["phase"],
+                   why=why, owner=self.owner.get(name),
+                   wall_ms=round((time.monotonic() - m["wall0"]) * 1000, 1))
+        self.push_gates()
+
+    def lost_body(self, name: str, why: str, holder_not: Worker | None = None) -> None:
+        """A body its owner does not hold: it goes to a live worker that
+        reports holding it, else it is unhosted, and adopt_unhosted imports
+        it from its checkpoint."""
+        holder = next((o for o in self.live() if o is not holder_not and self.holds(o, name)), None)
+        self.owner[name] = holder.wid if holder is not None else UNHOSTED
+        self.unit_targets.pop(name, None)
+        self.unhosted_logged.discard(name)
+        self.event(ev="body_lost", name=name, why=why,
+                   holder=holder.wid if holder is not None else None)
+
+    # One rule for every path (reconcile, on_adopted, lost_body,
+    # adopt_unhosted, a drop's answer): the first live copy the coordinator
+    # hears of keeps the body. An import still pending elsewhere is not a
+    # copy yet: it is cancelled, and removed ("drop") if it lands anyway. A
+    # copy being dropped never counts as a holder, and the copy dropped is
+    # imported back if it turns out to have been the last one.
+    def being_dropped(self, w: Worker, name: str) -> bool:
+        return self.dropping.get(name, {}).get(w.wid) is w
+
+    def holds(self, w: Worker, name: str) -> bool:
+        """A live copy: a live worker that reported the body (or whose
+        adoption of it was accepted) and is not having it dropped."""
+        return w.alive and name in w.last_ents and not self.being_dropped(w, name)
+
+    def drop_copy(self, w: Worker, name: str, **why: Any) -> None:
+        self.event(ev="duplicate_adopt", name=name, worker=w.wid, **why)
+        self.dropping.setdefault(name, {})[w.wid] = w
+        w.send({"type": "release", "name": name, "tag": "drop"})
+
+    def drop_answered(self, w: Worker, msg: dict[str, Any]) -> None:
+        """The answer to a drop: the second copy is gone. If no live copy is
+        left elsewhere and nothing is on its way (its owner died or lost it
+        meanwhile), the dropped copy was the last one: import it back."""
+        name = msg["name"]
+        left = self.dropping.get(name, {})
+        if left.get(w.wid) is w:
+            del left[w.wid]
+        if not left:
+            self.dropping.pop(name, None)
+        cur = self.owner.get(name)
+        holder = self.workers.get(cur) if cur is not None else None
+        kept = (holder is not None and holder is not w and self.holds(holder, name)) \
+            or name in self.pending_adopt or name in self.migrating
+        self.event(ev="drop_done", name=name, worker=w.wid, owner=cur, err=msg.get("error"),
+                   restore=not kept and "wbt" in msg)
+        if kept or "wbt" not in msg:
+            return
+        self.checkpoints[name] = (w.world(msg["t_ms"]), msg["wbt"])
+        if w.alive:
+            self.adopt_from_checkpoint(name, w.wid, "drop_restore")
+        else:
+            self.owner[name] = UNHOSTED
+
+    def reconcile(self, w: Worker, names: set[str]) -> None:
+        """Bodies a live worker reports holding that no live worker owns
+        (unhosted, a gone or dead worker's, or awaiting an import elsewhere)
+        become its own, and an import of them elsewhere is cancelled (if it
+        lands, it is dropped). A handoff cut short by a restart lands late,
+        and must not leave the body imported twice."""
+        for name in sorted(names):
+            cur = self.owner.get(name)
+            if cur is None or cur == w.wid or name in self.migrating or self.being_dropped(w, name):
+                continue
+            holder = self.workers.get(cur)
+            pend = self.pending_adopt.get(name)
+            # A resuming owner that has not claimed yet loses it to the first
+            # claim, as in claim_resumed.
+            if (cur == UNHOSTED or holder is None or not holder.alive or holder.resuming
+                    or (pend is not None and pend[0] != w.wid)):
+                self.owner[name] = w.wid
+                if pend is not None and pend[0] != w.wid:
+                    self.pending_adopt.pop(name, None)
+                self.unit_targets.pop(name, None)
+                self.event(ev="body_found", name=name, worker=w.wid, was=cur,
+                           cancelled_adopt=pend[0] if pend is not None and pend[0] != w.wid else None)
+
+    def late_export(self, w: Worker, msg: dict[str, Any]) -> None:
+        """A release answered after its handoff was aborted: the body has left
+        the source. If the source still owns it, it is put back there."""
+        name = msg["name"]
+        if msg.get("tag") == "drop":
+            self.drop_answered(w, msg)
+            return
+        if "wbt" not in msg and "state" not in msg:
+            self.event(ev="export_error", name=name, worker=w.wid, err=msg.get("error"), late=True)
+            return
+        self.event(ev="late_export", name=name, worker=w.wid, owner=self.owner.get(name))
+        if self.owner.get(name) != w.wid:
+            return
+        if "wbt" in msg:
+            self.checkpoints[name] = (w.world(msg["t_ms"]), msg["wbt"])
+            self.adopt_from_checkpoint(name, w.wid, "abort_restore")
+        else:
+            # A swap release parked the body as a replica on the source.
+            w.send({"type": "swap_in", "name": name, "state": msg["state"], "tag": "abort_restore"})
 
     def on_exported(self, w, msg):
         name = msg["name"]
         m = self.migrating.get(name)
-        if m and "state" in msg:
+        if m is None or m["src"] != w.wid:
+            self.late_export(w, msg)
+            return
+        if "state" in msg:
             m["export_ms"] = msg.get("export_ms")
             m["phase"] = "swap"
             m["pos_export"] = msg.get("pos")
             m["vel_export"] = msg.get("vel")
-            m["t_export"] = msg.get("t_ms")
+            m["t_export"] = w.world(msg["t_ms"]) if msg.get("t_ms") is not None else None
+            m["state"] = msg["state"]  # to put the body back if the destination cannot take it
             self.workers[m["dst"]].send({"type": "swap_in", "name": name, "state": msg["state"],
                                          "tag": "swap"})
             return
-        if not m or "wbt" not in msg:
-            self.event(ev="export_error", name=name, err=msg.get("error"))
+        if "wbt" not in msg:
+            err = msg.get("error")
+            if m["phase"] in ("import", "swap"):
+                # A stale answer to an earlier release (one aborted after a
+                # timeout, whose late export this handoff took): the body is
+                # already on its way to the destination.
+                self.event(ev="export_error", name=name, worker=w.wid, err=err, stale=True)
+                return
+            # The source still holds the body, or never did ("not owned").
+            self.event(ev="export_error", name=name, worker=w.wid, err=err)
+            self.abort_migration(name, f"export error: {err}")
+            if err == "not owned" and name not in w.last_ents:
+                self.lost_body(name, "its owner answered a release with 'not owned'", holder_not=w)
             return
         m["export_ms"] = msg.get("export_ms")
         m["phase"] = "import"
         m["pos_export"] = msg.get("pos")
-        m["t_export"] = msg.get("t_ms")
+        m["t_export"] = w.world(msg["t_ms"])
         m["vel_export"] = msg.get("vel")
-        self.checkpoints[name] = (msg["t_ms"], msg["wbt"])
+        self.checkpoints[name] = (m["t_export"], msg["wbt"])
         self.workers[m["dst"]].send({"type": "adopt", "name": name, "wbt": msg["wbt"], "tag": m["T"]})
 
     def on_adopted(self, w, msg):
@@ -739,16 +1003,51 @@ class Coordinator:
         if msg.get("error"):
             # No replica after all: fall back to the last checkpoint.
             cp = self.checkpoints.get(name)
+            m = self.migrating.get(name)
             self.event(ev="swap_fallback", name=name, worker=w.wid, err=msg["error"])
+            if m is None and self.owner.get(name) != w.wid:
+                return  # not this worker's to import: that would make a second copy
             if cp is not None:
                 w.send({"type": "adopt", "name": name, "wbt": cp[1], "tag": "fallback"})
+            elif m is not None:
+                # Nothing to import here: the body goes back to its source,
+                # which keeps it parked as a replica since the swap release.
+                ws = self.workers.get(m["src"])
+                self.abort_migration(name, "no replica and no checkpoint", owner=m["src"])
+                if ws is not None and ws.alive and m.get("state") is not None:
+                    ws.send({"type": "swap_in", "name": name, "state": m["state"], "tag": "abort_restore"})
             return
-        m = self.migrating.pop(name, None)
+        m = self.migrating.get(name)
+        if m is not None and m["dst"] != w.wid:
+            m = None  # someone else's handoff of this body: not completed by this reply
+        pend = self.pending_adopt.get(name)
+        expected = m is not None or (pend is not None and pend[0] == w.wid)
+        cur = self.owner.get(name)
+        holder = self.workers.get(cur) if cur not in (None, w.wid) else None
+        if not expected and (name in self.migrating or (holder is not None and self.holds(holder, name))):
+            # A live copy exists elsewhere, or the body is on its way to
+            # another worker, so this one is the second (an import cancelled
+            # by body_found, or a stale one): remove it.
+            self.drop_copy(w, name, owner=cur, mode=msg.get("mode"))
+            return
+        if not expected and pend is not None:
+            # The first live copy: an import still pending elsewhere is
+            # cancelled (and dropped if it lands), as in reconcile.
+            self.pending_adopt.pop(name, None)
+            self.unit_targets.pop(name, None)
+            self.event(ev="body_found", name=name, worker=w.wid, was=cur, cancelled_adopt=pend[0],
+                       mode=msg.get("mode"))
+            pend = None
+        if m is not None:
+            self.migrating.pop(name, None)
         self.owner[name] = w.wid
-        self.pending_adopt.pop(name, None)
+        w.last_ents = set(w.last_ents) | {name}  # it holds the body from now on
+        if pend is not None and pend[0] == w.wid:
+            self.pending_adopt.pop(name, None)
         self.restore.discard(name)
         if m:
-            self.handoffs_total += 1
+            if msg.get("mode") != "already":  # already there: no body moved by this reply
+                self.handoffs_total += 1
             self.workers[m["src"]].hold_ms = None
             w.hold_ms = None
             self.event(ev="migrate_done", name=name, src=m["src"], dst=w.wid, T_ms=m["T"],
@@ -757,7 +1056,8 @@ class Coordinator:
                        world_hold_ms=round(m.get("world_hold_ms", 0.0), 1),
                        handoff=msg.get("mode", "import"),
                        dst_busy_ms=round(msg.get("busy_ms") or 0, 1),
-                       t_export_ms=m.get("t_export"), t_adopt_ms=msg.get("t_ms"),
+                       t_export_ms=m.get("t_export"),
+                       t_adopt_ms=w.world(msg["t_ms"]) if msg.get("t_ms") is not None else None,
                        export_ms=round(m.get("export_ms") or 0, 2),
                        import_ms=round(msg.get("import_ms") or 0, 2),
                        pos_export=m.get("pos_export"), pos_adopt=msg.get("pos"),
@@ -767,6 +1067,10 @@ class Coordinator:
 
     # ----- failure handling
     def reap(self):
+        if self.stopping:
+            # A planned exit holds the workers; a silent one is the next
+            # coordinator's to judge, never fenced on the way out.
+            return
         now = time.monotonic()
         for w in list(self.workers.values()):
             # A busy worker, or one still starting (ghost imports, first
@@ -819,8 +1123,12 @@ class Coordinator:
             return
         if not any(w.alive and w.reported for w in self.workers.values()):
             return
+        # A body a live worker reports holding is its own at that worker's
+        # next report (reconcile), never imported a second time.
+        held = set().union(*(w.last_ents for w in self.live() if w.reported))
         lost = [n for n, wid in self.owner.items()
-                if wid not in self.workers and n not in self.pending_adopt and n not in self.migrating]
+                if wid not in self.workers and n not in self.pending_adopt and n not in self.migrating
+                and n not in held]
         if not lost:
             return
         targets = self.recovery_targets(lost)
@@ -890,31 +1198,61 @@ class Coordinator:
         except (OSError, IndexError):
             return False
 
+    @staticmethod
+    def webots_process(pid: int) -> str | None:
+        """None if pid is a Webots process of this coordinator's user, else
+        why it is not. A hello's pid is never trusted blindly: a stale or
+        forged one must not make the coordinator kill an unrelated process."""
+        try:
+            st = os.stat(f"/proc/{pid}")
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmdline = f.read()
+        except OSError:
+            return "no such process"
+        if st.st_uid != os.geteuid():
+            return f"owned by uid {st.st_uid}"
+        if b"webots" not in cmdline.lower():
+            return "not a Webots process"
+        return None
+
     async def kill_worker(self, w):
-        if not w.webots_pid:
+        try:
+            pid, pg = int(w.webots_pid or 0), int(w.pgid or 0)
+        except (TypeError, ValueError):
+            return False, "bad pid"
+        if pid <= 1:
             return False, "no pid"
         local = w.host in (socket.gethostname(), "localhost", "127.0.0.1")
         if local:
-            own_group = os.getpgid(0)
-            for target, kill in ((w.pgid, os.killpg), (w.webots_pid, os.kill)):
-                if not target or (kill is os.killpg and target == own_group):
+            if not self.pid_running(pid):
+                return True, "gone"
+            why = self.webots_process(pid)
+            if why is not None:
+                self.event(ev="fence_refused", worker=w.wid, webots_pid=pid, why=why)
+                return False, f"refused ({why})"
+            # The group only if it is Webots' own, and never this process's.
+            try:
+                group_ok = pg > 1 and pg != os.getpgid(0) and os.getpgid(pid) == pg
+            except OSError:
+                group_ok = False
+            for target, kill in ((pg if group_ok else 0, os.killpg), (pid, os.kill)):
+                if not target:
                     continue
                 try:
                     kill(target, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):
                     pass
             for _ in range(100):
-                if not self.pid_running(w.webots_pid):
+                if not self.pid_running(pid):
                     return True, "kill"
                 await asyncio.sleep(0.05)
             return False, "kill unconfirmed"
-        pid, pg = int(w.webots_pid), int(w.pgid or 0)
         script = (f"[ {pg} -gt 1 ] && kill -KILL -- -{pg} 2>/dev/null; kill -KILL {pid} 2>/dev/null; "
                   f"for i in $(seq 50); do s=$(ps -o stat= -p {pid}); "
                   f"case \"$s\" in ''|Z*) exit 0;; esac; sleep 0.1; done; exit 1")
         try:
             proc = await asyncio.create_subprocess_exec(
-                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", w.host, script,
+                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "--", w.host, script,
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
             rc = await asyncio.wait_for(proc.wait(), 15.0)
         except (OSError, asyncio.TimeoutError):
@@ -938,6 +1276,7 @@ class Coordinator:
         held = []
         if self.args.exit_hold_s > 0:
             for w in self.live():
+                w.hold_acked = False
                 w.send({"type": "hold", "s": self.args.exit_hold_s})
                 held.append(w.wid)
             for w in self.live():
@@ -945,7 +1284,16 @@ class Coordinator:
                     await asyncio.wait_for(w.writer.drain(), timeout=2.0)
                 except (asyncio.TimeoutError, ConnectionError, AttributeError):
                     pass
-        self.event(ev="exit_hold", hold_s=self.args.exit_hold_s, workers=held, inflight=inflight)
+            # Each held worker answers once it has the hold. This process
+            # exits with reports unread, which resets the links, and a reset
+            # can reach a worker before the hold does: it then fences itself.
+            deadline = time.monotonic() + self.args.exit_hold_ack_s
+            while time.monotonic() < deadline and any(
+                    not w.hold_acked for w in self.live() if w.wid in held):
+                await asyncio.sleep(0.02)
+        acked = sorted(w.wid for w in self.workers.values() if w.wid in held and w.hold_acked)
+        self.event(ev="exit_hold", hold_s=self.args.exit_hold_s, workers=held, acked=acked,
+                   inflight=inflight)
         return inflight
 
     def expire_adopts(self, now: float) -> None:
@@ -966,12 +1314,18 @@ class Coordinator:
             "pos": {n: [round(c, 4) for c in p] for n, p in self.pos.items()},
             "region_owner": dict(self.balancer.region_owner),
             "correction": {w: round(c, 4) for w, c in self.balancer.correction.items()},
+            # The world clock and each live Webots' offset onto it, so a
+            # resumed worker keeps its clock and a fresh one joins the world's.
+            "world_t_ms": self.world_floor_ms,
+            "clocks": {w.wid: self.clock_of(w) for w in self.live() if w.webots_pid},
         }
 
     @staticmethod
-    def write_atomic(path: str, data: bytes) -> None:
-        """Write, fsync, rename and fsync the directory: a crash leaves the
-        old file or the new one, never a torn one."""
+    def write_atomic(path: str, data: bytes, durable: bool = True) -> None:
+        """Write to a temporary file and rename it over the old one: a crash
+        of this process leaves the old file or the new one, never a torn one.
+        durable: also fsync the file and the directory, so a crash of the
+        host keeps the new file too."""
         directory = os.path.dirname(os.path.abspath(path))
         tmp = f"{path}.tmp.{os.getpid()}"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -979,7 +1333,8 @@ class Coordinator:
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
                 f.flush()
-                os.fsync(f.fileno())
+                if durable:
+                    os.fsync(f.fileno())
             os.replace(tmp, path)
         except BaseException:
             try:
@@ -987,22 +1342,39 @@ class Coordinator:
             except OSError:
                 pass
             raise
+        if not durable:
+            return
         dfd = os.open(directory, os.O_RDONLY)
         try:
             os.fsync(dfd)
         finally:
             os.close(dfd)
 
+    def encode_state(self) -> tuple[bytes, bytes]:
+        """(content without the save time, the document to write)."""
+        doc = self.state_doc()
+        saved_at = doc.pop("saved_at")
+        body = json.dumps(doc, separators=(",", ":")).encode()
+        return body, json.dumps({"saved_at": saved_at, **doc}, separators=(",", ":")).encode()
+
     def save_state_soon(self) -> None:
-        """Encode now, write in a thread; one write at a time."""
+        """Encode now, write in a thread; one write at a time. Skipped when
+        nothing changed; fsynced at most every --state-fsync-s (the
+        periodic writes only guard against this process crashing; the save
+        on exit is always fsynced)."""
         if self.save_task is not None and not self.save_task.done():
             return
-        data = json.dumps(self.state_doc(), separators=(",", ":")).encode()
+        body, data = self.encode_state()
+        if body == self.last_state_body:
+            return
+        now = time.monotonic()
+        durable = now - self.last_fsync >= self.args.state_fsync_s
         loop = asyncio.get_running_loop()
-        self.save_task = loop.run_in_executor(None, self.write_atomic, self.args.state_file, data)
-        self.save_task.add_done_callback(self._saved)
+        self.save_task = loop.run_in_executor(None, self.write_atomic, self.args.state_file, data, durable)
+        self.save_task.add_done_callback(lambda fut: self._saved(fut, body, durable, now))
 
-    def _saved(self, fut: asyncio.Future[None]) -> None:
+    def _saved(self, fut: asyncio.Future[None], body: bytes = b"", durable: bool = True,
+               started: float = 0.0) -> None:
         if fut.cancelled():
             return
         err = fut.exception()
@@ -1010,11 +1382,15 @@ class Coordinator:
             self.event(ev="state_save_error", err=str(err))
         else:
             self.last_saved = time.monotonic()
+            self.last_state_body = body
+            if durable:
+                self.last_fsync = started
 
     def save_state_now(self) -> None:
         try:
-            self.write_atomic(self.args.state_file,
-                              json.dumps(self.state_doc(), separators=(",", ":")).encode())
+            body, data = self.encode_state()
+            self.write_atomic(self.args.state_file, data)
+            self.last_state_body, self.last_fsync = body, time.monotonic()
             self.event(ev="state_saved", path=self.args.state_file, bodies=len(self.checkpoints))
         except OSError as e:
             self.event(ev="state_save_error", err=str(e))
@@ -1045,6 +1421,10 @@ class Coordinator:
                 self.pos[name] = list(p)
         self.balancer.region_owner.update(doc.get("region_owner") or {})
         self.balancer.correction.update({w: float(c) for w, c in (doc.get("correction") or {}).items()})
+        if isinstance(doc.get("world_t_ms"), (int, float)):
+            self.world_floor_ms = float(doc["world_t_ms"])
+        self.saved_clocks = {str(w): dict(c) for w, c in (doc.get("clocks") or {}).items()
+                             if isinstance(c, dict)}
         self.restore = set(self.checkpoints)
         self.event(ev="state_loaded", path=path, saved_at=doc.get("saved_at"),
                    bodies=sorted(self.checkpoints), owner=self.owner)
@@ -1064,7 +1444,8 @@ class Coordinator:
                 "world_host": w.world_host, "basic_ms": w.basic_ms, "agent_ms": w.agent_ms,
                 "alive": w.alive, "reported": w.reported, "busy": w.busy, "drained": w.drained,
                 "fenced": w.fenced, "eligible": self.balancer.eligible(state),
-                "t_ms": w.t_ms, "pace": round(w.pace, 4), "silent_s": round(now - w.seen, 2),
+                "t_ms": w.t_ms, "offset_ms": round(w.offset_ms, 1), "aligning": w.aligning,
+                "pace": round(w.pace, 4), "silent_s": round(now - w.seen, 2),
                 "step_ms": w.step_ms,
                 "speed": round(self.balancer.speed(state), 4),
                 "correction": round(self.balancer.correction.get(w.wid, 1.0), 4),
@@ -1247,8 +1628,15 @@ class Coordinator:
 
     def claim_resumed(self, w: Worker, names: set[str]) -> None:
         """A resuming worker's first report: it keeps what it holds unless a
-        live worker already owns it."""
+        live worker already owns it. Bodies the saved owner map gives it that
+        it does not hold are unhosted (or go to a live worker reporting
+        them): nothing else would ever re-create them."""
         w.resuming = False
+        unclaimed = sorted(n for n, o in self.owner.items()
+                           if o == w.wid and n not in names and n not in self.migrating
+                           and n not in self.pending_adopt)
+        for name in unclaimed:
+            self.lost_body(name, f"not held by its resumed owner {w.wid}", holder_not=w)
         claimed, refused = [], []
         for name in sorted(names):
             cur = self.owner.get(name)
@@ -1265,23 +1653,36 @@ class Coordinator:
                 self.restore.discard(name)
                 self.pending_adopt.pop(name, None)
                 claimed.append(name)
-        self.event(ev="resume_claim", worker=w.wid, claimed=claimed, refused=refused)
+        self.event(ev="resume_claim", worker=w.wid, claimed=claimed, refused=refused, unclaimed=unclaimed)
         if refused:
             # First claim wins: the worker drops its second copy.
             w.send({"type": "own", "names": claimed})
 
     async def handle(self, reader, writer):
         w = None
+        if self.links >= self.args.max_links:
+            self.event(ev="link_refused", peer=str(writer.get_extra_info("peername")), links=self.links)
+            writer.close()
+            return
+        self.links += 1
         try:
             while True:
-                line = await reader.readline()
+                if w is None and writer not in self.observers:
+                    # A peer names itself (hello or observe) at once, in a
+                    # short line; an idle or oversized one is dropped.
+                    line = await asyncio.wait_for(reader.readline(), self.args.hello_timeout_s)
+                    if len(line) > 65536:
+                        raise ValueError("first line too long")
+                else:
+                    line = await reader.readline()
                 if not line:
                     break
                 msg = json.loads(line)
                 t = msg.get("type")
                 if t == "observe":
-                    self.observers.append(writer)
-                    writer.write((json.dumps({"type": "owners", "owners": self.owner}) + "\n").encode())
+                    if writer not in self.observers:
+                        self.observers.append(writer)
+                    writer.write(self.owners_line())
                     continue
                 if t == "hello":
                     old = self.workers.get(msg["worker"])
@@ -1295,7 +1696,10 @@ class Coordinator:
                         self.event(ev="rehello_refused", worker=msg["worker"], resuming=resuming)
                         continue
                     w = Worker(msg["worker"], writer)
+                    for name in [n for n, d in self.dropping.items() if d.pop(w.wid, None) and not d]:
+                        del self.dropping[name]  # a drop sent on the old link is answered there or never
                     self.register(w, msg)
+                    clock = self.set_clock(w, old, w.t_ms)
                     if old is not None:
                         w.drained = old.drained
                     self.workers[w.wid] = w
@@ -1322,7 +1726,7 @@ class Coordinator:
                                webots_pid=w.webots_pid, pgid=w.pgid, slurm_job=msg.get("slurm_job"),
                                arch=w.arch, cores=w.cores, mem_mb=w.mem_mb, step_rate=w.step_rate,
                                webots=w.webots, ghost_removal=w.ghost_removal, resuming=resuming,
-                               restore=w.restore_names)
+                               restore=w.restore_names, clock=clock, offset_ms=round(w.offset_ms, 1))
                     self.send_leases()
                     if self.args.watch:
                         w.send({"type": "watch_contacts", "names": self.args.watch.split(",")})
@@ -1335,11 +1739,14 @@ class Coordinator:
                     # Physics after death: a worker declared dead that still
                     # steps runs bodies that may exist elsewhere too.
                     names = set(msg["ents"])
+                    t_world = w.world(msg["t_ms"])
                     if not w.alive:
-                        self.event(ev="zombie_state", worker=w.wid, t_ms=msg["t_ms"],
+                        self.event(ev="zombie_state", worker=w.wid, t_ms=t_world,
                                    ents=sorted(names))
                     if w.resuming and w.alive:
                         self.claim_resumed(w, names)
+                    if msg.get("own_applied") and w.alive:
+                        self.reconcile(w, names)
                     if w.restore_names and msg.get("own_applied") and w.alive:
                         for name in w.restore_names:
                             if self.owner.get(name) == w.wid and name in self.checkpoints:
@@ -1355,15 +1762,19 @@ class Coordinator:
                         self.observe_load(w, now_m)
                     # Before it applies its start-up ownership a worker still
                     # holds every entity of the world file.
+                    # A copy being dropped is a known duplicate (duplicate_adopt).
                     dup = sorted(n for n in names
                                  if msg.get("own_applied", True)
-                                 and self.owner.get(n) not in (None, w.wid) and n not in self.migrating)
+                                 and self.owner.get(n) not in (None, w.wid) and n not in self.migrating
+                                 and not self.being_dropped(w, n))
                     if dup:
-                        self.event(ev="duplicate_body", worker=w.wid, t_ms=msg["t_ms"], names=dup,
+                        self.event(ev="duplicate_body", worker=w.wid, t_ms=t_world, names=dup,
                                    owners={n: self.owner.get(n) for n in dup})
                     w.last_ents = names
                     w.reported = True
-                    w.t_ms = msg["t_ms"]
+                    w.t_ms = t_world
+                    if w.aligning:
+                        self.end_alignment(w)
                     w.pace = msg.get("pace", 0.0)
                     for name, e in msg["ents"].items():
                         if self.owner.get(name) == w.wid:
@@ -1388,6 +1799,8 @@ class Coordinator:
                         w.alive = False
                         self.event(ev="worker_dead", worker=w.wid, last_t_ms=w.t_ms, reason="self-fencing")
                     self.start_fence(w, "self-fencing", self_wait_s=130.0 if msg.get("gdb") else 5.0)
+                elif t == "hold_ack":
+                    w.hold_acked = True
                 elif t == "ctl_exit":
                     self.event(ev="ctl_exit", worker=w.wid, name=msg.get("name"),
                                acked=msg.get("acked"), steps=msg.get("steps"),
@@ -1409,11 +1822,22 @@ class Coordinator:
                         m = self.migrating.get(name)
                         if (self.owner.get(name) == w.wid or name not in self.checkpoints
                                 or (m is not None and m["dst"] == w.wid)):
-                            self.checkpoints[name] = (msg["t_ms"], wbt)
-        except (ConnectionError, json.JSONDecodeError) as e:
-            self.event(ev="link_error", worker=w.wid if w else None, err=str(e))
+                            self.checkpoints[name] = (w.world(msg["t_ms"]), wbt)
+        except (ConnectionError, ValueError, KeyError, TypeError, asyncio.TimeoutError) as e:
+            # ValueError: bad JSON, or a line over the stream limit.
+            self.event(ev="link_error", worker=w.wid if w else None, err=f"{type(e).__name__}: {e}")
         finally:
-            if w is not None and self.workers.get(w.wid) is w and w.alive:
+            self.links -= 1
+            if writer in self.observers:
+                self.observers.remove(writer)
+            if w is None or self.workers.get(w.wid) is not w or not w.alive:
+                pass
+            elif self.stopping:
+                # A planned exit: the worker is on a lease hold, waiting for
+                # the restarted coordinator. Its link closing as this process
+                # ends is no death, and a held worker is never fenced.
+                pass
+            else:
                 w.alive = False
                 self.event(ev="worker_disconnected", worker=w.wid, last_t_ms=w.t_ms)
                 self.start_fence(w, "disconnected")
@@ -1450,16 +1874,7 @@ class Coordinator:
                 last_balance = now
                 self.balance_round(now)
             if not self.migrating and not self.stopping:
-                for name, target in self.desired_owners().items():
-                    if (target == self.owner.get(name) or name in self.migrating
-                            or name in self.pending_adopt or not self.migration_ready(name, target, now)):
-                        continue
-                    reason = "group/cell"
-                    if self.placement == "balanced":
-                        planned = self.unit_targets.get(name)
-                        reason = planned[2] if planned and planned[0] == target else "group"
-                    self.start_migration(name, self.owner[name], target, reason)
-                    break  # one handoff at a time
+                self.start_next_handoff(now)
             if self.args.state_file and now - last_save >= self.args.state_save_s:
                 last_save = now
                 self.save_state_soon()
@@ -1535,7 +1950,7 @@ class Coordinator:
                 last_report = now
                 live = self.live()
                 if live:
-                    min_t = min(w.t_ms for w in live)
+                    min_t = min(w.t_ms for w in ([x for x in live if not x.aligning] or live))
                     world_pace = None
                     if last_min_t is not None and now > last_min_wall:
                         world_pace = (min_t - last_min_t) / 1000.0 / (now - last_min_wall)
@@ -1594,6 +2009,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "its bodies; --no-fence is for control trials only")
     ap.add_argument("--max-lag-ms", type=float, default=500.0,
                     help="sim-time lag after which a catching-up worker rejoins the window")
+    ap.add_argument("--align-ms", type=float, default=10000.0,
+                    help="a worker joining more than this behind the world clock (a restarted "
+                         "Webots) gets a clock offset instead of holding the world back")
     ap.add_argument("--placement", choices=("balanced", "static"), default="balanced",
                     help="balanced: islands placed by balancer.py; static: the config's cell map "
                          "(the prototype trials)")
@@ -1607,16 +2025,30 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--startup-grace-s", type=float, default=120.0,
                     help="bodies whose worker has not connected by then are imported elsewhere")
     ap.add_argument("--adopt-timeout-s", type=float, default=120.0)
+    ap.add_argument("--migrate-timeout-s", type=float, default=60.0,
+                    help="a handoff whose source has not exported the body by then is aborted "
+                         "(the body stays with the source)")
     ap.add_argument("--status-listen", default="127.0.0.1:47393",
                     help="HTTP status endpoint (/status, /metrics, /healthz); '' disables it")
     ap.add_argument("--state-file", default="",
                     help="owner map, checkpoints and balancer state, saved for restarts")
-    ap.add_argument("--state-save-s", type=float, default=2.0)
+    ap.add_argument("--state-save-s", type=float, default=2.0,
+                    help="seconds between state writes (skipped when nothing changed)")
+    ap.add_argument("--state-fsync-s", type=float, default=30.0,
+                    help="periodic state writes are fsynced at most this often; the write on exit "
+                         "always is")
     ap.add_argument("--exit-hold-s", type=float, default=30.0,
                     help="lease hold sent to the workers on SIGTERM, so they wait for the restarted "
                          "coordinator instead of fencing themselves; 0: no hold (workers fence)")
+    ap.add_argument("--exit-hold-ack-s", type=float, default=3.0,
+                    help="on SIGTERM, how long to wait for every held worker to acknowledge the "
+                         "hold before exiting (a worker that has not read it fences itself)")
     ap.add_argument("--exit-drain-s", type=float, default=15.0,
                     help="on SIGTERM, how long to wait for handoffs in flight before the hold")
+    ap.add_argument("--max-links", type=int, default=64,
+                    help="open worker and observer connections accepted at once")
+    ap.add_argument("--hello-timeout-s", type=float, default=10.0,
+                    help="a new connection must name itself (hello or observe) within this")
     return ap
 
 
@@ -1652,6 +2084,10 @@ async def main() -> None:
     await asyncio.wait({control, stopper}, return_when=asyncio.FIRST_COMPLETED)
     if stop.is_set() and not control.done():
         await c.prepare_exit()  # the control loop keeps handoffs moving meanwhile
+    # Whatever ends this process, it fences nobody on the way out: asyncio.run
+    # cancels the open worker links below, and a held worker must survive
+    # that. Without a hold the workers fence themselves (their lease).
+    c.stopping = True
     control.cancel()
     stopper.cancel()
     for srv in servers:

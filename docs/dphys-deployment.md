@@ -75,6 +75,15 @@ In short:
   calibrated step rate (one waving NAO, cached per host for a week). The
   balancer learns a speed correction per worker from the step times the
   worker reports.
+  - It learns "slower" only from steps longer than the physics step. Workers
+    run Webots in realtime mode, so a lightly loaded worker reports about
+    real time whatever it holds. In the 14 December soak that read as slow
+    and drove both sm01 workers' corrections to the 0.5 floor, so they held
+    nothing. Steps at or under `basic_ms × realtime_floor` (1.02) can now
+    raise the correction but never lower it.
+  - A worker that holds nothing measures nothing. Its correction relaxes
+    toward 1 with a half-life of `idle_relax_s` (1800 s), so an old penalty
+    cannot keep a host empty for good.
 - **Rule.** An island is an interaction group or a single body. Islands are
   placed to minimise the largest per-worker step time. arm64 and amd64
   workers are used together.
@@ -89,6 +98,36 @@ In short:
   unless the config enables it.
 - **Single-island bound.** If the bottleneck worker holds a single island,
   the status names it (`bound_by`), because more workers cannot help.
+- **Aborted handoffs.** One handoff runs at a time, so a stuck one would
+  block every later move. A `migrate_abort` event (with `why` and `phase`)
+  ends a handoff that cannot finish:
+  - The source answers the release with an error, or does not export the
+    body within `--migrate-timeout-s` (60 s), or dies first. The body stays
+    with the source. A source that answers "not owned" and does not report
+    the body loses it: the body goes to a live worker that reports it,
+    else it is unhosted and imported from its checkpoint (`body_lost`).
+  - A release answered after its abort puts the body back on the source
+    (`late_export`). An error that answers an earlier release once the body
+    has left the source changes nothing (`export_error` with `stale`).
+  - Once the source has exported the body, only the destination matters.
+    If it dies, the body is counted as its, and it is recovered from the
+    exported checkpoint once the destination is fenced.
+- **Owner map follows the reports: the first live copy wins.** A live
+  worker that reports a body (or answers an import nobody asked for now)
+  keeps it if the owner map gives it to nobody (`-`), to a dead or
+  resuming worker, or to another worker's import that has not landed
+  (`body_found`); that import is cancelled. A copy that lands while
+  another live worker holds the body is removed again (`duplicate_adopt`,
+  then a `drop` release). A copy being dropped is no holder: it is not
+  reported as a duplicate, and no path gives it the body. If the drop
+  removed the last copy (the holder died meanwhile), the dropped copy is
+  imported back (`drop_restore`); otherwise `drop_done`. Unhosted bodies
+  are imported only if no live worker reports them. A worker asked to
+  import a body it already holds answers at once (`adopted`, mode
+  `already`); a handoff completed that way is not counted as a handoff.
+  - A swap whose destination has no replica falls back to the last
+    checkpoint. With no checkpoint either, the body returns to the source's
+    parked replica.
 
 ## Units per host
 
@@ -123,10 +162,19 @@ A Webots container also needs:
     calibration cache use the name. `NM_DPHYS_HOST` overrides it when
     `--uts=host` is not wanted.
   - The coordinator also runs with `--pid=host`, so it can kill a worker on
-    its own host by PID. A worker on another host is fenced by ssh, which
+    its own host by PID. It kills only a process whose
+    `/proc/PID/cmdline` names Webots and whose owner is the coordinator's
+    own user, and the process group only if it is that process's group.
+    Otherwise it logs `fence_refused` and waits out the worker's lease.
+  - A worker on another host is fenced by ssh (`ssh ... -- HOST`), which
     needs an ssh client and keys between the service users. The role sets
     up neither, so remote workers are fenced by their lease: still safe,
     but slower (4 s, or 31 s while busy).
+  - The worker port accepts at most `--max-links` (64) connections at once.
+    A new connection must send its hello, or `observe`, within
+    `--hello-timeout-s` (10 s) in a line under 64 KiB. A malformed line
+    closes only its own link. The port has no authentication, so a
+    firewall must limit it to the worker hosts.
 - **A persistent Webots asset cache** at
   `/root/.cache/Cyberbotics/Webots/assets`, shared by the host's workers.
   R2027a downloads the official PROTOs a world names, such as `Nao` and
@@ -142,7 +190,7 @@ Everything lives in `/var/lib/nm-dphys`, the service user's home.
 | Unit | Image and command | Notes |
 |---|---|---|
 | `nm-dphys-coordinator.service` | `-tools` image: `coordinator.py --config .../etc/coordinator.json --listen 0.0.0.0:PORT --status-listen 127.0.0.1:STATUS --state-file .../state/coordinator-state.json --events .../state/events.jsonl --exit-hold-s 30 --exit-drain-s 15` | `--network=host --uts=host --pid=host`; `Restart=on-failure`; `--stop-timeout=25` (through `PodmanArgs`: Podman 4.9's Quadlet, on qc03 and qc04, has no `StopTimeout` key and skips a unit with an unknown key), `TimeoutStopSec=30` (SIGTERM drains handoffs, holds the workers and saves the state file) |
-| `nm-dphys-merger.service` | `-tools` image: `w3d_merger.py --listen 0.0.0.0:PORT --coordinator 127.0.0.1:PORT ws://IP:43101 ...` (every worker, in id order) | `--init`; restarting it has no physics impact. It takes port 1234 only at the cut-over, which the role does not do |
+| `nm-dphys-merger.service` | `-tools` image: `w3d_merger.py --listen 0.0.0.0:PORT --coordinator 127.0.0.1:PORT ws://IP:43101 ...` (every worker, in id order) | `--init`; restarting it has no physics impact. With `--coordinator` it opens a worker's W3D stream only once the coordinator names the worker ready (alive and reporting): a W3D client that connects while Webots is still loading the world crashes `webots-bin` (seen at the soak start, 13 Dec). It takes port 1234 only at the cut-over, which the role does not do |
 | `nm-dphys-worker-w0.service` ... | runtime image: `launch_worker.sh wN PORT WORLD realtime` | real-time mode, like the single-process world (the soak checks R2027a's real-time timer); `--cpus=2 --memory=4g`; `NM_DPHYS_COORD`, `NM_DPHYS_STATE_DIR`, `NM_DPHYS_WORLD_HOST_WORKER=w0`, `NM_DPHYS_GHOST_REMOVAL` per architecture; with the AARNN link, the environment of `nm-webots-shared-world.service` (camera periods, fleet config, capabilities, play area) |
 
 Ports: the parallel run and the soak use coordinator 47491, status 47493
@@ -366,6 +414,40 @@ coordinator accepts a restarted worker's fresh hello once the old instance
 is fenced. The new instance starts empty, and the balancer moves islands
 back to it.
 
+**World clock and worker clocks.** A restarted Webots starts its sim clock
+at 0, Webots cannot set it, and in real-time mode a worker that is behind
+never catches up. Until 13 December a fresh worker's hello lowered the
+window base to its own clock, so every other worker waited at its gate for
+as long as the world had already run: the world froze. Now:
+- Each worker has a clock offset: world time = its own sim time + offset.
+  The coordinator applies it to every time the worker reports (state,
+  export, adoption, checkpoint) and to every gate it sends. Event and
+  `/status` times are world times; `/status` shows each worker's
+  `offset_ms`.
+- The world clock is the highest window base seen. The state file keeps
+  it (`world_t_ms`).
+- A worker whose hello is more than `--align-ms` (10 s) behind the world
+  clock is offset onto it (`clock_align` event, stage `hello`). It stays out
+  of the window base until its first report and, having not reported, out
+  of placement. At that report it is offset again by whatever it fell
+  behind while it started (stage `first report`), and joins the window.
+  Islands then reach it by ordinary handoffs, whose times line up.
+- Within `--align-ms` the offset stays 0 and the world waits for the
+  worker, as before. The usual case is a fresh world start, where the
+  workers' clocks start within seconds of each other.
+- The same Webots process keeps its offset when it reconnects: same host,
+  same pid, and a clock that has not gone back. After a planned
+  coordinator restart the offset comes from the state file (`clocks`), so a
+  resumed worker's clock stays continuous with the world's. A worker that
+  was still aligning keeps that state and is offset again at its first
+  report.
+- What remains: robot controllers read their own Webots clock. After a
+  worker restart, a controller on that worker sees a time offset from the
+  rest of the world. `nm_dphys_load` takes its gait phase from that clock,
+  so a body handed between workers with different offsets jumps in phase
+  once (synthetic load only). Production controllers must not compare
+  their sim time across workers.
+
 ## Quiet restarts
 
 - **Worker host (qc03, qc04, a worker on sm00):**
@@ -386,19 +468,51 @@ back to it.
     coordinator stops adopting and balancing, and waits up to
     `--exit-drain-s` (15 s) for in-flight handoffs and adoptions.
   - It then sends every live worker `{"type": "hold", "s": 30}`
-    (`--exit-hold-s`), saves the state file and exits. The `exit_hold`
-    event lists the held workers and any handoff still in flight.
+    (`--exit-hold-s`), waits up to `--exit-hold-ack-s` (3 s) for each to
+    answer `hold_ack`, saves the state file and exits. The `exit_hold`
+    event lists the held workers, those that acknowledged, and any handoff
+    still in flight.
+  - Why the acknowledgement: the coordinator exits with worker reports
+    unread, so the kernel resets the links instead of closing them. A
+    worker's next report then fails with `ECONNRESET`, possibly before it
+    has read the hold queued ahead of the reset. In the 14 December soak,
+    w6 fenced itself that way at one coordinator restart in six. Two fixes
+    close it: the coordinator waits for the acknowledgements, and a worker
+    whose link fails reads what is still queued (`dphys_runtime.salvage`)
+    and applies a hold found there before it decides to fence.
+  - From SIGTERM on, the coordinator declares no worker dead and fences
+    nobody: not a silent worker, and not a worker whose link closes as the
+    process ends. Until 13 December the links closing during the exit
+    marked every worker dead, and the fence SIGKILLed the Webots of every
+    worker on the coordinator's own host. Any other exit of the process
+    fences nobody either: without a hold, the workers fence themselves.
   - A held worker waits at its clock gate, does not fence when its link
     drops, and keeps reconnecting. The first lease on the new connection
     ends the hold. The restarted coordinator resumes each worker from its
     hello (`own_applied`, `t_ms`): bodies stay where they are, and no
     Webots restarts. The world pauses for the restart, a few seconds, and
     the merged view freezes for that time.
+  - A resumed worker's first report claims the bodies it holds. A body the
+    saved owner map gives it that it does not hold goes to a live worker
+    that reports it, or becomes unhosted (`body_lost`). Another resuming
+    worker that holds it claims it, which is the case of a handoff cut
+    short by the restart, and so does any live worker that reports it
+    (`body_found`). Otherwise it is imported from its checkpoint once the
+    start-up grace (`--startup-grace-s`, 120 s) is over. `soak_summary.py`
+    fails a planned restart whose `exit_hold` lists handoffs in flight.
   - If the coordinator is not back within 30 s, each worker fences, as
     after a crash. The units restart the workers, and fresh workers import
     their bodies from the state file's checkpoints (at most 1 s old).
     Expect about a minute for that path: Webots start, world load and
     imports.
+  - The state file is rewritten every `--state-save-s` (2 s) when it has
+    changed, by an atomic rename. To spare the disk, those periodic writes
+    are fsynced at most every `--state-fsync-s` (30 s); the write on exit
+    always is. A coordinator crash or SIGKILL loses nothing written, since
+    the page cache survives the process. A crash of the host can roll the
+    file back to the last fsynced copy (on a filesystem that does not
+    flush on rename-over, possibly to an unreadable file, and then the
+    coordinator starts from the config).
   - A crash, SIGKILL or a wedged event loop that misses SIGTERM still
     fences every worker, deliberately, so no body runs twice.
     `TimeoutStopSec=30` leaves room for the drain and the save.
@@ -583,8 +697,7 @@ without touching production, and show five things:
 
 | Host | Arch | Units | Caps |
 |---|---|---|---|
-| qc03 | arm64, 46 cores, 64 GB | coordinator, merger, w0 (scenery, ecology supervisor), w1, w2 | 2 CPUs and 3 GB per worker; slice 17G at CPUWeight 10 |
-| qc04 | arm64, 46 cores, 32 GB | w3, w4 | 2 CPUs and 3 GB per worker; slice 12G |
+| qc03 | arm64, 46 cores, 64 GB | coordinator, merger, w0 (scenery, ecology supervisor), w1-w4 | 2 CPUs and 3 GB per worker; slice 23G at CPUWeight 10; start-time memory floor 34 GiB; drained in Slurm for the soak (Gail's jobs all name qc03) |
 | sm01 (Gail's host) | amd64, 32 cores, 76 GB, Ubuntu 26.04 | w5, w6 | 2 CPUs and 3 GB per worker; slice 10G at CPUWeight 10; at most 40 % of the world's physics cost |
 
 - **World.** The shared fleet world without the shared NAO and the unbound
@@ -597,7 +710,7 @@ without touching production, and show five things:
 - **sm01's share.** Gail's Slurm jobs, llama-cpp, ollama and sm01's
   `aarnn-node` run in `system.slice`. The workers' slice has `CPUWeight=10`
   against its 100, so under contention Gail gets about ten times the
-  workers' CPU, and the balancer moves islands to qc03 and qc04. The
+  workers' CPU, and the balancer moves islands to qc03. The
   coordinator's policy also holds sm01 to at most 40 % of the world's
   physics cost.
 - **sm01's memory cap: 10 GiB for the slice** (swarmhpc
@@ -652,6 +765,12 @@ without touching production, and show five things:
    change, never with `-e`. Fetch the commit into the controller's
    checkout first: `git -C ~/Developer/neuralmimicry/simulation_environment
    fetch origin 55d5de02e464dfc42bf9f73a155b9e5d61a5d8c6`.
+   - **`55d5de02e464` is not fit for the soak.** Its planned coordinator
+     restart SIGKILLs the workers on the world host, and the h 12 worker
+     restart freezes the world (both fixed on 13 December, "Status" below).
+     Move the pin to a reviewed commit with those fixes. They change only
+     `coordinator.py`, the soak tools and the docs, none of the controllers
+     compiled into the images, so the images stay as pinned.
 2. **Images.** Hosts download no tarball and build nothing. Each pulls its
    CI images by digest (`webots_dphys_images_by_arch` in the role
    defaults: `worker` on worker hosts, `tools` on qc03) from the private
@@ -741,6 +860,12 @@ without touching production, and show five things:
        wall second than R2025a, so a world close to its CPU limit has
        that much less headroom after the switch.
 5. **Hosts.**
+   - qc03 has no Gail Slurm job for the soak's 25 h. Gail's QLoRA jobs (40
+     GiB per node on qc02, qc03, sm00 and sm01) ran back to back from 12
+     December, and Slurm does not count the soak's slice. Take qc03 out of
+     Slurm for the soak (owner decision; Gail's jobs then run on other
+     nodes) or start in a gap between training campaigns. The role's 30
+     GiB start-time floor on qc03 refuses to start beside a running job.
    - qc03, qc04 and sm01 each have at least 10 GB free on `/`; the images
      take about 2-4 GB per host.
    - Podman is at least 4.9 (qc04 4.9.3, sm01 5.7.0; qc03 gets Ubuntu
@@ -795,8 +920,12 @@ stops the units. The source ref comes from the soak inventory's pin (step
 
 - **First run.** It pulls the images by digest (about 1-2 GB per host) and
   copies the controllers out of the worker image. Then it starts the units:
-  the coordinator and the merger, then w0-w2 on qc03, w3-w4 on qc04 and
-  w5-w6 on sm01.
+  the coordinator and the merger, then w0-w4 on qc03 and w5-w6 on sm01
+  (qc04 left the soak: its Gail advisor model and AARNN worker left too
+  little room, swarmhpc#401 and #405). Before any unit starts, each host gets the role's
+  nftables guard (table `inet nm_dphys`, swarmhpc#403): the coordinator,
+  merger and worker W3D ports are reachable only from the topology hosts
+  and loopback.
   Each worker calibrates its host first, which takes about a minute.
 - **t = 0** is when `curl -s http://127.0.0.1:47493/status` on qc03 shows
   all seven workers `alive` and `reported`.
@@ -809,7 +938,10 @@ stops the units. The source ref comes from the soak inventory's pin (step
 
 `soak_driver.sh` runs everything below except the hourly checks and the
 ghost-removal switch. It logs each perturbation to
-`~/dphys-soak/perturbations.jsonl`.
+`~/dphys-soak/perturbations.jsonl`, after a `start` record that marks the
+soak's t = 0. A failed `curl`, `systemctl`, `podman` or `kill` (the
+coordinator restarting, say) is logged as `driver_error` and the soak goes
+on; only Ctrl-C stops the driver.
 
 | When | Action | Exercises |
 |---|---|---|
@@ -819,10 +951,13 @@ ghost-removal switch. It logs each perturbation to
 | h 6:40 and h 18:40 | stop w3's Webots for 2 s (`kill -STOP`, `kill -CONT`) | overrun behaviour under the coordinator |
 | hourly at :50 | on qc03, in the merger's container (it has the `websockets` the checker needs): `sudo -u nm-dphys env XDG_RUNTIME_DIR=/run/user/$(id -u nm-dphys) podman exec nm-dphys-merger python3 /opt/nm-dphys/project/scripts/dphys/check_merged_view.py ws://127.0.0.1:47492 60 > ~/dphys-soak/views/$(date +%H%M).json` | ghosts, avatars shown twice, unknown update ids |
 | hourly | `podman stats --no-stream` as `nm-dphys` on each host, plus `free -m` and `uptime`; on sm01 also `systemctl show aarnn-node -p MemoryCurrent` and `squeue -w sm01` | memory growth, host load, the stop rule on sm01 |
-| h 12 | the amd64 repro was SAFE (13 December), so rerun the play on sm01 with ghost removal on for amd64, from `swarmhpc/ansible` with the environment of the start (`ANSIBLE_CONFIG`, `ANSIBLE_LOG_PATH`): `/usr/bin/ansible-playbook -i inventory/webots-dphys-soak webots_distributed_physics_site.yml --limit sm01 -e webots_dphys_enable=true -e webots_dphys_restart=true -e '{"webots_dphys_ghost_removal": {"aarch64": "auto", "x86_64": "auto"}}'`. It drains, restarts and undrains w5, then w6. It pulls nothing, so it needs no registry credential; it uses the pinned source ref; sm01's memory guard applies (30 GiB, the workers' slice counted as available) | ghost removal on amd64 |
+| h 12 | the amd64 repro was SAFE (13 December), so rerun the play on sm01 with ghost removal on for amd64, from `swarmhpc/ansible` with the environment of the start (`ANSIBLE_CONFIG`, `ANSIBLE_LOG_PATH`): `/usr/bin/ansible-playbook -i inventory/webots-dphys-soak webots_distributed_physics_site.yml --limit sm01 -e webots_dphys_enable=true -e webots_dphys_restart=true -e '{"webots_dphys_ghost_removal": {"aarch64": "auto", "x86_64": "auto"}}'`. It drains, restarts and undrains w5, then w6. It pulls nothing, so it needs no registry credential; it uses the pinned source ref; sm01's memory guard applies (30 GiB, the workers' slice counted as available). Log it first, from the deployed project directory on qc03: `scripts/dphys/soak_driver.sh --note worker_restart w5 --window-s 3600` and `... --note worker_restart w6 --window-s 3600`. w6 restarts only after w5 has drained, restarted and rejoined, so its fence and new Webots PID can come well past the default 10 min; the hour covers both workers even if every wait in the play runs to its timeout (about 46 min). Without those records the summary fails the two workers' fences and new Webots PIDs. Each restarted worker starts its clock at 0 and joins with a clock offset (`clock_align` events; "World clock and worker clocks" above); the world does not wait for it | ghost removal on amd64; a fresh worker joining a running world |
 
 The driver never starts a drain within 5 min of a coordinator restart, nor
-in the hour after the kill. It undrains on exit.
+in the hour after the kill. It undrains on exit. A failed undrain is tried
+5 times, 2, 4, 8 and 16 s apart; if every try fails it logs a
+`driver_error` and tries again on the next pass, and starts no restart,
+kill or drain while the worker stays drained.
 
 ### What to measure
 
@@ -836,6 +971,12 @@ python3 scripts/dphys/soak_summary.py --events events.jsonl \
 
 It prints the metrics and a verdict per criterion. It exits 0 only when
 every criterion passes.
+
+- Both logs are appended across runs. Only events and perturbations from
+  the driver's last `start` record on count; `--since` and `--until`
+  (epoch seconds or ISO 8601 UTC) set another window. The view checks have
+  no time, so give each soak a fresh `views/` directory.
+- A line torn by the SIGKILL is skipped and counted (`skipped_lines`).
 
 - **Pace.**
   - World pace from the coordinator's reports (every 5 s): median, 5th
@@ -859,8 +1000,9 @@ every criterion passes.
 - **Overruns.** The clock deficit 10 s and 60 s after each 2 s stall,
   compared with the A/B in step 4.
 - **Also:**
-  - fences (reason and method);
-  - Webots restarts;
+  - fences (reason and method), Webots restarts and lost bodies, each
+    marked expected or not (see the fencing criterion);
+  - aborted handoffs, with their reasons;
   - adoption timeouts;
   - worker memory per hour from `podman stats`;
   - host load;
@@ -872,11 +1014,11 @@ every criterion passes.
 | Criterion | Pass |
 |---|---|
 | duration | at least 22 h of coordinator events |
-| pace | median world pace at least 0.98; at least 95 % of reports at 0.9 or above outside the 60 s after a perturbation; every full hour's mean at least 0.9 |
+| pace | median world pace at least 0.98; at least 95 % of reports at 0.9 or above outside the 60 s after a perturbation; every full hour's mean at least 0.9 (an hour without a report fails) |
 | handoffs | at least 50 arm64-to-amd64 and 50 amd64-to-arm64; at least 3 worm handoffs (export/import); aborts at most 2 %; p95 wall time at most 2 s |
 | ghosts | no ghost node and no robot shown twice in any hourly view check; no `duplicate_body` event |
-| coordinator restarts | at least 10 planned restarts. In each, no worker's Webots restarts (same PIDs) and the world pauses at most 30 s. The only unplanned restart is the deliberate kill, after which every body is hosted again |
-| fencing | fences only after the deliberate kill; no adoption timeout |
+| coordinator restarts | at least 10 planned restarts. In each, no worker's Webots restarts (same PIDs), the `exit_hold` lists no handoff in flight, and the world pauses at most 30 s. The only unplanned restart is the deliberate kill, after which every body is hosted again (all in one report's owners) within 10 min |
+| fencing | fences, Webots restarts (a new Webots PID) and lost bodies (`body_lost`) only within 10 min of the deliberate kill or of a logged restart of that worker (h 12; or within the note's `--window-s`); no adoption timeout |
 | memory | each worker's memory at h 23 within 20 % of h 2, and below its 3 GB cap |
 | neighbours | no `mn-*` or `gail-*` job on qc03, qc04 or sm01 slower than usual by more than its normal spread; sm01's stop rule never fired; `aarnn-node` on sm01 never reached its `MemoryHigh` |
 | overruns | recorded, not pass or fail. If R2027a never catches up after a stall while R2025a does, decide before the cut-over whether the coordinator should compensate (for example by pacing the window to wall time) |
@@ -909,7 +1051,13 @@ A failed criterion stops the cut-over. Fix it, then run the soak again.
   - the `tools` image target;
   - `soak_driver.sh` and `soak_summary.py`.
 
-  80 unit tests pass.
+  The 13 December fixes after an independent review (branch
+  `fix/dphys-soak-blockers`): no fencing on a planned exit, per-worker
+  clock offsets, aborted handoffs, unclaimed bodies on resume, kill-target
+  checks, and the stricter summary and tolerant driver. After a second
+  review: the owner map follows the workers' reports (`body_found`,
+  `duplicate_adopt`), restart notes carry their own window, and the
+  driver retries a failed undrain. 127 unit tests pass.
 - **Fork release:** neuralmimicry/webots `nm-r2027a-acoustics-1` (merge
   commit 2ee9256c, release run 48983263487). `dphys-images.yml` builds the
   images from its x86_64 and aarch64 tarballs, and swarmhpc#398 pins the
