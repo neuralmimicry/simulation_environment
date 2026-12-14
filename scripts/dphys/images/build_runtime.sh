@@ -11,7 +11,7 @@
 #                            C++ toolchain for building controllers, tools
 #                            the websockets library for the merger, worker
 #                            the compiled controllers of --controllers)
-#   --build NAME             fork build name (default r2027a-acoustics-2)
+#   --build NAME             fork build name (default r2027a-acoustics-3)
 #   --repo REPO              image repository (default localhost/webots-nm-runtime)
 #   --base IMAGE             Ubuntu base (default docker.io/library/ubuntu:24.04;
 #                            must match the tarball's -ubuntuXX.XX suffix)
@@ -24,7 +24,7 @@
 #
 # Tag: REPO:BUILD-ARCH (runtime) or REPO:BUILD-ARCH-TARGET (devel, tools,
 # worker), ARCH being amd64 or arm64, e.g.
-# localhost/webots-nm-runtime:r2027a-acoustics-2-arm64.
+# localhost/webots-nm-runtime:r2027a-acoustics-3-arm64.
 # The tarball must sit next to TARBALL.sha256, which is checked first. Builds
 # are native: the tarball's architecture must be this machine's (no qemu).
 # CI builds and pushes the images (.github/workflows/dphys-images.yml); the
@@ -32,7 +32,7 @@
 # local build on a shared host, run it at low priority, for example
 #   systemd-run --user --scope -p MemoryMax=6G nice -n 10 build_runtime.sh ...
 set -euo pipefail
-target=runtime build=r2027a-acoustics-2 repo=localhost/webots-nm-runtime
+target=runtime build=r2027a-acoustics-3 repo=localhost/webots-nm-runtime
 base=docker.io/library/ubuntu:24.04 save="" commit=unknown controllers="" aarnn_include=""
 labels=()
 while [ $# -gt 1 ]; do
