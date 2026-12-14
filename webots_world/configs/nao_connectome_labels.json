@@ -1,9 +1,9 @@
 {
   "schema": "nm-nao-channel-labels/v1",
   "source": "aarnn_rust nao_plus_body.network.json connectome_labels",
-  "source_sha256": "8b882e6a64e9fbbd7ace3816e34a53c75004e341455e8d5530cc77a7d8dcedf0",
+  "source_sha256": "8b3c185b10a090ec563502dd69f377b3243ed4fc8fbf5355a272ebdfb673c5c1",
   "label_mode": "proto_exact",
-  "nao_proto": "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/softbank/nao/protos/Nao.proto",
+  "nao_proto": "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/robots/softbank/nao/protos/Nao.proto",
   "camera_event_encoder": {
     "retina_width": 8,
     "retina_height": 6,
@@ -20,7 +20,7 @@
     "LFoot/Led": "rgb",
     "RFoot/Led": "rgb"
   },
-  "naoplus_proto_sha256": "08687c5977d4f625bf5fed579f4e53d1d333755590edb920a7af57c3e1ad6957",
+  "naoplus_proto_sha256": "bcb50be598526e063c65ef185d3e731facdbd2e2b37ef6c8b644ac5143d893a5",
   "hearing": {
     "encoding": "cochlea-like, in the controller from the microphones' PCM: per microphone a 4th-order gammatone filterbank on the ERB-rate scale, each band a sustained level (dB FS) and an onset (rise over the adapted level, an event); then binaural channels: ITD in the low and mid bands as a two-channel (hemifield) code (medial superior olive) and ILD in the high bands (lateral superior olive)",
     "sample_rate_hz": 16000,

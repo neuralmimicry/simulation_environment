@@ -1,0 +1,121 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+---
+# Checks how the webots_shared_world role resolves its Webots engine pins and
+# paths, and that the default release matches the world content. Runs on the
+# control node only:
+#   ansible-playbook -i localhost, -c local tests/webots_install_vars.yml
+- name: Webots engine pins and paths resolve as documented
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../roles/webots_shared_world/defaults/main.yml
+  vars:
+    simulation_environment_webots_local_repo: "{{ playbook_dir }}/../.."
+    world_header: >-
+      {{ lookup('ansible.builtin.file',
+                simulation_environment_webots_local_repo ~ '/webots_world/worlds/shared_fleet_neuroworld.wbt')
+         .splitlines() | first | trim }}
+  tasks:
+    - name: The default release is the one the world content declares
+      ansible.builtin.assert:
+        that:
+          - world_header == '#VRML_SIM ' ~ simulation_environment_webots_version ~ ' utf8'
+        fail_msg: "{{ world_header }} vs {{ simulation_environment_webots_version }}"
+
+    - name: The legacy apt method keeps the package path
+      ansible.builtin.assert:
+        that:
+          - simulation_environment_webots_install_method == 'apt'
+          - simulation_environment_webots_home_dir == '/usr/local/webots'
+
+    - name: The deb method installs the pinned package at the package path
+      ansible.builtin.assert:
+        that:
+          - simulation_environment_webots_home_dir == '/usr/local/webots'
+          - simulation_environment_webots_deb_url == 'https://github.com/cyberbotics/webots/releases/download/R2025a/webots_2025a_amd64.deb'
+          - simulation_environment_webots_deb_sha256 is match('^[0-9a-f]{64}$')
+      vars:
+        simulation_environment_webots_install_method: deb
+
+    - name: The tarball method uses a versioned directory behind a stable symlink
+      ansible.builtin.assert:
+        that:
+          - simulation_environment_webots_home_dir == '/opt/webots-nm/current'
+          - simulation_environment_webots_install_dir == '/opt/webots-nm/R2027a-acoustics-1'
+          - simulation_environment_webots_tarball_url ==
+            'https://github.com/neuralmimicry/webots/releases/download/nm-r2027a-acoustics-1/webots-nm-R2027a-x86_64-ubuntu26.04.tar.xz'
+          - simulation_environment_webots_nao_motions_dir == '/opt/webots-nm/current/projects/robots/softbank/nao/motions'
+      vars:
+        simulation_environment_webots_install_method: tarball
+
+    - name: The tarball pin is either still unset or a SHA-256
+      ansible.builtin.assert:
+        that:
+          - simulation_environment_webots_tarball_sha256 == '' or simulation_environment_webots_tarball_sha256 is match('^[0-9a-f]{64}$')
+
+    - name: A later fork release lands in its own directory
+      ansible.builtin.assert:
+        that:
+          - simulation_environment_webots_install_dir == '/opt/webots-nm/R2027b-acoustics-2'
+      vars:
+        simulation_environment_webots_version: R2027b
+        simulation_environment_webots_release_tag: nm-r2027b-acoustics-2
+
+- name: The install tasks refuse an unpinned or mismatched engine before touching a host
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../roles/webots_shared_world/defaults/main.yml
+  vars:
+    simulation_environment_webots_local_repo: "{{ playbook_dir }}/../.."
+    install_tasks: ../roles/webots_shared_world/tasks/install.yml
+  tasks:
+    - name: An unknown install method is refused
+      block:
+        - name: Run the install tasks with an unknown method
+          ansible.builtin.include_tasks: "{{ install_tasks }}"
+          vars:
+            simulation_environment_webots_install_method: snap
+        - name: Fail when the unknown method was accepted
+          ansible.builtin.fail:
+            msg: the unknown install method was accepted
+      rescue:
+        - name: The method check refused it
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name == 'Require a known Webots install method'
+
+    - name: A tarball without its SHA-256 is refused
+      block:
+        - name: Run the install tasks for the still-unpinned fork tarball
+          ansible.builtin.include_tasks: "{{ install_tasks }}"
+          vars:
+            simulation_environment_webots_install_method: tarball
+            simulation_environment_webots_tarball_sha256: ""
+        - name: Fail when the unpinned tarball was accepted
+          ansible.builtin.fail:
+            msg: the unpinned tarball was accepted
+      rescue:
+        - name: The pin check refused it
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name == "Require the pinned Webots tarball's SHA-256"
+
+    - name: An engine release that differs from the world content is refused
+      block:
+        - name: Run the install tasks for the R2025a rollback package against R2027a content
+          ansible.builtin.include_tasks: "{{ install_tasks }}"
+          vars:
+            simulation_environment_webots_install_method: deb
+            simulation_environment_webots_version: R2025a
+        - name: Fail when the mismatched release was accepted
+          ansible.builtin.fail:
+            msg: the R2025a engine was accepted for R2027a content
+      rescue:
+        - name: The content check refused it
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name == 'Require the world content to declare the configured Webots release'

@@ -244,7 +244,7 @@ def flat_world(nao_text):
     externs = "\n".join(line for line in header.splitlines()
                          if "Nao.proto" in line or "NaoPlus.proto" in line)
     world_info = header[header.index("WorldInfo {"):]
-    return f"""#VRML_SIM R2025a utf8
+    return f"""#VRML_SIM R2027a utf8
 
 {externs}
 
@@ -802,7 +802,7 @@ def run_pace(args, out):
     world_text = shared_world_text(True)
     if args.body == "nao":
         # Cost comparison only: both NAOs as the stock Webots NAO.
-        world_text = world_text.replace('EXTERNPROTO "../protos/NaoPlus.proto"', 'EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/softbank/nao/protos/Nao.proto"').replace("\nNaoPlus {\n", "\nNao {\n")
+        world_text = world_text.replace('EXTERNPROTO "../protos/NaoPlus.proto"', 'EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/robots/softbank/nao/protos/Nao.proto"').replace("\nNaoPlus {\n", "\nNao {\n")
     stub, trace, code, wall, log = run_world(args, out, world_text, binding,
                                              phases, plan, extra_env=extra_env,
                                              extra_bindings=extra, mode="realtime")

@@ -1,0 +1,77 @@
+From 83219b06fdb8480bf2464109b1382ebb79707c27 Mon Sep 17 00:00:00 2001
+From: masterkiga <masterkiga@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 09:21:20 +0000
+Subject: [PATCH 1/2] install: add linux_system_dependencies.sh for non-x86_64
+ Linux builds
+
+The prebuilt dependency archives (Qt 6.5.3, OIS, pico, assimp) are x86_64
+only. This script lays out the distribution packages (tested on Ubuntu 24.04
+aarch64: Qt 6.4.2, OIS 1.3, SVOX pico, assimp 5.3) in the places the Webots
+makefiles expect: include/qt/<Module>/<Module>, bin/qt/{moc,lrelease,lupdate},
+include/libOIS/OIS, include/libpico (headers with the C++ keyword this
+renamed), lib/webots/libpico.so, resources/pico/lang, and the Qt plugins and
+translations under lib/webots/qt (bin/qt.conf sets the Qt prefix there).
+---
+ scripts/install/linux_system_dependencies.sh | 50 ++++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+ create mode 100755 scripts/install/linux_system_dependencies.sh
+
+diff --git a/scripts/install/linux_system_dependencies.sh b/scripts/install/linux_system_dependencies.sh
+new file mode 100755
+index 0000000..e9eeb88
+--- /dev/null
++++ b/scripts/install/linux_system_dependencies.sh
+@@ -0,0 +1,50 @@
++#!/bin/bash
++# Populate the Webots source tree with distribution-provided dependencies (Qt 6, OIS, SVOX pico,
++# assimp, OpenAL) instead of the prebuilt linux64 (x86_64-only) archives from cyberbotics.com.
++# Used for linux/aarch64 builds (tested on Ubuntu 24.04: Qt 6.4.2, OIS 1.3, assimp 5.3).
++# Required packages: qt6-base-dev qt6-base-dev-tools qt6-websockets-dev libqt6opengl6-dev
++#   qt6-declarative-dev qt6-l10n-tools libois-dev libttspico-dev libassimp-dev libopenal-dev
++
++set -e
++
++WEBOTS_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")"/../.. && pwd)"
++cd "$WEBOTS_HOME"
++
++MULTIARCH=$(gcc -print-multiarch 2>/dev/null || true)
++[ -n "$MULTIARCH" ] || MULTIARCH=$(uname -m)-linux-gnu
++QT_INCLUDE=/usr/include/$MULTIARCH/qt6
++QT_LIBEXEC=/usr/lib/qt6/libexec
++QT_BIN=/usr/lib/qt6/bin
++
++echo "# using system Qt from $QT_INCLUDE"
++rm -rf include/qt bin/qt/moc bin/qt/lrelease bin/qt/lupdate include/libOIS include/libpico include/libassimp
++mkdir -p include/qt bin/qt lib/webots
++for module in QtConcurrent QtCore QtGui QtNetwork QtOpenGL QtOpenGLWidgets QtPrintSupport QtQml QtWebSockets QtWidgets QtXml; do
++  if [ ! -d "$QT_INCLUDE/$module" ]; then
++    echo "missing $QT_INCLUDE/$module (install the Qt 6 development packages)" >&2
++    exit 1
++  fi
++  mkdir -p include/qt/$module
++  ln -sfn "$QT_INCLUDE/$module" include/qt/$module/$module
++done
++cp "$QT_LIBEXEC/moc" bin/qt/moc
++cp "$QT_BIN/lrelease" bin/qt/lrelease
++cp "$QT_BIN/lupdate" bin/qt/lupdate
++
++echo "# using system OIS, pico and assimp"
++mkdir -p include/libOIS
++ln -sfn /usr/include/ois include/libOIS/OIS
++# the distribution pico headers use 'this' as an identifier, which is invalid in C++
++mkdir -p include/libpico
++for header in $(dpkg -L libttspico-dev | grep '^/usr/include/pico.*\.h$'); do
++  sed -e 's/\bthis\b/this_/g' "$header" > include/libpico/$(basename "$header")
++done
++# the Webots makefiles link with -lpico; the distribution library is called libttspico
++ln -sfn "/usr/lib/$MULTIARCH/libttspico.so" lib/webots/libpico.so
++mkdir -p resources/pico
++ln -sfn /usr/share/pico/lang resources/pico/lang
++
++# bin/qt.conf sets the Qt prefix to lib/webots/qt: point its plugins and translations to the system Qt
++mkdir -p lib/webots/qt
++ln -sfn "/usr/lib/$MULTIARCH/qt6/plugins" lib/webots/qt/plugins
++ln -sfn /usr/share/qt6/translations lib/webots/qt/translations
+-- 
+2.43.0
+

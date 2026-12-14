@@ -3,7 +3,8 @@
   "world_regions": {
     "land": {
       "habitats": ["agar", "orchard", "terrain", "room"],
-      "shared_surface": "nm_shared_ecology_ground"
+      "shared_surface": "nm_shared_ecology_ground",
+      "connected": true
     },
     "water": {
       "habitats": ["stream"],
@@ -28,6 +29,7 @@
     "AARNN_SLOT_06": "drosophila_banc",
     "AARNN_SLOT_07": "zebrafish",
     "AARNN_SLOT_08": "celegans",
+    "AARNN_SLOT_09": "drosophila_fafb",
     "AARNN_NETWORK_NAO_0": "nao"
   },
   "profiles": {

@@ -108,8 +108,8 @@ Device facts were measured in Webots R2025a, not assumed:
 
 ### 16 descending commands (`nao_descending_v1`)
 
-The brain issues descending commands. Pattern generators (the Webots R2025a
-NAO motion files) and postural control execute them. Each output spike adds
+The brain issues descending commands. Pattern generators (the Webots NAO
+motion files) and postural control execute them. Each output spike adds
 one unit to a leaky trace for its channel. Traces saturate at 3 units, so a
 long burst stops driving the body within a few seconds of the network
 falling silent.
@@ -188,12 +188,15 @@ self-righting.
   first frame over 1 s, because `Motion::play()` would snap every joint there
   at once.
 - **Back falls, side falls and failed stand-ups.** The supervisor API rights
-  the NAO where it lies, keeping its heading. It places each hinge in the
-  stand pose (`setJointPosition`), sets translation and rotation, and calls
-  `resetPhysics()`. With two NAOs in the pen, righting in place never puts one
-  back on a pad the other may be standing on.
-- **Leaving the region.** A body that drops 0.6 m below its pad, or leaves its
-  region, is reset to its home pad instead.
+  the NAO where it lies: same x and y, pad height, current heading. It places
+  each hinge in the stand pose (`setJointPosition`), sets translation and
+  rotation, and calls `resetPhysics()`. With two NAOs in the pen, righting in
+  place never puts one back on a pad the other may be standing on, and a NAO
+  that has walked out of the pen into another habitat stays there.
+- **Leaving the world.** A NAO that leaves its region, or drops 0.6 m below
+  its pad, is reset the same way but on its home pad. The region is the whole
+  shared ground (x −9.8…9.8, y −8.8…8.8), so this only catches a body that
+  falls off the world, not one that explores.
 - **Home pad.** The pad and region come from the robot's `customData`
   (`nm_home`), so they survive world snapshots.
 - **Reset rate limit.** Resets are at least 15 s apart. The interval doubles
@@ -210,10 +213,14 @@ first attempt with shell friction 0.5, but stalled with friction 1.0 to 3.0.
 ## The play area
 
 The play area is a 2.90 m x 2.55 m pen with walls 0.40 m tall, inside the
-room habitat (world x −2.05…0.85, y −6.90…−4.35). Its static structure is
+room habitat (world x −2.05…0.85, y −6.90…−4.35). Two 0.8 m doorways, in the
+north wall (world x −0.25…0.55) and the east wall (y −6.025…−5.225), let the
+NAOs walk out into the rest of the room and on to the other land habitats,
+and let other robots in. Its static structure is
 `webots_world/protos/NmNaoPlayArea.proto`:
 
-- walls with dark vertical stripes for optic flow and retinal events;
+- walls with dark vertical stripes for optic flow and retinal events, and the
+  two doorways;
 - a dark play mat;
 - a 5 cm step with a 4.8° ramp;
 - the wall stub that carries the gate.
@@ -231,8 +238,8 @@ schedules and limits are in `webots_world/configs/nao_play_area.json`.
 | Roller | green 0.30 m cylinder lying down, 0.4 kg | rolls when pushed |
 | Gate | 0.5 m leaf on a spring hinge, 0.5 kg | swings when pushed; springs back closed |
 | Button | 0.30 m pad and lamp | each new contact toggles the lamp (light and bulb) and the pad colour |
-| Dock | 0.22 m pad, beacon bar and light | while the NAO itself rests on it, charge rises (full in 20 s), drains over 10 min, and the pad glow, bar height and light scale with it |
-| Rover | magenta rolling robot, r 0.10 m, 0.8 kg | wanders between waypoints; every fourth one stops 0.6 m in front of the NAO |
+| Dock | 0.22 m pad, beacon bar and light | while either NAO rests on it, charge rises (full in 20 s), drains over 10 min, and the pad glow, bar height and light scale with it |
+| Rover | magenta rolling robot, r 0.10 m, 0.8 kg | wanders between waypoints; every fourth one stops 0.6 m in front of a NAO that is inside the pen, taking the two NAOs in turn |
 | Ramp and step | 4.8° ramp onto a 5 cm platform | balls roll off it; a tilt challenge |
 
 ### Supervisor behaviour
@@ -246,22 +253,28 @@ following each step. All of it is non-blocking field I/O.
 - **Button and dock.** It reads the two 8 mm contact pads, which are
   `TouchSensor` children of the supervisor robot. The button toggles on each
   new contact from any body, with a 1 s debounce. The dock only charges for
-  the NAO, as an innate contact effect. Nothing pulls the NAO towards the
-  dock, and the controller never steers to a target: whether the NAO comes
-  back is for the network to learn.
+  a NAO, as an innate contact effect. Nothing pulls a NAO towards the dock,
+  and the controller never steers to a target: whether a NAO comes back is
+  for its network to learn.
 - **Bumps.** It changes a block's colour when it starts moving after resting
   for at least 1 s. Its own moves never count as bumps.
 - **Nudges.** Every 45–75 world seconds it nudges one resting ball at
-  0.35–0.6 m/s roughly towards the pen centre. A ball within 0.6 m of the
-  NAO is never nudged.
+  0.35–0.6 m/s roughly towards the pen centre. A ball within 0.6 m of any
+  robot is never nudged.
 - **Rearrangement.** Every 8 world minutes it moves one resting object to a
-  clear spot at least 1 m from the NAO, for novelty.
+  clear spot at least 1 m from every robot, for novelty.
 - **Upkeep.** After a 2 s grace it returns an object to its home if the
   object has left the pen, fallen below the floor, or come to rest on a wall
   top. Returns are rate-limited to one per object per 30 s and one overall
-  per 3 s, and never happen while the NAO stands on the object's home. A tall
-  object left lying for 3 minutes, with the NAO away, is stood back up in
+  per 3 s, and never happen while a robot stands on the object's home. A tall
+  object left lying for 3 minutes, with every robot away, is stood back up in
   place.
+- **Who counts.** The two NAOs (`occupants` in `nao_play_area.json`) are the
+  residents: the rover visits them and the dock charges them. Every robot
+  whose name starts with `AARNN_` (`keep_clear_robot_prefix`) is kept clear
+  of nudges, rearrangements and returns, so a visiting worm or fly is never
+  hit by a moved object. The supervisor resolves both lists once, after it
+  has removed the unbound robot slots.
 - **Logging and persistence.** It logs each return, the first toggles and
   contacts, and a 10-minute summary. Schedules are derived from the shared
   world clock, so a restart needs no extra persisted state. The lamp state,
@@ -364,7 +377,7 @@ effects (lamp light, dock glow) reach the NAO through vision.
 Owner rule (11 Dec): a NAO network has at least one sensory or motor neuron
 for every physical sensor and actuator of the robot. No device is dropped or
 merged to fit, and channels are never aligned by position. `nao_0`'s network
-is generated from the Webots R2025a `Nao.proto` and `NaoPlus.proto` by
+is generated from the Webots R2027a `Nao.proto` and `NaoPlus.proto` by
 aarnn_rust `scripts/build_nao_network_json.py --body-io naoplus`. Its first
 253 inputs and 57 outputs are the stock NAO's (bit-identical to the earlier
 `--body-io webots_body` network); the NAO+ channels follow. It names each
@@ -422,7 +435,7 @@ camera cost is in [Cost](#the-second-nao).
 ## NAO+: NeuralMimicry's NAO
 
 `webots_world/protos/NaoPlus.proto` is our own NAO body template. It derives
-from the Webots R2025a `Nao` PROTO through `EXTERNPROTO` and Nao's extension
+from the Webots R2027a `Nao` PROTO through `EXTERNPROTO` and Nao's extension
 slots and copies nothing from it (Nao.proto is "Licensed for use only with
 Webots"; NaoPlus.proto itself is MIT). NAO is a trademark of its owner; NAO+
 is a simulation model, not a SoftBank or Aldebaran product. Every device of
@@ -436,21 +449,21 @@ the stock NAO is kept. NAO+ adds the NAO V6 devices the Webots model lacks:
 | 3 TouchSensors per hand | `LHand/Touch/Back`, `Left`, `Right`; `RHand/...` | back and sides of the hand |
 | chest button | `ChestBoard/Button` | over the chest LED |
 
-Nao R2025a puts its hand slot on the first finger phalanx, so the hand pads
+Nao (R2025a and R2027a alike) puts its hand slot on the first finger phalanx, so the hand pads
 sit on the back of the open hand and move with that finger as it closes. The
 pad and speaker positions are placed on the model's surfaces where the V6 has
 them, so they are approximate. `extraBodySlot`, `extraHeadSlot`,
 `extraLeftHandSlot` and `extraRightHandSlot` keep the slots usable.
 
 **Sound in the world.** Hearing and voice use the standard Microphone and
-Speaker devices. Stock Webots R2025a returns no microphone audio and plays
+Speaker devices. Stock Webots R2027a returns no microphone audio and plays
 only files or text through a Speaker. NeuralMimicry's Webots build
 (neuralmimicry/webots, `feat/simulated-acoustics`) propagates sound to
 microphones as PCM, with delay, attenuation, directivity, occlusion and
 reverb, and streams controller PCM through speakers. The controller is
 written against its interface:
 
-- Microphones (C API; R2025a's C++ API has no Microphone class, so
+- Microphones (C API; R2027a's C++ API has no Microphone class, so
   `getDeviceByIndex` returns null for them and every device loop skips
   nulls). Enabled every 32 ms, each delivers all samples since the previous
   delivery: mono, 16 kHz int16 by default (`wb_microphone_get_sample_size` is
@@ -532,7 +545,7 @@ the owner's approval of an expanded contract that keeps indices 0..31 and
   change. `start-world.sh` therefore computes a new source revision, keeps
   the previous runtime snapshot as `shared_fleet_neuroworld.wbt.pre-<rev12>`,
   and starts from the source world. The ecology supervisor preserves the
-  shared world clock separately, and the NAO starts on its home pad.
+  shared world clock separately, and each NAO starts on its home pad.
 - **Restart.** The Ansible sync marks the world, PROTOs, controllers and
   configs as changed, so a normal `playbooks/shared_world.yml` run rebuilds
   both controllers and restarts `nm-webots-shared-world.service`.
@@ -544,10 +557,10 @@ the owner's approval of an expanded contract that keeps indices 0..31 and
   validates that the shared SNN's NAO binding keeps 32/16 and the
   `nao_senses_v1` / `nao_descending_v1` contracts. A label-contract binding
   (`nao_0`) must have counts equal to its label file's.
-- **First-start fetch.** The NAO model is an R2025a `EXTERNPROTO` URL (inside
+- **First-start fetch.** The NAO model is an R2027a `EXTERNPROTO` URL (inside
   `NaoPlus.proto`). The first start on a host fetches it into the Webots
   asset cache under the service's `HOME`.
-- **NAO+ needs the DeviceMapper null guard.** R2025a's C++ API returns null
+- **NAO+ needs the DeviceMapper null guard.** R2027a's C++ API returns null
   for a Microphone. aarnn_rust `include/device_mapper.hpp` must skip null
   devices (neuralmimicry/aarnn_rust#129) before a NAO+ world runs, or
   the controller crashes in `DeviceMapper::discover`. The role copies that
