@@ -9,7 +9,8 @@ Pure functions with no Webots import, so they are unit-tested outside Webots
   library's location), and whether removing a runtime-imported ghost Solid
   is safe on it;
 - the worker's architecture, CPUs and memory as its cgroup sees them;
-- a small exponentially weighted mean for the step-time report.
+- a small exponentially weighted mean for the step-time report;
+- the lease hold that lets a worker outlive a planned coordinator restart.
 """
 
 from __future__ import annotations
@@ -149,3 +150,42 @@ class Ewma:
     def update(self, sample: float) -> float:
         self.value = sample if self.value is None else self.value + self.alpha * (sample - self.value)
         return self.value
+
+
+# A hold never lasts longer than this, whatever the coordinator asks.
+MAX_HOLD_S = 300.0
+
+
+@dataclass
+class LeaseHold:
+    """A planned coordinator restart, as one worker sees it.
+
+    Before a coordinator exits on purpose it sends ``{"type": "hold", "s": H}``
+    once no handoff is in flight. For H seconds the worker then neither fences
+    itself when the link drops or goes silent, nor runs past its last clock
+    gate: the world waits at its gates, as one world, until a coordinator
+    (the restarted one, which reloads its state file) answers again. The
+    first lease on a later connection ends the hold. If none comes in time
+    the lease rules apply again and the worker fences itself, so a
+    coordinator that never returns still cannot leave bodies running twice.
+    """
+
+    until: float = 0.0
+    generation: int = -1  # link connection the hold was asked on
+
+    def start(self, seconds: float, generation: int, now: float) -> bool:
+        if not seconds or seconds <= 0:
+            return False
+        self.until = now + min(float(seconds), MAX_HOLD_S)
+        self.generation = generation
+        return True
+
+    def active(self, now: float) -> bool:
+        return now < self.until
+
+    def on_lease(self, generation: int) -> bool:
+        """A lease on a later connection ends the hold; True if it did."""
+        if self.until and generation != self.generation:
+            self.until = 0.0
+            return True
+        return False

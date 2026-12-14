@@ -13,6 +13,10 @@
 #   devel    runtime plus a C++ toolchain, libcurl and nlohmann-json: builds
 #            the C++ robot controllers against this image's libController
 #            (they must be rebuilt for each Webots build and architecture).
+#   tools    runtime plus the Python websockets library (15.0.1) that
+#            w3d_merger.py needs; the world host runs the coordinator and the
+#            merger from it. Ubuntu 24.04's python3-websockets (10.4) lacks
+#            the asyncio server API the merger uses.
 # BASE must be the Ubuntu release the tarball was built on: 24.04 (default)
 # or 26.04. Build context: a directory holding only the tarball. Use
 # build_runtime.sh, which checks the tarball's checksum and names the image.
@@ -59,3 +63,9 @@ FROM runtime AS devel
 RUN apt-get update && apt-get install -y --no-install-recommends \
       g++ make pkg-config libcurl4-openssl-dev nlohmann-json3-dev \
  && rm -rf /var/lib/apt/lists/*
+
+FROM runtime AS tools
+RUN apt-get update && apt-get install -y --no-install-recommends python3-pip \
+ && python3 -m pip install --no-cache-dir --break-system-packages websockets==15.0.1 \
+ && apt-get purge -y python3-pip && apt-get autoremove -y && rm -rf /var/lib/apt/lists/* \
+ && python3 -c 'import websockets.asyncio.server, websockets.http11'

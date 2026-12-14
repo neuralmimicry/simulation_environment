@@ -5,6 +5,12 @@
 
 Cells follow the habitats; the NAO pen is split in two so the NAOs run on
 different workers while apart. Workers are assigned whole cells.
+
+--layout names a built-in layout or a JSON file mapping each cell to a
+worker (a deployment renders one for its own workers). --exclude leaves out
+bodies the world does not have (a soak world drops the shared NAO). --extra
+merges a JSON object into the config's top level: host policies, balancer
+settings, pins and body costs, as a deployment renders them.
 """
 
 import argparse
@@ -52,7 +58,8 @@ LAYOUTS = {
 
 
 def positions(world):
-    text = open(world).read()
+    with open(world) as f:
+        text = f.read()
     pos = {}
     for name in ROBOTS:
         m = re.search(r'translation\s+([-\d.e]+)\s+([-\d.e]+)\s+([-\d.e]+)[^{}]*?name\s+"%s"' % name, text, re.S)
@@ -67,6 +74,22 @@ def positions(world):
     return pos
 
 
+def load_layout(arg):
+    """A built-in layout, or a JSON file mapping every cell to a worker id."""
+    if arg in LAYOUTS or (arg.isdigit() and int(arg) in LAYOUTS):
+        return LAYOUTS[int(arg) if arg.isdigit() else arg]
+    try:
+        with open(arg) as f:
+            layout = json.load(f)
+    except FileNotFoundError:
+        raise SystemExit(f"no layout {arg!r}: not built in and no such file") from None
+    cells = {c["name"] for c in CELLS}
+    if not isinstance(layout, dict) or set(layout) != cells \
+            or not all(isinstance(w, str) and re.fullmatch(r"w[0-9]+", w) for w in layout.values()):
+        raise SystemExit(f"{arg} must map each of {sorted(cells)} to a worker id like w0")
+    return layout
+
+
 def cell_of(p):
     for c in CELLS:
         if c["x"][0] <= p[0] < c["x"][1] and c["y"][0] <= p[1] < c["y"][1]:
@@ -74,21 +97,26 @@ def cell_of(p):
     return "centre"
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--world", required=True)
-    ap.add_argument("--layout", required=True)
+    ap.add_argument("--layout", required=True,
+                    help="a built-in layout name or a JSON file mapping every cell to a worker")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--exclude", action="append", default=[],
+                    help="a body the world does not have (repeatable)")
+    ap.add_argument("--extra", help="JSON object merged into the config (hosts, balancer, pins, ...)")
     ap.add_argument("--drive", action="append", default=[],
                     help="NAME:start_s:stop_s:vx:vy (test drives, wall seconds)")
     ap.add_argument("--seek", action="append", default=[],
                     help="NAME:start_s:stop_s:TARGET:speed (drive NAME towards TARGET, m/s of sim time)")
     ap.add_argument("--patrol", action="append", default=[],
                     help="NAME:start_s:stop_s:AXIS:lo:hi:speed (move to and fro along x or y)")
-    args = ap.parse_args()
-    layout = LAYOUTS[int(args.layout) if args.layout.isdigit() else args.layout]
-    pos = positions(args.world)
-    missing = [n for n in ROBOTS + PROPS if n not in pos]
+    args = ap.parse_args(argv)
+    layout = load_layout(args.layout)
+    excluded = set(args.exclude)
+    pos = {n: p for n, p in positions(args.world).items() if n not in excluded}
+    missing = [n for n in ROBOTS + PROPS if n not in pos and n not in excluded]
     if missing:
         raise SystemExit(f"no start pose for {missing}")
     owner = {n: layout[cell_of(p)] for n, p in pos.items()}
@@ -107,7 +135,17 @@ def main():
     cfg = {"cells": CELLS, "cell_worker": layout, "initial_owner": owner, "drives": drives,
            "seeks": seeks, "patrols": patrols,
            "start_pos": pos}
-    json.dump(cfg, open(args.out, "w"), indent=1)
+    if args.extra:
+        with open(args.extra) as f:
+            extra = json.load(f)
+        if not isinstance(extra, dict):
+            raise SystemExit(f"{args.extra} must hold a JSON object")
+        clash = sorted(set(extra) & set(cfg))
+        if clash:
+            raise SystemExit(f"{args.extra} may not set {clash}")
+        cfg.update(extra)
+    with open(args.out, "w") as f:
+        json.dump(cfg, f, indent=1)
     by = {}
     for n, w in owner.items():
         by.setdefault(w, []).append(n)

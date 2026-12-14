@@ -90,3 +90,23 @@ class Host(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LeaseHoldTest(unittest.TestCase):
+    def test_hold_lasts_until_a_lease_on_a_new_connection(self) -> None:
+        hold = rt.LeaseHold()
+        self.assertFalse(hold.active(0.0))
+        self.assertTrue(hold.start(30, generation=1, now=100.0))
+        self.assertTrue(hold.active(129.0))
+        self.assertFalse(hold.active(130.5))  # ran out: the lease rules apply again
+        self.assertFalse(hold.on_lease(1))  # a lease on the old connection changes nothing
+        self.assertTrue(hold.active(110.0))
+        self.assertTrue(hold.on_lease(2))  # the restarted coordinator answered
+        self.assertFalse(hold.active(110.0))
+
+    def test_hold_is_bounded_and_ignores_nonsense(self) -> None:
+        hold = rt.LeaseHold()
+        self.assertFalse(hold.start(0, 1, 0.0))
+        self.assertFalse(hold.start(-5, 1, 0.0))
+        hold.start(1e9, 1, 0.0)
+        self.assertFalse(hold.active(rt.MAX_HOLD_S + 1))
