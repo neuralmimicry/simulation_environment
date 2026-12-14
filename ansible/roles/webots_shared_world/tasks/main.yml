@@ -483,7 +483,7 @@
       - item.stat.exists | default(false)
     fail_msg: >-
       {{ item.item }} is missing from {{ simulation_environment_webots_nao_motions_dir }}.
-      The NAO controller needs the Webots R2025a NAO motion files to walk, turn and
+      The NAO controller needs the Webots NAO motion files to walk, turn and
       stand up; without them it can only hold its standing posture.
   loop: "{{ simulation_environment_webots_nao_motion_files.results | default([]) }}"
   loop_control:

@@ -6,7 +6,7 @@
 
 // Sensory contract nao_proto_labels_v1 and motor contract nao_proto_joints_v1.
 //
-// A network generated from the Webots R2025a Nao.proto (aarnn_rust
+// A network generated from the Webots R2027a Nao.proto (aarnn_rust
 // network_nao.json, connectome_labels.label_mode = proto_exact) names each of
 // its sensory and output neurons after a NAO device channel: CameraTop.on.r00c00
 // .. CameraBottom.off.r05c07 (8x6 ON/OFF retina event cells per camera, from
@@ -340,7 +340,7 @@ class NaoLabelFrame {
 
   // One control step. `provided` holds the provider's encoded channel values
   // in [0, 1]; `unreadable[i]` (when given) silences label i this step, for a
-  // device axis that reads NaN (the R2025a gyro has no z axis).
+  // device axis that reads NaN (the Nao gyro has no z axis).
   void observe(const std::vector<float> &provided, const std::vector<bool> *unreadable = nullptr) {
     for (std::size_t i = 0; i < source_index_.size(); ++i) {
       const int source = source_index_[i];

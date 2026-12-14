@@ -762,7 +762,7 @@ std::string resolve_nao_motions_dir(const json &config) {
   const std::string from_config = config.value("nao_motions_dir", std::string{});
   if (!from_config.empty())
     return from_config;
-  // Webots exports WEBOTS_HOME to controllers; the motions ship with R2025a.
+  // Webots exports WEBOTS_HOME to controllers; the motions ship with Webots.
   return env_or("WEBOTS_HOME", "/usr/local/webots") + "/projects/robots/softbank/nao/motions";
 }
 }  // namespace

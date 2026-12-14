@@ -10,7 +10,7 @@
 // v1.1:
 //
 //   - Microphones: the standard C API (the C++ API has no Microphone class in
-//     R2025a). Enabled at period P, a microphone's buffer after a step holds
+//     R2027a). Enabled at period P, a microphone's buffer after a step holds
 //     every sample since its previous delivery (mono, oldest first,
 //     contiguous), or is empty when less than P has passed; the size is in
 //     bytes; default 16 kHz int16. All microphones share one sample clock, so
@@ -22,7 +22,7 @@
 //     step through wb_speaker_stream_samples (gapless, one step of latency),
 //     with wb_speaker_get_stream_queue for flow control. Both are bound as
 //     weak symbols, so the controller still links and runs on stock Webots
-//     R2025a, where the voice is synthesised but not played and the
+//     R2027a, where the voice is synthesised but not played and the
 //     microphones stay silent (the hearing channels then read zero and the
 //     controller says so).
 //   - NM_NAO_STUB_ACOUSTICS=1 feeds the robot's own voice to its microphones

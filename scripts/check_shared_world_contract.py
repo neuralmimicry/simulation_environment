@@ -36,11 +36,11 @@ NAO_SLOTS = (SLOT, NAO_0_SLOT)
 # 32 senses / 16 descending commands, and nao_0's own Nao.proto device labels.
 NAO_CONTRACTS = {SLOT: "v1", NAO_0_SLOT: "labels"}
 LABELS_DIR = ROOT / "webots_world/configs"
-# Webots R2025a Nao.proto (degreeOfFreedom 25): the channel names of every
-# physical sensor and actuator of the simulated NAO (104 devices enumerated in
-# Webots; GPS and the radio emitter/receiver have no NAO V6 counterpart). The
-# gyro's z axis is disabled in the proto (zAxis FALSE); its label exists but
-# reads NaN. Owner rule (11 Dec): a NAO network has a neuron for every one of
+# Webots Nao.proto (degreeOfFreedom 25; R2027a, unchanged since R2025a): the
+# channel names of every physical sensor and actuator of the simulated NAO (104
+# devices enumerated in Webots; GPS and the radio emitter/receiver have no NAO
+# V6 counterpart). The gyro's z axis is disabled in the proto (zAxis FALSE);
+# its label exists but reads NaN. Owner rule (11 Dec): a NAO network has a neuron for every one of
 # them; none is dropped, merged or aligned by position.
 NAO_JOINTS = ["HeadPitch", "HeadYaw"] + [
     f"{side}{joint}" for side in "LR" for joint in (
@@ -63,7 +63,7 @@ NAO_LEDS = {"ChestBoard/Led": "rgb", "Ears/Led/Left": "intensity", "Ears/Led/Rig
 NAO_LED_CHANNELS = [channel for led, kind in NAO_LEDS.items()
                     for channel in ([f"{led}.{c}" for c in "rgb"] if kind == "rgb" else [led])]
 NAO_OUTPUT_DEVICES = NAO_JOINTS + NAO_LED_CHANNELS
-NAO_PROTO = ("https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/"
+NAO_PROTO = ("https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/robots/"
              "softbank/nao/protos/Nao.proto")
 # Both NAOs are NAO+ bodies: the Webots NAO plus four head microphones, two ear
 # loudspeakers, three head and six hand touch pads and the chest button.
@@ -222,7 +222,7 @@ def main() -> int:
     # World: two NAOs with supervisor rights, sharing the play area.
     check(NAOPLUS_EXTERN in world, "world lacks the NaoPlus EXTERNPROTO")
     check(f'EXTERNPROTO "{NAO_PROTO}"' in NAOPLUS_PROTO.read_text(),
-          "NaoPlus.proto must derive from the R2025a Nao EXTERNPROTO")
+          "NaoPlus.proto must derive from the R2027a Nao EXTERNPROTO")
     plus = naoplus_devices()
     check(len(plus["Microphone"]) == 4 and len(plus["Speaker"]) == 2 and len(plus["TouchSensor"]) == 10,
           f"NaoPlus.proto must add 4 microphones, 2 speakers and 10 touch pads: {plus}")

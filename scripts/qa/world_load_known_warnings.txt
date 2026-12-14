@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Warnings scripts/qa/check_worlds_load.py accepts, one per line:
+# <world file name or glob><TAB><regular expression>. Give every entry its
+# reason and remove it once the cause is fixed; the check lists entries that
+# matched nothing.
+#
+# The CI runner renders with Mesa's software rasteriser, which Webots flags on
+# its first start. This is about the machine, not the worlds.
+*	System below the minimal requirements
+#
+# Found before the R2027a conversion, which changes no mass. The shared world
+# holds the 1.2 kg hexapod and the zebrafish jaw solid of 1e-05 kg, a ratio
+# Webots flags as a source of physics instability. The owner decides whether
+# the fish's smallest parts get more mass.
+shared_fleet_neuroworld.wbt	The mass ratio between the heaviest solid .* and the lightest solid .* is huge
+shared_fleet_neuroworld.wbt	: heaviest solid$
+shared_fleet_neuroworld.wbt	: lightest solid$

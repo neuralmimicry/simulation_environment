@@ -11,6 +11,12 @@ distinct brain ID via controllerArgs (NM_BRAINS=<brain_id>).
 from __future__ import annotations
 
 from sim_content import webots_habitats
+from webots_content_upgrade import (
+    UPSTREAM_ASSETS,
+    WORLD_HEADER,
+    background_luminosity,
+    light_intensity,
+)
 
 import argparse
 import math
@@ -19,10 +25,7 @@ from pathlib import Path
 from typing import List, Tuple
 
 
-NAO_EXTERNPROTO = (
-    "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/robots/"
-    "softbank/nao/protos/Nao.proto"
-)
+NAO_EXTERNPROTO = f"{UPSTREAM_ASSETS}/projects/robots/softbank/nao/protos/Nao.proto"
 
 DROS_SENSORS_REGEX = r"^dros_s_[0-9]{2}_.*$"
 DROS_ACTUATORS_REGEX = r"^dros_o_[0-9]{3}_.*$"
@@ -401,7 +404,7 @@ def floor_patch_box(
         rx, ry, rz, angle = rotation
         rotation_line = f"\n  rotation {rx:.6f} {ry:.6f} {rz:.6f} {angle:.5f}"
     cr, cg, cb = color
-    return f"""Transform {{
+    return f"""Pose {{
   translation {x:.4f} {z:.4f} {center_height:.4f}{rotation_line}
   children [
     Shape {{
@@ -440,7 +443,7 @@ def point_light_node(
     return f"""PointLight {{
   location {x:.4f} {z:.4f} {height:.4f}
   color {cr:.2f} {cg:.2f} {cb:.2f}
-  intensity {intensity:.2f}
+  intensity {light_intensity(intensity)}
   attenuation 0 0 {attenuation:.4f}
   radius {radius:.2f}
   castShadows FALSE
@@ -1850,7 +1853,7 @@ DEF {def_name} Solid {{
         size {length:.4f} {thickness:.4f} {thickness:.4f}
       }}
     }}
-    Transform {{
+    Pose {{
       translation {grip_offset:.4f} 0 0
       children [
         Shape {{
@@ -1864,7 +1867,7 @@ DEF {def_name} Solid {{
         }}
       ]
     }}
-    Transform {{
+    Pose {{
       translation {tip_offset:.4f} 0 0
       children [
         Shape {{
@@ -1923,7 +1926,7 @@ def build_demo_zone_furniture(
 
         if robot_kind == "celegans":
             blocks.append(
-                f"""Transform {{
+                f"""Pose {{
   translation {x:.4f} {z:.4f} 0.004
   children [
     Shape {{
@@ -1958,7 +1961,7 @@ Solid {{
     size 0.62 0.40 0.12
   }}
 }}
-Transform {{
+Pose {{
   translation {service_x:.4f} {service_z:.4f} 0.126
   children [
     Shape {{
@@ -1974,7 +1977,7 @@ Transform {{
     }}
   ]
 }}
-Transform {{
+Pose {{
   translation {accent_x:.4f} {accent_z:.4f} 0.010
   children [
     Shape {{
@@ -2079,7 +2082,7 @@ Transform {{
   boundingObject Box {{ size {t_wall_t:.3f} {td:.3f} {t_wall_h:.3f} }}
 }}""")
             # water surface (visual plane, no bounding object)
-            blocks.append(f"""Transform {{
+            blocks.append(f"""Pose {{
   translation {tank_cx:.4f} {tank_cz:.4f} {water_z:.4f}
   children [
     Shape {{
@@ -2101,7 +2104,7 @@ Transform {{
                 0.90,
             )
             blocks.append(
-                f"""Transform {{
+                f"""Pose {{
   translation {x:.4f} {z:.4f} 0.004
   children [
     Shape {{
@@ -2137,7 +2140,7 @@ Solid {{
     height 0.42
   }}
 }}
-Transform {{
+Pose {{
   translation {service_x:.4f} {service_z:.4f} 0.442
   children [
     Shape {{
@@ -2149,7 +2152,7 @@ Transform {{
         radius 0.060
       }}
     }}
-    Transform {{
+    Pose {{
       translation 0.090 0.035 0.015
       children [
         Shape {{
@@ -2163,7 +2166,7 @@ Transform {{
         }}
       ]
     }}
-    Transform {{
+    Pose {{
       translation -0.075 -0.030 0.018
       children [
         Shape {{
@@ -2199,7 +2202,7 @@ Solid {{
     height 0.62
   }}
 }}
-Transform {{
+Pose {{
   translation {perch_x:.4f} {perch_z:.4f} 0.635
   children [
     Shape {{
@@ -2222,7 +2225,7 @@ Transform {{
                 1.10,
             )
             blocks.append(
-                f"""Transform {{
+                f"""Pose {{
   translation {x:.4f} {z:.4f} 0.005
   children [
     Shape {{
@@ -2381,7 +2384,7 @@ Solid {{
     size {floor_size:.2f} {floor_size:.2f} 0.2000
   }}
 }}
-Transform {{
+Pose {{
   translation {center_x:.4f} {center_z:.4f} 0.011
   children [
     Shape {{
@@ -2395,7 +2398,7 @@ Transform {{
     }}
   ]
 }}
-Transform {{
+Pose {{
   translation {center_x:.4f} {center_z:.4f} 0.013
   children [
     Shape {{
@@ -2425,7 +2428,7 @@ Solid {{
 PointLight {{
   location {center_x + max(1.4, scene_radius * 0.55):.4f} {center_z + max(1.2, scene_radius * 0.42):.4f} {light_height:.2f}
   color 1.00 0.93 0.82
-  intensity 11.0
+  intensity {light_intensity(11.0)}
   attenuation 0 0 1.80
   radius {max(7.0, scene_radius * 2.8):.2f}
   castShadows FALSE
@@ -2433,7 +2436,7 @@ PointLight {{
 PointLight {{
   location {center_x - max(1.4, scene_radius * 0.55):.4f} {center_z - max(1.2, scene_radius * 0.42):.4f} {light_height - 0.18:.2f}
   color 0.82 0.91 1.00
-  intensity 9.0
+  intensity {light_intensity(9.0)}
   attenuation 0 0 2.10
   radius {max(6.5, scene_radius * 2.5):.2f}
   castShadows FALSE
@@ -2504,9 +2507,9 @@ def main() -> None:
         raise SystemExit("At least one robot brain must be provided.")
 
     extern_lines = [
-        'EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/backgrounds/protos/TexturedBackground.proto"',
-        'EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/backgrounds/protos/TexturedBackgroundLight.proto"',
-        'EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2025a/projects/objects/floors/protos/RectangleArena.proto"',
+        f'EXTERNPROTO "{UPSTREAM_ASSETS}/projects/objects/backgrounds/protos/TexturedBackground.proto"',
+        f'EXTERNPROTO "{UPSTREAM_ASSETS}/projects/objects/backgrounds/protos/TexturedBackgroundLight.proto"',
+        f'EXTERNPROTO "{UPSTREAM_ASSETS}/projects/objects/floors/protos/RectangleArena.proto"',
     ]
 
     entries: List[tuple[str, str, str, float, str]] = []
@@ -2592,7 +2595,7 @@ def main() -> None:
     local_stimuli_nodes = build_robot_stimuli(entries, positions, arena_half_size)
     interaction_stick_nodes = ""
 
-    world = f"""#VRML_SIM R2025a utf8
+    world = f"""{WORLD_HEADER}
 
 {os.linesep.join(extern_lines)}
 
@@ -2625,13 +2628,13 @@ TexturedBackground {{
 }}
 TexturedBackgroundLight {{
   texture "noon_cloudy_countryside"
-  luminosity 0.62
+  luminosity {background_luminosity("noon_cloudy_countryside", 0.62)}
 }}
 # Soft directional key light — no visible glare orb, casts crisp shadows.
 DirectionalLight {{
   color 1.0 0.96 0.88
   direction -0.38 -0.28 -0.88
-  intensity 1.05
+  intensity {light_intensity(1.05)}
   castShadows TRUE
 }}
 

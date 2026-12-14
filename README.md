@@ -308,8 +308,12 @@ previous snapshot is kept as `shared_fleet_neuroworld.wbt.pre-<revision>`
 `.github/workflows/ci.yml` runs on every pull request and on pushes to `main`:
 
 - the controller and supervisor logic tests;
-- a build of both Webots controllers against Webots R2025a with the public
+- a build of both Webots controllers against Webots R2027a with the public
   AARNN headers;
+- a headless load of every world in Webots R2027a, which fails on any warning
+  not listed in `scripts/qa/world_load_known_warnings.txt`;
+- a check that every world, project file and PROTO is R2027a content
+  (`scripts/webots_content_upgrade.py --check`);
 - the shared-world contract check;
 - the habitat generator check;
 - Python compilation;

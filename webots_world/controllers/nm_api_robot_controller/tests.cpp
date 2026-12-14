@@ -404,7 +404,8 @@ void test_nao_senses() {
 
 void test_nao_fall_recovery() {
   using namespace nm_webots;
-  // Up vectors derived from Webots R2025a accelerometer readings, (ax,-ay,-az).
+  // Up vectors derived from Webots R2025a accelerometer readings, (ax,-ay,-az);
+  // the Nao model is unchanged in R2027a.
   const std::array<double, 3> upright{-0.001, 0.0, 9.625};
   const std::array<double, 3> face_down{-9.882, 0.0, -0.613};
   const std::array<double, 3> face_up{9.906, 0.0, -0.215};
