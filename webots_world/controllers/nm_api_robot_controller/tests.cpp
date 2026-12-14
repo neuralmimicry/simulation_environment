@@ -5,6 +5,9 @@
 #include "camera_sampling.hpp"
 #include "coalesced_frame_metrics.hpp"
 #include "exploration_gate.hpp"
+#include "fly_label_contract.hpp"
+#include "fly_muscles.hpp"
+#include "fly_wings.hpp"
 #include "inference_retry_policy.hpp"
 #include "nao_audio_path.hpp"
 #include "nao_effectors.hpp"
@@ -1059,6 +1062,388 @@ void test_camera_sampling() {
   assert(parse_camera_period_ms("99999") == 0);
 }
 
+// ---------------------------------------------------------------------------------------
+// DrosophilaMelanogaster muscle layer (M2): tables, label contract, muscles, wings.
+namespace flyt = nm_webots::fly;
+
+namespace {
+
+int g_fly_checks = 0;
+#define FLY_CHECK(cond) \
+  do {                  \
+    assert(cond);       \
+    ++g_fly_checks;     \
+  } while (0)
+
+std::vector<std::vector<std::string>> read_csv(const std::string &path) {
+  std::ifstream in(path);
+  std::vector<std::vector<std::string>> rows;
+  std::string line;
+  while (std::getline(in, line)) {
+    std::vector<std::string> row(1);
+    bool quoted = false;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+      const char c = line[i];
+      if (c == '"') {
+        if (quoted && i + 1 < line.size() && line[i + 1] == '"') {
+          row.back().push_back('"');
+          ++i;
+        } else {
+          quoted = !quoted;
+        }
+      } else if (c == ',' && !quoted) {
+        row.emplace_back();
+      } else if (c != '\r') {
+        row.back().push_back(c);
+      }
+    }
+    rows.push_back(row);
+  }
+  return rows;
+}
+
+int find_mn_row(const char *idx) {
+  for (int r = 0; r < flyt::kMnCsvRows; ++r)
+    if (std::string(flyt::kMnCsv[r].idx) == idx)
+      return r;
+  return -1;
+}
+
+std::vector<std::string> mn_labels(std::initializer_list<const char *> idxs) {
+  std::vector<std::string> out;
+  for (const char *idx : idxs) {
+    const int r = find_mn_row(idx);
+    assert(r >= 0);
+    out.push_back(flyt::kMnCsv[r].actuator);
+  }
+  return out;
+}
+
+std::vector<double> neutral_q() {
+  std::vector<double> q(flyt::kDofCount);
+  for (int i = 0; i < flyt::kDofCount; ++i)
+    q[static_cast<std::size_t>(i)] = flyt::kDofs[i].neutral_rad;
+  return q;
+}
+
+std::size_t dof(const std::string &motor) {
+  const int i = flyt::dof_index(motor);
+  assert(i >= 0);
+  return static_cast<std::size_t>(i);
+}
+
+// Runs `steps` basic steps of 8 ms at the neutral pose (no motion) and returns the torques.
+std::vector<double> leg_torque(flyt::FlyLegMuscles &legs, const std::vector<double> &excite,
+                               int steps) {
+  const std::vector<double> q = neutral_q(), qdot(flyt::kDofCount, 0.0);
+  std::vector<double> tau(flyt::kDofCount, 0.0);
+  for (int s = 0; s < steps; ++s) {
+    std::fill(tau.begin(), tau.end(), 0.0);
+    legs.step(excite, q.data(), qdot.data(), 8.0, tau.data());
+  }
+  return tau;
+}
+
+std::vector<double> leg_torque(const flyt::FlyMotorMap &map, const std::vector<double> &excite,
+                               int steps) {
+  flyt::FlyLegMuscles legs(map);
+  return leg_torque(legs, excite, steps);
+}
+
+void test_fly_tables_match_sources() {
+  // the compiled MN table is the CSV, row for row
+  const auto csv = read_csv("fly_data/mn_joint_map.csv");
+  FLY_CHECK(csv.size() == static_cast<std::size_t>(flyt::kMnCsvRows) + 1);
+  const auto &head = csv[0];
+  auto col = [&](const char *name) {
+    const auto it = std::find(head.begin(), head.end(), name);
+    assert(it != head.end());
+    return static_cast<std::size_t>(it - head.begin());
+  };
+  for (int r = 0; r < flyt::kMnCsvRows; ++r) {
+    const auto &row = csv[static_cast<std::size_t>(r) + 1];
+    const auto &mn = flyt::kMnCsv[r];
+    FLY_CHECK(row[col("idx")] == mn.idx);
+    FLY_CHECK(row[col("actuator")] == mn.actuator);
+    FLY_CHECK(row[col("cell_type_banc")] == mn.cell_type_banc);
+    FLY_CHECK(row[col("side")] == mn.side);
+    FLY_CHECK(row[col("body_part_effector")] == mn.body_part_effector);
+    FLY_CHECK(row[col("peripheral_target")] == mn.peripheral_target);
+    FLY_CHECK(row[col("command_direction")] == mn.command_direction);
+  }
+  // the compiled body tables are body_spec.json (generator output)
+  std::ifstream in("../../protos/meshes/drosophila_melanogaster/body_spec.json");
+  FLY_CHECK(in.good());
+  const auto spec = nlohmann::json::parse(in);
+  FLY_CHECK(near(spec["scale"].get<double>(), flyt::kBodyScale));
+  FLY_CHECK(flyt::kJointZeroIsNeutral ==
+            (spec["joint_zero"].get<std::string>().rfind("neutral", 0) == 0));
+  std::vector<nlohmann::json> dofs;  // motor DOFs (the passive tarsal joints have no motor)
+  for (const auto &d : spec["dofs"])
+    if (!d["motor"].is_null())
+      dofs.push_back(d);
+  FLY_CHECK(dofs.size() == static_cast<std::size_t>(flyt::kDofCount));
+  for (int i = 0; i < flyt::kDofCount; ++i) {
+    const auto &d = dofs[static_cast<std::size_t>(i)];
+    FLY_CHECK(d["motor"].get<std::string>() == flyt::kDofs[i].motor);
+    FLY_CHECK(near(d["neutral_rad"].get<double>(), flyt::kDofs[i].neutral_rad, 1e-9));
+    FLY_CHECK(near(d["min_rad"].get<double>(), flyt::kDofs[i].min_rad, 1e-9));
+    FLY_CHECK(near(d["max_rad"].get<double>(), flyt::kDofs[i].max_rad, 1e-9));
+    FLY_CHECK(d["kinematic"].get<bool>() == flyt::kDofs[i].kinematic);
+    FLY_CHECK(near(flyt::joint_zero(i), flyt::kDofs[i].neutral_rad));
+  }
+  const auto &items = spec["muscles"]["items"];
+  FLY_CHECK(items.size() == static_cast<std::size_t>(flyt::kMuscleCount));
+  for (int m = 0; m < flyt::kMuscleCount; ++m) {
+    const auto &it = items[static_cast<std::size_t>(m)];
+    FLY_CHECK(it["name"].get<std::string>() == flyt::kMuscles[m].name);
+    FLY_CHECK(near(it["peak_force_uN"].get<double>(), flyt::kMuscles[m].peak_force_uN, 1e-9));
+  }
+  // every leg-muscle map entry names muscles that exist
+  for (const auto &entry : flyt::kLegMuscleMap)
+    for (const char *muscle : entry.muscles)
+      FLY_CHECK(!muscle || flyt::muscle_index(muscle) >= 0);
+}
+
+void test_fly_label_contract() {
+  // every CSV MN resolves by its BANC root id, whatever else the label says
+  for (int r = 0; r < flyt::kMnCsvRows; ++r) {
+    const auto spec = flyt::resolve_label(flyt::kMnCsv[r].actuator);
+    FLY_CHECK(spec.csv_row == r);
+    FLY_CHECK(spec.root_id.size() == 18);
+    const std::string effector = flyt::kMnCsv[r].body_part_effector;
+    FLY_CHECK((effector == "wing") == (spec.effector == flyt::Effector::wing));
+    FLY_CHECK((effector.find("_leg") != std::string::npos) ==
+              (spec.effector == flyt::Effector::leg_muscle));
+    // a renamed label with the same root id still finds the same row (never by index)
+    const auto renamed = flyt::resolve_label("x_" + spec.root_id + "_renamed");
+    FLY_CHECK(renamed.csv_row == r);
+  }
+  // descending neurons and unknown ids drive no muscle (D1)
+  FLY_CHECK(flyt::resolve_label("dros_o_099_720575940000000000_DNp01").effector ==
+            flyt::Effector::none);
+  FLY_CHECK(flyt::resolve_label("dros_o_007_motor").effector == flyt::Effector::none);
+  // flight and proboscis classes resolve by type token when no CSV row has the root id
+  // (labels MN:<type>:<side>:<root>; wired, silent until M1c/M4)
+  const auto b2 = flyt::resolve_label("MN:b2:R:720575940000000004");
+  FLY_CHECK(b2.effector == flyt::Effector::wing && b2.side == "right" &&
+            b2.flight_class == flyt::flight_class_index("b2"));
+  const auto mn9 = flyt::resolve_label("MN:MN9:L:720575940000000002");
+  FLY_CHECK(mn9.effector == flyt::Effector::proboscis);
+  FLY_CHECK(std::string(flyt::kProboscisMuscles[static_cast<std::size_t>(mn9.proboscis_class)]
+                            .joint) == "rostrum");
+  const auto mn7 = flyt::resolve_label("MN:MN7:L:720575940000000003");
+  FLY_CHECK(mn7.flags.find("PROBOSCIS_SOURCE_CONFLICT") != std::string::npos);
+  FLY_CHECK(!flyt::kProboscisMuscles[static_cast<std::size_t>(flyt::proboscis_class_of("MN12V"))]
+                 .in_banc);
+
+  // the map counts effectors in output order
+  std::vector<std::string> labels;
+  for (int r = 0; r < flyt::kMnCsvRows; ++r)
+    labels.push_back(flyt::kMnCsv[r].actuator);
+  labels.push_back("dros_o_099_720575940000000000_DNp01");
+  const auto map = flyt::FlyMotorMap::from_labels(labels);
+  FLY_CHECK(map.outputs.size() == labels.size());
+  FLY_CHECK(map.leg == 16 && map.wing == 5 && map.none == 1);
+
+  // io_alignment output channels give the labels in channel order
+  const auto doc = nlohmann::json::parse(
+      R"({"output_channels":[{"channel_index":1,"actuator_name":"b"},)"
+      R"({"channel_index":0,"actuator_name":"a"}]})");
+  const auto parsed = flyt::parse_fly_output_labels(doc);
+  FLY_CHECK(parsed.size() == 2 && parsed[0] == "a" && parsed[1] == "b");
+
+  // spikes -> excitation: leaky trace, capped, decays to zero with no spikes
+  flyt::FlySpikeDrive drive(2);
+  std::vector<double> e;
+  drive.excitation(0.0, e);
+  FLY_CHECK(e.size() == 2 && e[0] == 0.0 && e[1] == 0.0);
+  for (int k = 0; k < 10; ++k)
+    drive.spike(0, 1.0 * k);
+  drive.excitation(10.0, e);
+  FLY_CHECK(e[0] > 0.98 && e[0] <= 1.0 && e[1] == 0.0);
+  drive.excitation(10.0 + 5.0 * 600.0, e);
+  FLY_CHECK(e[0] < 0.01);
+}
+
+void test_fly_body_selection() {
+  using flyt::bio_body_selected;
+  FLY_CHECK(bio_body_selected("", true, "DrosophilaMelanogaster"));
+  FLY_CHECK(!bio_body_selected("legacy", true, "DrosophilaMelanogaster"));
+  FLY_CHECK(!bio_body_selected("", false, "DrosophilaMelanogaster"));
+  FLY_CHECK(bio_body_selected("bio", true, "DrosophilaTest"));
+  // legacy fly PROTOs keep FlyEffectors
+  for (const char *legacy : {"Drosophila", "BancDrosophila", "FruitFly", ""})
+    FLY_CHECK(!bio_body_selected("", false, legacy) && !bio_body_selected("", true, legacy));
+  FLY_CHECK(!flyt::aero_switch_on("0") && !flyt::aero_switch_on("off") &&
+            !flyt::aero_switch_on("false"));
+  FLY_CHECK(flyt::aero_switch_on("") && flyt::aero_switch_on("1"));
+}
+
+void test_fly_activation_and_hill() {
+  // first-order activation with the real time constants stretched by sqrt(8) (D3)
+  const double stretch = std::sqrt(8.0);
+  FLY_CHECK(near(flyt::time_stretch(), stretch, 1e-12));
+  for (const auto kin : {flyt::MnKinetics::fast, flyt::MnKinetics::slow}) {
+    const auto k = flyt::activation_kinetics(kin);
+    const int n = 1000;
+    double a = 0.0, b = 1.0;
+    for (int i = 0; i < n; ++i) {
+      a = flyt::activation_step(a, 1.0, k.tau_act_ms * stretch / n, k);
+      b = flyt::activation_step(b, 0.0, k.tau_deact_ms * stretch / n, k);
+    }
+    FLY_CHECK(near(a, 1.0 - std::exp(-1.0), 1e-9));
+    FLY_CHECK(near(b, std::exp(-1.0), 1e-9));
+  }
+  FLY_CHECK(near(flyt::activation_kinetics(flyt::MnKinetics::fast).tau_act_ms,
+                 8.5 / std::log(2.0), 1e-9));
+  // Hill curves: peak at the optimal length, zero force at the ends, isometric FV = 1
+  FLY_CHECK(near(flyt::force_length(1.0, 0.0, 2.0), 1.0));
+  FLY_CHECK(flyt::force_length(0.0, 0.0, 2.0) <= 1e-12);
+  FLY_CHECK(flyt::force_length(2.0, 0.0, 2.0) <= 1e-12);
+  FLY_CHECK(near(flyt::force_velocity(0.0, 1.4), 1.0));
+  FLY_CHECK(flyt::force_velocity(-0.5, 1.4) < 1.0 && flyt::force_velocity(0.5, 1.4) > 1.0);
+}
+
+void test_fly_leg_muscles() {
+  // passive: no excitation, no torque on any joint (D15: no controller tone)
+  {
+    const auto map = flyt::FlyMotorMap::from_labels(mn_labels({"012", "037", "042", "040"}));
+    const auto tau = leg_torque(map, std::vector<double>(4, 0.0), 50);
+    FLY_CHECK(std::all_of(tau.begin(), tau.end(), [](double v) { return v == 0.0; }));
+  }
+  // FETi extends the FTi joint (the fti angle falls: r < 0 in the musculoskeletal model)
+  // and acts on no other joint
+  {
+    const auto map = flyt::FlyMotorMap::from_labels(mn_labels({"012"}));
+    const auto tau = leg_torque(map, {1.0}, 100);
+    FLY_CHECK(tau[dof("rf_fti")] < 0.0);
+    for (std::size_t i = 0; i < tau.size(); ++i)
+      if (i != dof("rf_fti"))
+        FLY_CHECK(tau[i] == 0.0);
+  }
+  // decay after the excitation stops: torque falls with the deactivation constant
+  {
+    const auto map = flyt::FlyMotorMap::from_labels(mn_labels({"012"}));
+    flyt::FlyLegMuscles legs(map);
+    const auto on = leg_torque(legs, {1.0}, 100);
+    const auto off1 = leg_torque(legs, {0.0}, 10);
+    const auto off2 = leg_torque(legs, {0.0}, 200);
+    FLY_CHECK(std::fabs(off1[dof("rf_fti")]) < std::fabs(on[dof("rf_fti")]));
+    FLY_CHECK(std::fabs(off2[dof("rf_fti")]) < 1e-3 * std::fabs(on[dof("rf_fti")]));
+  }
+  // agonist/antagonist on the right ThC: torques add, and they oppose on thc_yaw
+  {
+    const auto map = flyt::FlyMotorMap::from_labels(mn_labels({"037", "042"}));
+    const auto a = leg_torque(map, {1.0, 0.0}, 100);
+    const auto b = leg_torque(map, {0.0, 1.0}, 100);
+    const auto ab = leg_torque(map, {1.0, 1.0}, 100);
+    for (std::size_t k = 0; k < ab.size(); ++k)
+      FLY_CHECK(near(ab[k], a[k] + b[k], 1e-15 + 1e-9 * std::fabs(ab[k])));
+    FLY_CHECK(a[dof("rf_thc_yaw")] * b[dof("rf_thc_yaw")] < 0.0);
+  }
+  // left/right mirror: the same MN class on lf and rf gives mirrored joint torques
+  {
+    const auto map = flyt::FlyMotorMap::from_labels(mn_labels({"040", "030"}));
+    const auto left = leg_torque(map, {1.0, 0.0}, 100);
+    const auto right = leg_torque(map, {0.0, 1.0}, 100);
+    for (const char *j : {"_ctr_pitch", "_ctr_roll"}) {
+      const double l = left[dof(std::string("lf") + j)];
+      const double r = right[dof(std::string("rf") + j)];
+      FLY_CHECK(l != 0.0);
+      FLY_CHECK(near(r, flyt::mirror_sign(std::string("rf") + j) * l, 1e-9 * std::fabs(l)));
+    }
+  }
+  // every right-leg DOF axis is the axial mirror of its left partner times mirror_sign
+  int mirrored = 0;
+  for (int i = 0; i < flyt::kDofCount; ++i) {
+    const std::string m = flyt::kDofs[i].motor;
+    if (m.size() < 4 || m[0] != 'r' || m[2] != '_' || m.rfind("rw_", 0) == 0)
+      continue;
+    const int l = flyt::dof_index("l" + m.substr(1));
+    FLY_CHECK(l >= 0);
+    const double sgn = flyt::mirror_sign(m);
+    FLY_CHECK(sgn == 1.0 || sgn == -1.0);
+    const auto &al = flyt::kDofs[l].axis;
+    const auto &ar = flyt::kDofs[i].axis;
+    FLY_CHECK(near(ar[0], -sgn * al[0], 1e-6) && near(ar[1], sgn * al[1], 1e-6) &&
+              near(ar[2], -sgn * al[2], 1e-6));
+    ++mirrored;
+  }
+  FLY_CHECK(mirrored == 21);  // 3 legs x (3 ThC + 2 CTr + FTi + TiTa)
+}
+
+void test_fly_wings() {
+  // every flight MN class of the brief is in the table (wired, silent until M4)
+  for (const char *c : {"DLM", "DVM", "b1", "b2", "b3", "i1", "i2", "iii1", "iii3", "iii4", "hg1",
+                        "hg2", "hg3", "hg4", "ps1", "ps2", "tp1", "tp2"})
+    FLY_CHECK(flyt::flight_class_index(c) >= 0);
+  const double weight = flyt::kBodyMassRealG * 1e-3 * std::pow(flyt::kBodyScale, 3) * 9.81;
+  const double span_m = flyt::kWingLengthRealMm * flyt::kBodyScale * 1e-3;
+  const flyt::HoverKinematics hover;
+  struct Total {
+    flyt::Vec3 force{0, 0, 0}, moment{0, 0, 0};
+  };
+  auto total = [&](const flyt::FlyWingMuscles &wm) {
+    Total out;
+    const double s = flyt::kBodyScale * 1e-3;
+    const flyt::Vec3 com{flyt::kComRealMm[0] * s, flyt::kComRealMm[1] * s,
+                         flyt::kComRealMm[2] * s};
+    for (int r = 0; r < 2; ++r) {
+      const auto f = flyt::wing_force(wm.envelope(r == 1), r == 1, hover);
+      const double *h = r ? flyt::kWingHingeRightRealMm : flyt::kWingHingeLeftRealMm;
+      const flyt::Vec3 hinge{h[0] * s, h[1] * s, h[2] * s};
+      out.force = flyt::v_add(out.force, f.force);
+      out.moment = flyt::v_add(
+          out.moment, flyt::v_add(f.moment, flyt::v_cross(flyt::v_sub(hinge, com), f.force)));
+    }
+    return out;
+  };
+  auto hover_muscles = [&]() {
+    flyt::FlyWingMuscles wm(flyt::FlyMotorMap{}, hover);
+    for (std::size_t c = 0; c < flyt::kFlightMuscles.size(); ++c)
+      for (bool right : {false, true})
+        wm.set_activation(right, static_cast<int>(c), flyt::kFlightMuscles[c].hover_activation);
+    wm.set_power(hover.power_excitation);
+    return wm;
+  };
+  // power off: no beat, no force
+  {
+    const flyt::FlyWingMuscles wm(flyt::FlyMotorMap{}, hover);
+    FLY_CHECK(!wm.envelope(false).powered && flyt::v_norm(total(wm).force) == 0.0);
+  }
+  // hover kinematics (Fry et al. 2005) with Sane & Dickinson 2002 coefficients: lift within
+  // 0.9-1.3 body weights in the world frame (stroke plane tilted 45 deg), pitch trimmed
+  const auto h = total(hover_muscles());
+  const double tilt = flyt::deg(hover.stroke_plane_deg);
+  const double lift = h.force[0] * std::sin(tilt) + h.force[2] * std::cos(tilt);
+  FLY_CHECK(lift / weight > 0.9 && lift / weight < 1.3);
+  FLY_CHECK(std::fabs(h.moment[1]) / (weight * span_m) < 0.01);
+  FLY_CHECK(std::fabs(h.force[1]) / weight < 1e-6);  // symmetric: no side force
+  // right b2 at full activation: the larger right stroke rolls and yaws the fly left
+  auto steer = hover_muscles();
+  steer.set_activation(true, flyt::flight_class_index("b2"), 1.0);
+  const auto s = total(steer);
+  FLY_CHECK(s.moment[0] - h.moment[0] < 0.0);  // roll left
+  FLY_CHECK(s.moment[2] - h.moment[2] > 0.0);  // yaw left
+  // left b2 mirrors it (to 1 %: the centre of mass is 0.5 um off the midline)
+  auto steer_l = hover_muscles();
+  steer_l.set_activation(false, flyt::flight_class_index("b2"), 1.0);
+  const auto sl = total(steer_l);
+  FLY_CHECK(near(sl.moment[0] - h.moment[0], -(s.moment[0] - h.moment[0]),
+                 1e-2 * std::fabs(s.moment[0] - h.moment[0])));
+  FLY_CHECK(near(sl.moment[2] - h.moment[2], -(s.moment[2] - h.moment[2]),
+                 1e-2 * std::fabs(s.moment[2] - h.moment[2])));
+  // silent network: the flight motor never starts (no controller-side flight)
+  flyt::FlyWingMuscles silent(flyt::FlyMotorMap{}, hover);
+  for (int k = 0; k < 500; ++k)
+    silent.step({}, 8.0);
+  FLY_CHECK(!silent.flying() && !silent.envelope(true).powered);
+}
+
+}  // namespace
+
+
 int main() {
   using nm_webots::InjectionResult;
 
@@ -1167,5 +1552,12 @@ int main() {
   test_nao_voice();
   test_nao_audio_path();
   test_camera_sampling();
+  test_fly_tables_match_sources();
+  test_fly_label_contract();
+  test_fly_body_selection();
+  test_fly_activation_and_hill();
+  test_fly_leg_muscles();
+  test_fly_wings();
+  std::cout << "fly muscle layer: " << g_fly_checks << " checks passed" << std::endl;
   std::cout << "nm_api_robot_controller tests passed" << std::endl;
 }
