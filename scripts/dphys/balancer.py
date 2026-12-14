@@ -23,7 +23,11 @@ worker that holds nothing measures nothing, so its correction relaxes back
 toward 1 with a half-life of ``idle_relax_s``; a stale penalty cannot keep a
 host empty for good. Its load is wall seconds per sim second::
 
-    load = (base_ms + world_host_ms + sum(cost_ms)) / (basic_ms * speed)
+    load = (base_ms + world_host_ms + extra_ms + sum(cost_ms)) / (basic_ms * speed)
+
+``extra_ms`` is the cost of the replicas the worker holds: a replica parked
+in its garage still runs physics. Left out, a worker carrying parked copies
+measured as slow as the correction floor (sm01 in the 14 December soak).
 
 The world runs at the pace of its most loaded worker, about 1 / max(load),
 so the balancer minimises the maximum load:
@@ -66,11 +70,15 @@ class HostPolicy:
 
     enabled: False keeps every island off the host (sm01, Gail's host, by
     default). max_share: the largest fraction of the world's physics cost the
-    host may carry, over all its workers.
+    host may carry, over all its workers. dead_s: the silence after which
+    the host's workers are declared dead (None: the coordinator's
+    --dead-s); a shared host whose other jobs stall it for seconds (sm01
+    when a Gail job starts) can get a longer one.
     """
 
     enabled: bool = True
     max_share: float = 1.0
+    dead_s: float | None = None
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object] | None) -> "HostPolicy":
@@ -78,7 +86,11 @@ class HostPolicy:
         share = float(raw.get("max_share", 1.0))  # type: ignore[arg-type]
         if not 0.0 <= share <= 1.0:
             raise ValueError(f"max_share must be within 0..1, not {share}")
-        return cls(enabled=bool(raw.get("enabled", True)), max_share=share)
+        dead = raw.get("dead_s")
+        dead_s = None if dead is None else float(dead)  # type: ignore[arg-type]
+        if dead_s is not None and dead_s <= 0.5:
+            raise ValueError(f"dead_s must be above the 0.5 s lease margin, not {dead_s}")
+        return cls(enabled=bool(raw.get("enabled", True)), max_share=share, dead_s=dead_s)
 
 
 @dataclass
@@ -94,6 +106,9 @@ class WorkerState:
     basic_ms: int = REFERENCE_STEP_MS
     world_host: bool = False
     alive: bool = True
+    # Reference ms per step of bodies the worker steps without owning them:
+    # replicas parked in its garage still run physics (14 December soak).
+    extra_ms: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -212,7 +227,7 @@ class Balancer:
         return w.mem_mb <= 0 or w.mem_mb >= self.cfg.min_mem_mb
 
     def overhead_ms(self, w: WorkerState) -> float:
-        return self.cfg.base_ms + (self.cfg.world_host_ms if w.world_host else 0.0)
+        return self.cfg.base_ms + (self.cfg.world_host_ms if w.world_host else 0.0) + max(w.extra_ms, 0.0)
 
     def load_of(self, w: WorkerState, cost_ms: float) -> float:
         """Wall seconds per sim second for a worker carrying ``cost_ms`` of bodies."""

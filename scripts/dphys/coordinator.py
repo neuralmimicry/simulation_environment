@@ -249,6 +249,9 @@ class Coordinator:
         # Second copies being removed (a "drop" release sent, no answer yet):
         # entity -> {worker id: the link it was sent on}.
         self.dropping: dict[str, dict[str, Worker]] = {}
+        # Duplicates seen in reports: (worker, entity) -> since, last logged.
+        self.dup_since: dict[tuple[str, str], float] = {}
+        self.dup_logged: dict[tuple[str, str], float] = {}
         self.unhosted_logged: set[str] = set()
         self.group_logged: dict[str, float] = {}
         self.loop_tick = time.monotonic()
@@ -374,8 +377,24 @@ class Coordinator:
         # A worker is offered islands once it has reported (it has loaded its
         # world and applied its start-up ownership).
         return {w.wid: WorkerState(w.wid, w.host, w.arch, w.cores, w.mem_mb, w.step_rate,
-                                   w.basic_ms, w.world_host, w.alive and w.reported and not w.drained)
+                                   w.basic_ms, w.world_host, w.alive and w.reported and not w.drained,
+                                   extra_ms=self.replica_ms(w.wid))
                 for w in self.workers.values()}
+
+    def replica_ms(self, wid: str) -> float:
+        """Reference cost of the replicas a worker holds. A parked replica
+        still runs physics in the worker's garage; in the 14 December soak
+        each parked fly cost about as much as a live one, and leaving them
+        out drove sm01's slower readings into its correction.
+
+        A replica pre-built for a move planned onto this worker, or for a
+        handoff on its way here, is left out: it becomes the live body, so
+        the planner counts it once, as the island's cost."""
+        held = self.replicas.get(wid) or set()
+        incoming = {n for n, m in self.migrating.items() if m["dst"] == wid}
+        incoming |= {n for n, t in self.unit_targets.items() if t[0] == wid}
+        return round(self.args.replica_cost * sum(self.entity_cost(n) for n in held
+                                                  if self.owner.get(n) != wid and n not in incoming), 4)
 
     def desired_owners(self):
         if self.placement == "balanced":
@@ -833,6 +852,14 @@ class Coordinator:
                 # fenced recovery re-creates it. Picking it here would start
                 # nothing and block every other handoff.
                 continue
+            if not src.reported or name in src.restore_names:
+                # A fresh Webots that has not reported yet still holds its
+                # world file's copy of the body, and is about to import the
+                # real one from its checkpoint (restore). Releasing it would
+                # hand the destination the world file's stale copy while the
+                # restore makes a second one: in the 14 December soak a fly
+                # ran twice for 44 min (w5/w6) and 1.8 h (w3/w4) that way.
+                continue
             reason = "group/cell"
             if self.placement == "balanced":
                 planned = self.unit_targets.get(name)
@@ -940,6 +967,46 @@ class Coordinator:
                 self.event(ev="body_found", name=name, worker=w.wid, was=cur,
                            cancelled_adopt=pend[0] if pend is not None and pend[0] != w.wid else None)
 
+    def track_duplicates(self, w: Worker, dup: list[str], t_world: float) -> None:
+        """Bodies a live worker reports while the owner map names another
+        live worker (reconcile has already taken those whose owner is gone).
+
+        Logged (``duplicate_body``) when first seen and every 5 s after, not
+        on every report. One that outlasts ``--dup-grace-s`` is resolved by
+        the first-live-copy rule: if the owner reports the body too, this
+        copy is the second and is dropped; if the owner does not, this copy
+        is the only one and becomes the owner's. An owner that has not
+        reported yet (a fresh Webots still loading) is waited for. Such a
+        duplicate used to be only logged, so two copies of a fly ran side by
+        side until a drain happened to end them (14 December soak)."""
+        now = time.monotonic()
+        for key in [k for k in self.dup_since if k[0] == w.wid and k[1] not in dup]:
+            self.dup_since.pop(key, None)
+            self.dup_logged.pop(key, None)
+        for name in dup:
+            key = (w.wid, name)
+            since = self.dup_since.setdefault(key, now)
+            cur = self.owner.get(name)
+            if key not in self.dup_logged or now - self.dup_logged[key] >= 5.0:
+                self.dup_logged[key] = now
+                self.event(ev="duplicate_body", worker=w.wid, t_ms=t_world, names=[name],
+                           owners={name: cur}, since_s=round(now - since, 1))
+            if not w.alive or now - since < self.args.dup_grace_s or name in self.pending_adopt:
+                continue
+            holder = self.workers.get(cur) if cur is not None else None
+            if holder is not None and holder.alive and not holder.reported:
+                continue
+            if holder is not None and holder is not w and self.holds(holder, name):
+                self.drop_copy(w, name, owner=cur, why="duplicate_body",
+                               since_s=round(now - since, 1))
+            else:
+                self.owner[name] = w.wid
+                self.unit_targets.pop(name, None)
+                self.event(ev="body_found", name=name, worker=w.wid, was=cur, cancelled_adopt=None,
+                           why="duplicate_body")
+            self.dup_since.pop(key, None)
+            self.dup_logged.pop(key, None)
+
     def late_export(self, w: Worker, msg: dict[str, Any]) -> None:
         """A release answered after its handoff was aborted: the body has left
         the source. If the source still owns it, it is put back there."""
@@ -1021,6 +1088,14 @@ class Coordinator:
         if m is not None and m["dst"] != w.wid:
             m = None  # someone else's handoff of this body: not completed by this reply
         pend = self.pending_adopt.get(name)
+        if m is not None and pend is not None and pend[0] != w.wid:
+            # A handoff lands while an import of the same body is pending on
+            # another worker (a restore racing a handoff): the handoff's copy
+            # is the first live one. The import is cancelled, and dropped if
+            # it lands.
+            self.pending_adopt.pop(name, None)
+            self.event(ev="adopt_cancelled", name=name, worker=pend[0], by=w.wid)
+            pend = None
         expected = m is not None or (pend is not None and pend[0] == w.wid)
         cur = self.owner.get(name)
         holder = self.workers.get(cur) if cur not in (None, w.wid) else None
@@ -1077,7 +1152,7 @@ class Coordinator:
             # controller starts), is blocked inside Webots and cannot report;
             # it gets the longer limit. Declaring a live worker dead would
             # re-adopt its bodies elsewhere while it still runs them.
-            limit = self.args.dead_s if (w.reported and not w.busy) else self.args.busy_dead_s
+            limit = self.dead_s_of(w) if (w.reported and not w.busy) else self.busy_dead_s_of(w)
             if w.alive and now - w.seen > limit:
                 w.alive = False
                 self.event(ev="worker_dead", worker=w.wid, last_t_ms=w.t_ms)
@@ -1180,7 +1255,7 @@ class Coordinator:
             # Fall back on the lease: the agent kills its own Webots once
             # it has heard nothing for its limit (minus a margin). Nothing
             # is sent to a dead worker, so waiting out the limit is enough.
-            grace = self.args.busy_dead_s if (w.busy or not w.reported) else self.args.dead_s
+            grace = self.busy_dead_s_of(w) if (w.busy or not w.reported) else self.dead_s_of(w)
             self.event(ev="fence_wait_lease", worker=w.wid, method=how, wait_s=grace + 1.0)
             await asyncio.sleep(grace + 1.0)
             how += "+lease"
@@ -1259,10 +1334,34 @@ class Coordinator:
             return False, "ssh failed"
         return rc == 0, "ssh kill" if rc == 0 else f"ssh kill rc={rc}"
 
+    def reset_correction(self, w: Worker, old: Worker | None) -> None:
+        """A fresh Webots (a new PID) starts with a clean speed correction.
+        The old one described the previous process, with whatever it had
+        built up (parked replicas, a slow start); kept in the state file, a
+        penalty learnt from them outlived the process in the 14 December
+        soak. The correction re-learns within minutes of the first bodies."""
+        known = self.clock_of(old) if old is not None else (self.saved_clocks.get(w.wid) or {})
+        cur = self.balancer.correction.get(w.wid)
+        if cur is None or not w.webots_pid or known.get("webots_pid") == w.webots_pid:
+            return
+        self.balancer.forget(w.wid)
+        self.event(ev="correction_reset", worker=w.wid, old=round(cur, 4), webots_pid=w.webots_pid,
+                   was_pid=known.get("webots_pid"))
+
+    def dead_s_of(self, w: Worker) -> float:
+        """Silence after which a worker is declared dead: its host policy's
+        dead_s (a shared host such as sm01, stalled for seconds when a Gail
+        job starts), else --dead-s."""
+        own = self.balancer.policy(w.host).dead_s
+        return float(own) if own else self.args.dead_s
+
+    def busy_dead_s_of(self, w: Worker) -> float:
+        return max(self.args.busy_dead_s, self.dead_s_of(w))
+
     def send_leases(self):
         for w in self.live():
-            w.send({"type": "lease", "fence": bool(self.args.fence), "dead_s": self.args.dead_s,
-                    "busy_dead_s": self.args.busy_dead_s, "margin_s": 0.5})
+            w.send({"type": "lease", "fence": bool(self.args.fence), "dead_s": self.dead_s_of(w),
+                    "busy_dead_s": self.busy_dead_s_of(w), "margin_s": 0.5})
 
     async def prepare_exit(self) -> list[str]:
         """Planned exit: stop planning, let handoffs and adoptions in flight
@@ -1441,6 +1540,7 @@ class Coordinator:
             workers[w.wid] = {
                 "host": w.host, "arch": w.arch, "cores": w.cores, "mem_mb": w.mem_mb,
                 "step_rate": w.step_rate, "webots": w.webots, "ghost_removal": w.ghost_removal,
+                "webots_pid": w.webots_pid, "pgid": w.pgid, "dead_s": self.dead_s_of(w),
                 "world_host": w.world_host, "basic_ms": w.basic_ms, "agent_ms": w.agent_ms,
                 "alive": w.alive, "reported": w.reported, "busy": w.busy, "drained": w.drained,
                 "fenced": w.fenced, "eligible": self.balancer.eligible(state),
@@ -1454,6 +1554,7 @@ class Coordinator:
                 "load": plan.load.get(w.wid) if plan else None,
                 "owns": sorted(n for n, o in self.owner.items() if o == w.wid),
                 "replicas": sorted(self.replicas.get(w.wid, set())),
+                "replica_ms": state.extra_ms,
             }
         live_ids = {w.wid for w in self.live()}
         return {
@@ -1699,6 +1800,8 @@ class Coordinator:
                     for name in [n for n, d in self.dropping.items() if d.pop(w.wid, None) and not d]:
                         del self.dropping[name]  # a drop sent on the old link is answered there or never
                     self.register(w, msg)
+                    if not resuming:
+                        self.reset_correction(w, old)
                     clock = self.set_clock(w, old, w.t_ms)
                     if old is not None:
                         w.drained = old.drained
@@ -1749,7 +1852,8 @@ class Coordinator:
                         self.reconcile(w, names)
                     if w.restore_names and msg.get("own_applied") and w.alive:
                         for name in w.restore_names:
-                            if self.owner.get(name) == w.wid and name in self.checkpoints:
+                            if (self.owner.get(name) == w.wid and name in self.checkpoints
+                                    and name not in self.migrating):
                                 self.adopt_from_checkpoint(name, w.wid, "restore")
                             self.restore.discard(name)
                         w.restore_names = []
@@ -1767,9 +1871,7 @@ class Coordinator:
                                  if msg.get("own_applied", True)
                                  and self.owner.get(n) not in (None, w.wid) and n not in self.migrating
                                  and not self.being_dropped(w, n))
-                    if dup:
-                        self.event(ev="duplicate_body", worker=w.wid, t_ms=t_world, names=dup,
-                                   owners={n: self.owner.get(n) for n in dup})
+                    self.track_duplicates(w, dup, t_world)
                     w.last_ents = names
                     w.reported = True
                     w.t_ms = t_world
@@ -1998,6 +2100,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--replica-ttl-s", type=float, default=-1.0,
                     help="drop replicas unused for this long; 0 keeps them; negative (default): "
                          "120 s on workers that remove nodes safely (R2027a), keep on R2025a")
+    ap.add_argument("--replica-cost", type=float, default=1.0,
+                    help="share of a body's cost a parked replica adds to its worker's load "
+                         "(the 14 December soak measured about 1 for parked flies)")
     # A swap teleports the body (into the garage on the source, out of it on
     # the destination). For the 240-joint worm that left ODE's LCP solver
     # stuck in the next step in 3 of 15 swaps (gdb: dLCP::solve1 in
@@ -2025,6 +2130,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--startup-grace-s", type=float, default=120.0,
                     help="bodies whose worker has not connected by then are imported elsewhere")
     ap.add_argument("--adopt-timeout-s", type=float, default=120.0)
+    ap.add_argument("--dup-grace-s", type=float, default=2.0,
+                    help="a body reported by a worker other than its owner for this long is resolved: "
+                         "the second copy is dropped, or the only copy becomes the owner's")
     ap.add_argument("--migrate-timeout-s", type=float, default=60.0,
                     help="a handoff whose source has not exported the body by then is aborted "
                          "(the body stays with the source)")
