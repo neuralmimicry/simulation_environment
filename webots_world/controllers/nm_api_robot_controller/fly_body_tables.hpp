@@ -12,7 +12,7 @@ namespace nm_webots::fly {
 
 inline constexpr double kBodyScale = 8.0;
 inline constexpr double kBodyMassRealG = 0.0010042579999999996;
-inline constexpr double kComRealMm[3] = {-0.817421627759372, 0.0004820890749791021, -0.03642890793922251};
+inline constexpr double kComRealMm[3] = {-0.8167009767392495, 0.0004774048269009074, -0.02969403158643479};
 // Webots joint position = anatomical angle - neutral_rad when true (D17: Webots
 // joint springs pull toward position 0, so the PROTO puts joint zero at neutral).
 inline constexpr bool kJointZeroIsNeutral = true;
@@ -27,7 +27,7 @@ struct DofSpec {
   double max_torque_model;
   bool kinematic;
 };
-inline constexpr int kDofCount = 52;
+inline constexpr int kDofCount = 58;
 inline const DofSpec kDofs[kDofCount] = {
     {"lw_stroke", {-0.0946468211487011, 0.0, -0.9955109136752072}, -1.4828493346698082, -1.5328493346698082, 1.6, 4.096e-05, true},
     {"lw_deviation", {1.0, 0.0, 0.0}, 0.07481925309660609, -1.2, 1.2, 4.096e-05, true},
@@ -38,6 +38,12 @@ inline const DofSpec kDofs[kDofCount] = {
     {"neck_yaw", {0.0946468211487011, 0.0, 0.9955109136752072}, 0.0, -0.2, 0.2, 4.096e-05, false},
     {"neck_pitch", {0.0, 1.0, 0.0}, 0.0, -0.3, 0.5, 4.096e-05, false},
     {"neck_roll", {1.0, 0.0, 0.0}, 0.0, -3.0, 3.0, 4.096e-05, false},
+    {"rostrum_pitch", {0.0, -1.0, 0.0}, -0.15, -0.2, 1.24, 4.096e-05, false},
+    {"haustellum_yaw", {0.5385389065472009, -4.479494555251664e-07, 0.8426006445136062}, 0.0, -0.0873, 0.0873, 4.096e-05, false},
+    {"haustellum_pitch", {0.0, 1.0, 0.0}, -0.55, -0.7, 1.59, 4.096e-05, false},
+    {"labellum_pitch", {0.0, 1.0, 0.0}, 0.0, -0.35, 0.7, 4.096e-05, false},
+    {"labellum_l_open", {0.9739290512009137, 0.0, -0.22685282283209096}, 0.0, -0.05, 1.05, 4.096e-05, false},
+    {"labellum_r_open", {-0.9739290512009137, 0.0, 0.22685282283209096}, 0.0, -0.05, 1.05, 4.096e-05, false},
     {"abdomen_pitch", {0.0, 1.0, 0.0}, 0.0, -1.05, 0.7000000000000001, 8.192e-05, false},
     {"lf_thc_yaw", {0.9955109136752072, 0.0, -0.0946468211487011}, -0.29670597283903605, -0.597, 0.2745, 0.00012288, false},
     {"lf_thc_pitch", {0.0, 1.0, 0.0}, 0.33161255787892263, -0.5783, 0.7375, 0.00012288, false},
@@ -203,6 +209,27 @@ inline const double kWingStripRealMm[kWingStrips][2] = {
     {2.2626455596768604, 0.2403112049125063},
     {2.3008073402990243, 0.0},
 };
+
+// Proboscis muscle torque units (D27): one side's full drive per DOF, model N m.
+inline constexpr double kProboscisSideDrive = 0.55;
+struct ProboscisDof {
+  const char *motor;
+  double muscle_torque_unit_model;
+};
+inline constexpr int kProboscisDofCount = 6;
+inline const ProboscisDof kProboscisDofs[kProboscisDofCount] = {
+    {"rostrum_pitch", 9.394176000000002e-06},
+    {"haustellum_yaw", 5.900083200000001e-07},
+    {"haustellum_pitch", 1.4462976000000003e-05},
+    {"labellum_pitch", 4.73088e-06},
+    {"labellum_l_open", 7.0963200000000015e-06},
+    {"labellum_r_open", 7.0963200000000015e-06},
+};
+
+// Labellum contact sensors (TouchSensor, bumper: 1 while the lobe touches a surface).
+inline constexpr int kTouchSensorCount = 2;
+inline const char *const kTouchSensors[kTouchSensorCount] = {"labellum_l_touch", "labellum_r_touch"};
+inline constexpr int kGustatorySiteCount = 53;
 
 // mn_joint_map.csv rows, verbatim (identity and documented action).
 struct MnCsvRow {

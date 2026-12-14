@@ -33,6 +33,8 @@ COPIED_FILES = (
     "webots_world/protos/DrosophilaFafbRobot.proto",
     "webots_world/protos/DrosophilaMelanogaster.proto",
     "webots_world/protos/DrosophilaMelanogaster.proto.license",
+    "webots_world/protos/DrosophilaMelanogasterMale.proto",
+    "webots_world/protos/DrosophilaMelanogasterMale.proto.license",
     "webots_world/protos/HexapodRobot.proto",
     "webots_world/protos/ZebrafishRobot.proto",
     "webots_world/worlds/celegans_neuroworld.wbt",

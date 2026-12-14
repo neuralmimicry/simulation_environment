@@ -7,6 +7,7 @@
 #include "exploration_gate.hpp"
 #include "fly_label_contract.hpp"
 #include "fly_muscles.hpp"
+#include "fly_proboscis.hpp"
 #include "fly_wings.hpp"
 #include "inference_retry_policy.hpp"
 #include "nao_audio_path.hpp"
@@ -1444,6 +1445,117 @@ void test_fly_wings() {
 }  // namespace
 
 
+// Proboscis muscles (M1c): every positioning class moves its documented joints in the
+// documented direction, one side's lobe only, nothing for the pump/salivary classes; the
+// tables are the generator's body_spec.json.
+void test_fly_proboscis() {
+  std::ifstream in("../../protos/meshes/drosophila_melanogaster/body_spec.json");
+  FLY_CHECK(in.good());
+  const auto spec = nlohmann::json::parse(in);
+  const auto &pd = spec["proboscis"]["dofs"];
+  FLY_CHECK(pd.size() == static_cast<std::size_t>(flyt::kProboscisDofCount));
+  for (int i = 0; i < flyt::kProboscisDofCount; ++i) {
+    FLY_CHECK(pd[i]["motor"].get<std::string>() == flyt::kProboscisDofs[i].motor);
+    FLY_CHECK(near(pd[i]["muscle_torque_unit_model"].get<double>(),
+                   flyt::kProboscisDofs[i].muscle_torque_unit_model, 1e-15));
+    const int dof = flyt::dof_index(flyt::kProboscisDofs[i].motor);
+    FLY_CHECK(dof >= 0 && !flyt::kDofs[dof].kinematic);
+    // a bilateral pair at full drive stays inside the motor rating
+    FLY_CHECK(2.0 * flyt::kProboscisDofs[i].muscle_torque_unit_model <=
+              flyt::kDofs[dof].max_torque_model);
+  }
+  FLY_CHECK(spec["touch_sensors"].size() == static_cast<std::size_t>(flyt::kTouchSensorCount));
+  for (int i = 0; i < flyt::kTouchSensorCount; ++i)
+    FLY_CHECK(spec["touch_sensors"][i]["name"].get<std::string>() == flyt::kTouchSensors[i]);
+  FLY_CHECK(spec["gustatory_sites"].size() ==
+            static_cast<std::size_t>(flyt::kGustatorySiteCount));
+  // every effect names a real class, and every class with a joint has an effect
+  for (const auto &e : flyt::kProboscisEffects)
+    FLY_CHECK(flyt::proboscis_class_of(e.name) >= 0 && e.mns_per_side > 0);
+  for (std::size_t c = 0; c < flyt::kProboscisMuscles.size(); ++c) {
+    const std::string joint = flyt::kProboscisMuscles[c].joint;
+    const bool positions = joint == "rostrum" || joint == "haustellum" || joint == "labellum";
+    FLY_CHECK(positions == (flyt::proboscis_effect_of(static_cast<int>(c)) >= 0));
+  }
+
+  const auto torques = [](const std::string &label, double u) {
+    const auto map = flyt::FlyMotorMap::from_labels({label});
+    flyt::FlyProboscisMuscles muscles(map);
+    std::vector<double> tau(flyt::kDofCount, 0.0);
+    for (int k = 0; k < 400; ++k) {  // 2 s of model time: activation settles
+      std::fill(tau.begin(), tau.end(), 0.0);
+      muscles.step({u}, 5.0, tau.data());
+    }
+    return tau;
+  };
+  const auto at = [](const std::vector<double> &tau, const char *motor) {
+    return tau[static_cast<std::size_t>(flyt::dof_index(motor))];
+  };
+  const auto unit = [](const char *motor) { return flyt::proboscis_unit(motor); };
+  const auto others_zero = [&](const std::vector<double> &tau,
+                               std::initializer_list<const char *> moved) {
+    for (int i = 0; i < flyt::kDofCount; ++i) {
+      bool listed = false;
+      for (const char *m : moved)
+        listed = listed || flyt::dof_index(m) == i;
+      if (!listed && tau[static_cast<std::size_t>(i)] != 0.0)
+        return false;
+    }
+    return true;
+  };
+  // MN9: rostrum protraction and haustellum extension (McKellar 2020)
+  auto t = torques("MN:MN9:L", 1.0);
+  FLY_CHECK(near(at(t, "rostrum_pitch"), unit("rostrum_pitch"), 1e-12));
+  FLY_CHECK(near(at(t, "haustellum_pitch"), 0.3 * unit("haustellum_pitch"), 1e-12));
+  FLY_CHECK(others_zero(t, {"rostrum_pitch", "haustellum_pitch"}));
+  // silent MN: nothing
+  t = torques("MN:MN9:L", 0.0);
+  FLY_CHECK(others_zero(t, {}));
+  // MN1: retraction of both (one of two MNs per side)
+  t = torques("MN:MN1:R", 1.0);
+  FLY_CHECK(at(t, "rostrum_pitch") < 0.0 && at(t, "haustellum_pitch") < 0.0);
+  FLY_CHECK(near(at(t, "rostrum_pitch"), -0.5 * unit("rostrum_pitch"), 1e-12));
+  // MN2V and MN2D: rostrum retraction only; MN3: haustellum flexion only
+  t = torques("MN:MN2V:L", 1.0);
+  FLY_CHECK(at(t, "rostrum_pitch") < 0.0 && others_zero(t, {"rostrum_pitch"}));
+  t = torques("MN:MN2Da:L", 1.0);
+  FLY_CHECK(at(t, "rostrum_pitch") < 0.0 && others_zero(t, {"rostrum_pitch"}));
+  t = torques("MN:MN3L:L", 1.0);
+  FLY_CHECK(at(t, "haustellum_pitch") < 0.0 && others_zero(t, {"haustellum_pitch"}));
+  // MN4: haustellum extension, yaw toward the MN's own side
+  t = torques("MN:MN4a:L", 1.0);
+  FLY_CHECK(at(t, "haustellum_pitch") > 0.0 && at(t, "haustellum_yaw") > 0.0);
+  t = torques("MN:MN4a:R", 1.0);
+  FLY_CHECK(at(t, "haustellum_pitch") > 0.0 && at(t, "haustellum_yaw") < 0.0);
+  FLY_CHECK(others_zero(t, {"haustellum_pitch", "haustellum_yaw"}));
+  // MN6: labellar extension; MN7: its own lobe opens
+  t = torques("MN:MN6:R", 1.0);
+  FLY_CHECK(at(t, "labellum_pitch") > 0.0 && others_zero(t, {"labellum_pitch"}));
+  t = torques("MN:MN7:L", 1.0);
+  FLY_CHECK(at(t, "labellum_l_open") > 0.0 && others_zero(t, {"labellum_l_open"}));
+  t = torques("MN:MN7:R", 1.0);
+  FLY_CHECK(at(t, "labellum_r_open") > 0.0 && others_zero(t, {"labellum_r_open"}));
+  // MN8 (not positioning) and the pump / salivary classes move no joint
+  for (const char *label : {"MN:MN8:L", "MN:MN5:L", "MN:MN11D:R", "MN:MN12D:L", "MN:MN13:R",
+                            "MN:MNx01:L", "MN:CEM:L"}) {
+    const auto map = flyt::FlyMotorMap::from_labels({label});
+    FLY_CHECK(map.proboscis == 1);
+    t = torques(label, 1.0);
+    FLY_CHECK(others_zero(t, {}));
+  }
+  // all positioning MNs of both sides at once stay within every motor rating
+  std::vector<std::string> all;
+  for (const auto &e : flyt::kProboscisEffects)
+    for (int n = 0; n < e.mns_per_side; ++n)
+      for (const char *side : {"L", "R"})
+        all.push_back(std::string("MN:") + e.name + ":" + side);
+  flyt::FlyProboscisMuscles every(flyt::FlyMotorMap::from_labels(all));
+  std::vector<double> tau(flyt::kDofCount, 0.0);
+  every.step(std::vector<double>(all.size(), 1.0), 5000.0, tau.data());
+  for (int i = 0; i < flyt::kDofCount; ++i)
+    FLY_CHECK(std::abs(tau[static_cast<std::size_t>(i)]) <= flyt::kDofs[i].max_torque_model);
+}
+
 int main() {
   using nm_webots::InjectionResult;
 
@@ -1558,6 +1670,7 @@ int main() {
   test_fly_activation_and_hill();
   test_fly_leg_muscles();
   test_fly_wings();
+  test_fly_proboscis();
   std::cout << "fly muscle layer: " << g_fly_checks << " checks passed" << std::endl;
   std::cout << "nm_api_robot_controller tests passed" << std::endl;
 }

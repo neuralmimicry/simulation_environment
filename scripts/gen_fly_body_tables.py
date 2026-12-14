@@ -155,6 +155,30 @@ def main() -> None:
         lines.append(f"    {{{num(r)}, {num(c)}}},")
     lines += ["};", ""]
 
+    prob = spec["proboscis"]
+    lines += [
+        "// Proboscis muscle torque units (D27): one side's full drive per DOF, model N m.",
+        f"inline constexpr double kProboscisSideDrive = {num(prob['side_drive_fraction'])};",
+        "struct ProboscisDof {",
+        "  const char *motor;",
+        "  double muscle_torque_unit_model;",
+        "};",
+        f"inline constexpr int kProboscisDofCount = {len(prob['dofs'])};",
+        "inline const ProboscisDof kProboscisDofs[kProboscisDofCount] = {",
+    ]
+    for d in prob["dofs"]:
+        lines.append(f"    {{{q(d['motor'])}, {num(d['muscle_torque_unit_model'])}}},")
+    lines += ["};", ""]
+    touch = spec["touch_sensors"]
+    lines += [
+        "// Labellum contact sensors (TouchSensor, bumper: 1 while the lobe touches a surface).",
+        f"inline constexpr int kTouchSensorCount = {len(touch)};",
+        "inline const char *const kTouchSensors[kTouchSensorCount] = {"
+        + ", ".join(q(t["name"]) for t in touch) + "};",
+        f"inline constexpr int kGustatorySiteCount = {len(spec['gustatory_sites'])};",
+        "",
+    ]
+
     lines += [
         "// mn_joint_map.csv rows, verbatim (identity and documented action).",
         "struct MnCsvRow {",
@@ -167,7 +191,8 @@ def main() -> None:
     lines += ["};", "", "}  // namespace nm_webots::fly", ""]
     OUT.write_text("\n".join(lines))
     print(f"wrote {OUT.relative_to(ROOT)}: {len(dofs)} DOFs, {len(muscles)} muscles, "
-          f"{len(strips)} wing strips, {len(rows)} MN rows")
+          f"{len(strips)} wing strips, {len(prob['dofs'])} proboscis DOFs, "
+          f"{len(touch)} touch sensors, {len(rows)} MN rows")
 
 
 if __name__ == "__main__":
