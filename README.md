@@ -56,8 +56,11 @@ cd ansible
 ANSIBLE_CONFIG=./ansible.cfg ansible-playbook -i inventory/hosts.ini playbooks/shared_world.yml
 ```
 
-The playbook installs Webots from Cyberbotics' signed APT repository, builds
-the C++ robot and ecology controllers, enables the persistent world on `sm00`,
+The playbook installs Webots by default from Cyberbotics' signed APT
+repository. It can instead install a pinned `.deb` or the neuralmimicry fork's
+pinned release tarball, set by `simulation_environment_webots_install_method`
+(see `docs/webots-r2027a.md`). It refuses an engine whose release differs from
+the world content. It then builds the C++ robot and ecology controllers, enables the persistent world on `sm00`,
 and keeps `sm01` prepared as the second stream host. The W3D socket is limited
 to the cluster ingress networks. The server runs Webots with `--no-rendering`
 while keeping its W3D stream enabled; local profiling confirmed the stream

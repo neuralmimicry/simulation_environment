@@ -317,48 +317,8 @@
       {{ inventory_hostname }} does not have the OpenCV 4.6 video-I/O runtime
       required by the Webots robot controller stack.
 
-- name: Create the Cyberbotics APT keyring directory
-  ansible.builtin.file:
-    path: /etc/apt/keyrings
-    state: directory
-    owner: root
-    group: root
-    mode: "0755"
-
-- name: Install the official Cyberbotics APT signing key
-  ansible.builtin.get_url:
-    url: https://cyberbotics.com/Cyberbotics.asc
-    dest: /etc/apt/keyrings/Cyberbotics.asc
-    owner: root
-    group: root
-    mode: "0644"
-    force: false
-
-- name: Configure the official Webots APT repository
-  ansible.builtin.copy:
-    dest: /etc/apt/sources.list.d/Cyberbotics.list
-    owner: root
-    group: root
-    mode: "0644"
-    content: "deb [arch=amd64 signed-by=/etc/apt/keyrings/Cyberbotics.asc] https://cyberbotics.com/debian binary-amd64/\n"
-
-- name: Install Webots from the signed Cyberbotics repository
-  ansible.builtin.apt:
-    name: "{{ simulation_environment_webots_package_name }}"
-    state: present
-    update_cache: true
-    cache_valid_time: 0
-
-- name: Ensure the Webots installation is available at the configured path
-  ansible.builtin.stat:
-    path: "{{ simulation_environment_webots_home_dir }}/webots"
-  register: simulation_environment_webots_binary_stat
-
-- name: Assert that the Webots package installed the expected executable
-  ansible.builtin.assert:
-    that:
-      - simulation_environment_webots_binary_stat.stat.executable | default(false)
-    fail_msg: "Webots was installed, but {{ simulation_environment_webots_home_dir }}/webots is not executable. Set simulation_environment_webots_home_dir to the package install path."
+- name: Install the Webots engine and check it matches the world content
+  ansible.builtin.import_tasks: install.yml
 
 - name: Create runtime and configuration directories
   ansible.builtin.file:
@@ -437,6 +397,39 @@
   loop: "{{ simulation_environment_webots_aarnn_response_headers }}"
   notify: Reload systemd and restart the shared Webots world
 
+- name: Read the Webots build each controller was last compiled against
+  ansible.builtin.slurp:
+    src: "{{ simulation_environment_webots_home }}/controller-builds/{{ item | basename }}.webots-engine"
+  loop: &simulation_environment_webots_controllers
+    - "{{ simulation_environment_webots_repo_path }}/webots_world/controllers/nm_api_robot_controller"
+    - "{{ simulation_environment_webots_repo_path }}/webots_world/controllers/nm_ecology_supervisor"
+  register: simulation_environment_webots_controller_engines
+  failed_when: false
+  when: simulation_environment_webots_build_controllers | bool
+
+# libController's protocol changes between releases (cyberbotics/webots#7080)
+# and make only compares timestamps, so a new engine needs a clean build.
+- name: Clean controllers compiled against a different Webots build
+  become_user: "{{ simulation_environment_webots_service_user }}"
+  ansible.builtin.command:
+    argv:
+      - make
+      - -C
+      - "{{ item.item }}"
+      - clean
+  environment:
+    HOME: "{{ simulation_environment_webots_home }}"
+    WEBOTS_HOME: "{{ simulation_environment_webots_home_dir }}"
+    AARNN_INCLUDE_ROOT: "{{ simulation_environment_webots_source_root }}/aarnn_rust/include"
+  loop: "{{ simulation_environment_webots_controller_engines.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item | default('') | basename }}"
+  changed_when: true
+  when:
+    - simulation_environment_webots_build_controllers | bool
+    - not ansible_check_mode
+    - (item.content | default('') | b64decode | trim) != simulation_environment_webots_engine_id
+
 - name: Compile the AARNN robot controller and persistent ecology supervisor
   become_user: "{{ simulation_environment_webots_service_user }}"
   ansible.builtin.command:
@@ -448,15 +441,32 @@
     HOME: "{{ simulation_environment_webots_home }}"
     WEBOTS_HOME: "{{ simulation_environment_webots_home_dir }}"
     AARNN_INCLUDE_ROOT: "{{ simulation_environment_webots_source_root }}/aarnn_rust/include"
-  loop:
-    - "{{ simulation_environment_webots_repo_path }}/webots_world/controllers/nm_api_robot_controller"
-    - "{{ simulation_environment_webots_repo_path }}/webots_world/controllers/nm_ecology_supervisor"
+  loop: *simulation_environment_webots_controllers
   register: simulation_environment_webots_controller_build
   changed_when: >-
     '# compiling ' in (simulation_environment_webots_controller_build.stdout | default(''))
     or '# linking ' in (simulation_environment_webots_controller_build.stdout | default(''))
   when: simulation_environment_webots_build_controllers | bool
   notify: Reload systemd and restart the shared Webots world
+
+- name: Create the controller build record directory
+  ansible.builtin.file:
+    path: "{{ simulation_environment_webots_home }}/controller-builds"
+    state: directory
+    owner: "{{ simulation_environment_webots_service_user }}"
+    group: "{{ simulation_environment_webots_service_user }}"
+    mode: "0750"
+  when: simulation_environment_webots_build_controllers | bool
+
+- name: Record the Webots build the controllers were compiled against
+  ansible.builtin.copy:
+    content: "{{ simulation_environment_webots_engine_id }}\n"
+    dest: "{{ simulation_environment_webots_home }}/controller-builds/{{ item | basename }}.webots-engine"
+    owner: "{{ simulation_environment_webots_service_user }}"
+    group: "{{ simulation_environment_webots_service_user }}"
+    mode: "0640"
+  loop: *simulation_environment_webots_controllers
+  when: simulation_environment_webots_build_controllers | bool
 
 - name: Check the Webots NAO motion primitives used by a bound NAO body
   ansible.builtin.stat:
