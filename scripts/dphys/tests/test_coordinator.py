@@ -421,7 +421,7 @@ class RestartSafetyTest(QuietTest):
 
 class LeaseHoldTest(QuietTest):
     def test_exit_waits_for_handoffs_then_holds_every_worker(self) -> None:
-        c = make("--exit-drain-s", "2")
+        c = make("--exit-drain-s", "2", "--exit-hold-ack-s", "0")
         w0 = add_worker(c, "w0", "sm00", "amd64", 2.5)
         w1 = add_worker(c, "w1", "qc04", "arm64", 2.0)
         c.migrating[FLY_N] = {"src": "w0", "dst": "w1"}
@@ -440,11 +440,62 @@ class LeaseHoldTest(QuietTest):
             self.assertEqual(writer.sent[-1], {"type": "hold", "s": 30.0})
 
     def test_exit_drain_runs_out_and_reports_bodies_in_flight(self) -> None:
-        c = make("--exit-drain-s", "0.1")
+        c = make("--exit-drain-s", "0.1", "--exit-hold-ack-s", "0")
         w0 = add_worker(c, "w0", "sm00", "amd64", 2.5)
         c.migrating[FLY_N] = {"src": "w0", "dst": "w1"}
         self.assertEqual(asyncio.run(c.prepare_exit()), [FLY_N])
         self.assertEqual(w0.types(), ["hold"])
+
+    def test_exit_waits_for_every_worker_to_acknowledge_the_hold(self) -> None:
+        c = make("--exit-drain-s", "0", "--exit-hold-ack-s", "5")
+        add_worker(c, "w0", "sm00", "amd64", 2.5)
+        add_worker(c, "w1", "qc04", "arm64", 2.0)
+        seen = record_events(c)
+
+        async def go() -> float:
+            loop = asyncio.get_running_loop()
+            for delay, wid in ((0.1, "w0"), (0.2, "w1")):
+                loop.call_later(delay, setattr, c.workers[wid], "hold_acked", True)
+            t0 = time.monotonic()
+            await c.prepare_exit()
+            return time.monotonic() - t0
+
+        waited = asyncio.run(go())
+        self.assertGreaterEqual(waited, 0.15)
+        self.assertLess(waited, 2.0)  # did not sit out the 5 s
+        hold = next(e for e in seen if e["ev"] == "exit_hold")
+        self.assertEqual(hold["acked"], ["w0", "w1"])
+
+    def test_exit_gives_up_on_a_worker_that_never_acknowledges(self) -> None:
+        c = make("--exit-drain-s", "0", "--exit-hold-ack-s", "0.3")
+        add_worker(c, "w0", "sm00", "amd64", 2.5)
+        add_worker(c, "w1", "qc04", "arm64", 2.0)  # an agent without hold_ack
+        seen = record_events(c)
+
+        async def go() -> float:
+            asyncio.get_running_loop().call_later(0.05, setattr, c.workers["w0"], "hold_acked", True)
+            t0 = time.monotonic()
+            await c.prepare_exit()
+            return time.monotonic() - t0
+
+        self.assertGreaterEqual(asyncio.run(go()), 0.25)
+        hold = next(e for e in seen if e["ev"] == "exit_hold")
+        self.assertEqual((hold["workers"], hold["acked"]), (["w0", "w1"], ["w0"]))
+
+    def test_hold_ack_message_marks_the_worker(self) -> None:
+        c = make()
+
+        async def go() -> co.Worker:
+            link = LiveLink(c)
+            await link.send({"type": "hello", "worker": "w1", "host": "qc04", "basic_ms": 8,
+                             "agent_ms": 32, "own_applied": False, "t_ms": 0.0})
+            w = c.workers["w1"]
+            self.assertFalse(w.hold_acked)
+            await link.send({"type": "hold_ack", "s": 30})
+            await link.close()
+            return w
+
+        self.assertTrue(asyncio.run(go()).hold_acked)
 
     def test_no_hold_when_disabled(self) -> None:
         c = make("--exit-hold-s", "0", "--exit-drain-s", "0")
@@ -1180,7 +1231,10 @@ class PlannedExitEndToEndTest(unittest.TestCase):
                         buf += chunk
                         while b"\n" in buf:
                             line, buf = buf.split(b"\n", 1)
-                            got.append(json.loads(line))
+                            msg = json.loads(line)
+                            got.append(msg)
+                            if msg.get("type") == "hold":  # as the agent answers
+                                sock.sendall(b'{"type":"hold_ack","s":30}\n')
 
                 threading.Thread(target=read, daemon=True).start()
 
@@ -1206,6 +1260,7 @@ class PlannedExitEndToEndTest(unittest.TestCase):
                 events = [json.loads(x) for x in Path(d, "events.jsonl").read_text().splitlines()]
                 names = [e["ev"] for e in events]
                 after = names[names.index("exit_hold"):]
+                self.assertEqual(events[names.index("exit_hold")]["acked"], ["w0"])
                 self.assertIn("state_saved", after)
                 self.assertFalse({"fence", "worker_disconnected", "worker_dead"} & set(after))
                 state = json.loads(Path(d, "state.json").read_text())

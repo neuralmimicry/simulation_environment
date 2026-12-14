@@ -459,8 +459,18 @@ as long as the world had already run: the world froze. Now:
     coordinator stops adopting and balancing, and waits up to
     `--exit-drain-s` (15 s) for in-flight handoffs and adoptions.
   - It then sends every live worker `{"type": "hold", "s": 30}`
-    (`--exit-hold-s`), saves the state file and exits. The `exit_hold`
-    event lists the held workers and any handoff still in flight.
+    (`--exit-hold-s`), waits up to `--exit-hold-ack-s` (3 s) for each to
+    answer `hold_ack`, saves the state file and exits. The `exit_hold`
+    event lists the held workers, those that acknowledged, and any handoff
+    still in flight.
+  - Why the acknowledgement: the coordinator exits with worker reports
+    unread, so the kernel resets the links instead of closing them. A
+    worker's next report then fails with `ECONNRESET`, possibly before it
+    has read the hold queued ahead of the reset. In the 14 December soak,
+    w6 fenced itself that way at one coordinator restart in six. Two fixes
+    close it: the coordinator waits for the acknowledgements, and a worker
+    whose link fails reads what is still queued (`dphys_runtime.salvage`)
+    and applies a hold found there before it decides to fence.
   - From SIGTERM on, the coordinator declares no worker dead and fences
     nobody: not a silent worker, and not a worker whose link closes as the
     process ends. Until 13 December the links closing during the exit

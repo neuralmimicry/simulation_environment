@@ -43,7 +43,8 @@ start-up grace.
 
 Lease hold: on SIGTERM (a planned restart) the coordinator stops planning,
 lets the handoffs in flight finish (``--exit-drain-s``), sends every worker
-a hold of ``--exit-hold-s``, saves its state and exits. Held workers wait at
+a hold of ``--exit-hold-s``, waits for each to acknowledge it (up to
+``--exit-hold-ack-s``), saves its state and exits. Held workers wait at
 their clock gates instead of fencing themselves and reconnect to the
 restarted coordinator, which resumes them with the bodies they hold: the
 world pauses for the restart but is not restarted. A coordinator that dies
@@ -176,6 +177,7 @@ class Worker:
         self.pgid = None
         self.fence_started = False
         self.fenced = False
+        self.hold_acked = False  # answered the lease hold of a planned exit
         self.last_ents = set()
         # World time = this worker's sim time + offset_ms (see "World clock").
         self.offset_ms = 0.0
@@ -1266,6 +1268,7 @@ class Coordinator:
         held = []
         if self.args.exit_hold_s > 0:
             for w in self.live():
+                w.hold_acked = False
                 w.send({"type": "hold", "s": self.args.exit_hold_s})
                 held.append(w.wid)
             for w in self.live():
@@ -1273,7 +1276,16 @@ class Coordinator:
                     await asyncio.wait_for(w.writer.drain(), timeout=2.0)
                 except (asyncio.TimeoutError, ConnectionError, AttributeError):
                     pass
-        self.event(ev="exit_hold", hold_s=self.args.exit_hold_s, workers=held, inflight=inflight)
+            # Each held worker answers once it has the hold. This process
+            # exits with reports unread, which resets the links, and a reset
+            # can reach a worker before the hold does: it then fences itself.
+            deadline = time.monotonic() + self.args.exit_hold_ack_s
+            while time.monotonic() < deadline and any(
+                    not w.hold_acked for w in self.live() if w.wid in held):
+                await asyncio.sleep(0.02)
+        acked = sorted(w.wid for w in self.workers.values() if w.wid in held and w.hold_acked)
+        self.event(ev="exit_hold", hold_s=self.args.exit_hold_s, workers=held, acked=acked,
+                   inflight=inflight)
         return inflight
 
     def expire_adopts(self, now: float) -> None:
@@ -1779,6 +1791,8 @@ class Coordinator:
                         w.alive = False
                         self.event(ev="worker_dead", worker=w.wid, last_t_ms=w.t_ms, reason="self-fencing")
                     self.start_fence(w, "self-fencing", self_wait_s=130.0 if msg.get("gdb") else 5.0)
+                elif t == "hold_ack":
+                    w.hold_acked = True
                 elif t == "ctl_exit":
                     self.event(ev="ctl_exit", worker=w.wid, name=msg.get("name"),
                                acked=msg.get("acked"), steps=msg.get("steps"),
@@ -2018,6 +2032,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--exit-hold-s", type=float, default=30.0,
                     help="lease hold sent to the workers on SIGTERM, so they wait for the restarted "
                          "coordinator instead of fencing themselves; 0: no hold (workers fence)")
+    ap.add_argument("--exit-hold-ack-s", type=float, default=3.0,
+                    help="on SIGTERM, how long to wait for every held worker to acknowledge the "
+                         "hold before exiting (a worker that has not read it fences itself)")
     ap.add_argument("--exit-drain-s", type=float, default=15.0,
                     help="on SIGTERM, how long to wait for handoffs in flight before the hold")
     ap.add_argument("--max-links", type=int, default=64,

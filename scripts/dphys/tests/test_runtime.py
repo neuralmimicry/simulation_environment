@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+import socket
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -110,3 +112,48 @@ class LeaseHoldTest(unittest.TestCase):
         self.assertFalse(hold.start(-5, 1, 0.0))
         hold.start(1e9, 1, 0.0)
         self.assertFalse(hold.active(rt.MAX_HOLD_S + 1))
+
+
+class SalvageTest(unittest.TestCase):
+    """A planned coordinator exit resets the worker links (reports unread).
+    The hold sent just before must still be readable after the reset."""
+
+    def pair(self) -> tuple[socket.socket, socket.socket]:
+        srv = socket.socket()
+        self.addCleanup(srv.close)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        worker = socket.create_connection(srv.getsockname())
+        coord, _ = srv.accept()
+        self.addCleanup(worker.close)
+        self.addCleanup(coord.close)
+        return worker, coord
+
+    def test_hold_survives_the_reset_that_a_send_reports(self) -> None:
+        worker, coord = self.pair()
+        worker.sendall(b'{"type":"state"}\n' * 20)  # never read: close() resets
+        time.sleep(0.05)
+        coord.sendall(b'{"type":"gate","t_ms":1}\n{"type":"hold","s":30}\n{"type":"ga')
+        coord.close()
+        time.sleep(0.05)
+        with self.assertRaises(OSError):  # the failure the worker sees first
+            for _ in range(5):
+                worker.sendall(b'{"type":"state"}\n')
+                time.sleep(0.01)
+        msgs, rest = rt.salvage(worker, b"")
+        self.assertEqual(msgs, [{"type": "gate", "t_ms": 1}, {"type": "hold", "s": 30}])
+        self.assertEqual(rest, b'{"type":"ga')
+
+    def test_keeps_a_partial_line_and_skips_garbage(self) -> None:
+        worker, coord = self.pair()
+        coord.sendall(b'not json\n{"type":"hold","s":30}\n')
+        coord.close()
+        time.sleep(0.05)
+        msgs, rest = rt.salvage(worker, b'{"type":"own",')
+        self.assertEqual(msgs, [{"type": "hold", "s": 30}])
+        self.assertEqual(rest, b"")
+
+    def test_closed_socket_salvages_nothing(self) -> None:
+        worker, _ = self.pair()
+        worker.close()
+        self.assertEqual(rt.salvage(worker, b"x"), ([], b"x"))
