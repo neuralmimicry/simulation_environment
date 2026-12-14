@@ -31,6 +31,8 @@ COPIED_FILES = (
     "webots_world/protos/DrosophilaRobot.proto",
     "webots_world/protos/DrosophilaBancRobot.proto",
     "webots_world/protos/DrosophilaFafbRobot.proto",
+    "webots_world/protos/DrosophilaMelanogaster.proto",
+    "webots_world/protos/DrosophilaMelanogaster.proto.license",
     "webots_world/protos/HexapodRobot.proto",
     "webots_world/protos/ZebrafishRobot.proto",
     "webots_world/worlds/celegans_neuroworld.wbt",
@@ -39,6 +41,20 @@ COPIED_FILES = (
     "webots_world/worlds/neuroworld.wbt",
     "webots_world/worlds/zebrafish_neuroworld.wbt",
 )
+# Generated directories copied whole (every file, including LICENSE, NOTICE and the
+# REUSE .license sidecars, must match and nothing may be missing or extra).
+COPIED_TREES = (
+    "webots_world/protos/meshes/drosophila_melanogaster",
+)
+# Files kept under a different path here: (AARNN source, this repository).
+COPIED_PAIRS = (
+    ("docs/research/drosophila-io-map-2026-12-14/mn_joint_map.csv",
+     "webots_world/controllers/nm_api_robot_controller/fly_data/mn_joint_map.csv"),
+)
+
+
+def tree_files(root: Path) -> set:
+    return {path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()}
 
 
 def main() -> None:
@@ -66,9 +82,26 @@ def main() -> None:
                 stale.append(relative)
         elif source.read_bytes() != target.read_bytes():
             stale.append(relative)
+    for relative in COPIED_TREES:
+        source, target = source_root / relative, ROOT / relative
+        source_files = tree_files(source) if source.is_dir() else set()
+        target_files = tree_files(target) if target.is_dir() else set()
+        if not source_files:
+            stale.append(relative + "/")
+        for name in sorted(source_files ^ target_files):
+            stale.append(f"{relative}/{name}")
+        for name in sorted(source_files & target_files):
+            if (source / name).read_bytes() != (target / name).read_bytes():
+                stale.append(f"{relative}/{name}")
+    for source_relative, target_relative in COPIED_PAIRS:
+        source, target = source_root / source_relative, ROOT / target_relative
+        if not source.is_file() or not target.is_file() or source.read_bytes() != target.read_bytes():
+            stale.append(f"{target_relative} (from {source_relative})")
     if stale:
         raise SystemExit("AARNN Webots asset parity mismatch:\n  " + "\n  ".join(stale))
-    print(f"AARNN Webots source parity verified ({len(COPIED_FILES)} files)")
+    trees = sum(len(tree_files(ROOT / relative)) for relative in COPIED_TREES)
+    print(f"AARNN Webots source parity verified ({len(COPIED_FILES)} files, "
+          f"{trees} files in {len(COPIED_TREES)} trees, {len(COPIED_PAIRS)} renamed copies)")
 
 
 if __name__ == "__main__":
