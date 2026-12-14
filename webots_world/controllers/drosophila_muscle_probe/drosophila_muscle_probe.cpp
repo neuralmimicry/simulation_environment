@@ -13,8 +13,16 @@
 //   MNPROBE_JSON line per slot.
 // mode=cost: cycle scripted excitation through all MNs on the free-standing body (aero
 //   on, power silent) so the muscle layer runs every step, for the physics cost probe.
+// mode=contact (M1c): labellum contact test. Rest (silent), then the proboscis extended by
+//   its own MNs (MN9, MN4 and MN6 of both sides, every MN of each class), then the lobes
+//   opened (MN7), then silent again; counts the steps on which each labellar TouchSensor
+//   reports contact and prints one CONTACT_JSON line. Run it with and without a surface
+//   under the head.
 //
-// controllerArgs: mode=probe|cost  warm_s=5  on_s=3  off_s=6  level=1
+// controllerArgs: mode=probe|cost|contact  set=csv|proboscis  warm_s=5  on_s=3  off_s=6
+//   level=1
+//   set=proboscis  probe mode over the proboscis MN classes (labels MN:<class>:<L|R>, one
+//                  MN each) instead of the mn_joint_map.csv leg MNs
 //   only=<slot>  probe one MN (slot = CSV row; -1 = the silent slot)
 //   trace=1      print joint angles while warming and the stimulated leg while ON
 //   ramp=0.2     cost mode: common slow excitation ramp (ramp=0 level=0: silent body)
@@ -25,6 +33,7 @@
 
 #include "fly_body_io.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <iostream>
@@ -107,9 +116,26 @@ int main(int argc, char **argv) {
     std::cerr << "probe: body incomplete" << std::endl;
     return 1;
   }
+  const std::string set = args.count("set") ? args.at("set") : "csv";
   std::vector<std::string> labels;
-  for (int row = 0; row < kMnCsvRows; ++row)
-    labels.push_back(kMnCsv[row].actuator);
+  if (mode == "contact") {
+    for (const char *cls : {"MN9", "MN4", "MN6", "MN7"})
+      for (const auto &e : kProboscisEffects)
+        if (std::string(e.name) == cls)
+          for (int n = 0; n < e.mns_per_side; ++n)
+            for (const char *side : {"L", "R"})
+              labels.push_back(std::string("MN:") + cls + ":" + side);
+  } else if (set == "proboscis") {
+    for (const auto &e : kProboscisEffects)
+      for (const char *side : {"L", "R"})
+        labels.push_back(std::string("MN:") + e.name + ":" + side);
+    for (const char *cls : {"MN5", "MN12D"})  // pump classes: no joint
+      for (const char *side : {"L", "R"})
+        labels.push_back(std::string("MN:") + cls + ":" + side);
+  } else {
+    for (int row = 0; row < kMnCsvRows; ++row)
+      labels.push_back(kMnCsv[row].actuator);
+  }
   const FlyMotorMap map = FlyMotorMap::from_labels(labels);
   body.configure(map);
   webots::Node *self = robot.getSelf();
@@ -136,11 +162,69 @@ int main(int argc, char **argv) {
   }
   std::cout << "MNPROBE_INFO {\"mode\":\"" << mode << "\",\"mns\":" << map.outputs.size()
             << ",\"leg_units\":" << body.legs().units()
+            << ",\"proboscis_units\":" << body.proboscis().units().size()
             << ",\"wing_channels\":" << body.wings().channels()
             << ",\"aero\":" << (body.aero() ? "true" : "false") << "}" << std::endl;
 
   std::vector<double> excitation(map.outputs.size(), 0.0);
   const double dt = timestep * 1e-3;
+  if (mode == "contact") {
+    webots::Node *lobe[2] = {self->getFromProtoDef("LABELLUM_L"),
+                             self->getFromProtoDef("LABELLUM_R")};
+    const double rest_s = arg(args, "rest_s", 3.0);
+    const double open_s = arg(args, "open_s", 1.5);
+    double t = 0.0;
+    while (t < warm_s && robot.step(timestep) != -1) {
+      t += dt;
+      body.step(excitation);
+    }
+    std::ostringstream js;
+    js.precision(6);
+    js << "CONTACT_JSON {\"levels\":" << level;
+    // phases: rest, extend (MN9/MN4/MN6), open (+MN7), release (silent)
+    const char *phase_names[4] = {"rest", "extend", "open", "release"};
+    const double phase_s[4] = {rest_s, on_s, open_s, off_s};
+    for (int ph = 0; ph < 4; ++ph) {
+      for (std::size_t o = 0; o < labels.size(); ++o) {
+        const bool mn7 = labels[o].find(":MN7:") != std::string::npos;
+        excitation[o] = (ph == 1 && !mn7) || ph == 2 ? level : 0.0;
+      }
+      int steps = 0, contact[2] = {0, 0}, last_contact[2] = {0, 0};
+      double first = -1.0, zmin = 1e9;
+      double s = 0.0;
+      while (s < phase_s[ph] && robot.step(timestep) != -1) {
+        s += dt;
+        body.step(excitation);
+        ++steps;
+        for (int k = 0; k < 2; ++k) {
+          if (body.labellum_contact(k)) {
+            ++contact[k];
+            if (s > phase_s[ph] - 0.5)
+              ++last_contact[k];
+            if (first < 0.0)
+              first = s;
+          }
+          if (lobe[k])
+            zmin = std::min(zmin, lobe[k]->getPosition()[2]);
+        }
+      }
+      const auto q = [&](const char *m) { return body.q()[static_cast<std::size_t>(dof_index(m))]; };
+      js << ",\"" << phase_names[ph] << "\":{\"s\":" << phase_s[ph] << ",\"steps\":" << steps
+         << ",\"contact_steps\":[" << contact[0] << "," << contact[1]
+         << "],\"contact_steps_last_0_5s\":[" << last_contact[0] << "," << last_contact[1]
+         << "],\"first_contact_s\":" << first
+         << ",\"lobe_origin_min_z_real_mm\":" << zmin * 1e3 / kBodyScale
+         << ",\"q_end\":{\"rostrum\":" << q("rostrum_pitch") << ",\"haustellum\":"
+         << q("haustellum_pitch") << ",\"labellum\":" << q("labellum_pitch")
+         << ",\"lobe_l\":" << q("labellum_l_open") << ",\"lobe_r\":" << q("labellum_r_open")
+         << "}}";
+    }
+    js << "}";
+    std::cout << js.str() << std::endl;
+    robot.simulationQuit(0);
+    robot.step(timestep);
+    return 0;
+  }
   if (mode == "cost") {
     // one MN after another, 0.5 s each, plus a slow common ramp (ramp=0 and level=0 give
     // the silent body: passive torque-mode cost)
@@ -268,7 +352,9 @@ int main(int argc, char **argv) {
     js << "MNPROBE_JSON {\"slot\":" << slot;
     if (slot >= 0) {
       const auto &spec = map.outputs[static_cast<std::size_t>(slot)];
-      js << ",\"idx\":\"" << kMnCsv[slot].idx << "\",\"cell_type\":\"" << spec.cell_type
+      const std::string idx = set == "proboscis" ? labels[static_cast<std::size_t>(slot)]
+                                                 : std::string(kMnCsv[slot].idx);
+      js << ",\"idx\":\"" << idx << "\",\"cell_type\":\"" << spec.cell_type
          << "\",\"side\":\"" << spec.side << "\",\"effector\":" << static_cast<int>(spec.effector)
          << ",\"leg\":\"" << (spec.leg != Leg::count ? kLegPrefix[static_cast<int>(spec.leg)] : "")
          << "\",\"action\":\"" << spec.action << "\",\"flags\":\"" << spec.flags
@@ -297,7 +383,8 @@ int main(int argc, char **argv) {
     std::cout << js.str() << std::endl;
   }
   std::cout << "MNPROBE_DONE {\"t\":" << robot.getTime() << ",\"torque_clamped_steps\":"
-            << body.legs().clamped_steps() << "}" << std::endl;
+            << body.legs().clamped_steps() << ",\"proboscis_clamped_steps\":"
+            << body.proboscis().clamped_steps() << "}" << std::endl;
   robot.simulationQuit(0);
   robot.step(timestep);
   return 0;

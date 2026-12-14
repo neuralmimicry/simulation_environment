@@ -15,7 +15,7 @@
 //     2026; fly_body_tables.hpp) on that MN's own leg, with the moment arms in the leg's
 //     own joint coordinates (fly_muscles.hpp);
 //   - wing MNs: the stroke envelope of that side's wing (fly_wings.hpp);
-//   - proboscis MNs: wired here, silent until the proboscis joints exist (M1c).
+//   - proboscis MNs: the proboscis joints (fly_proboscis.hpp, M1c).
 // Descending neurons (DNs) and every other output drive no muscle: in the fly they act
 // through the ventral nerve cord, which the network gains in M4.
 //
@@ -155,8 +155,9 @@ inline int flight_class_index(const std::string &name) {
 
 // ---------------------------------------------------------------------------------------
 // Proboscis MNs (McKellar et al. 2020 eLife 9:e54978, Tables 1 and 3; cibarial pump from
-// Manzo et al. 2012 PNAS 109:6307). Wired, silent: the proboscis is fixed until M1c adds its
-// joints (D11). Sugar GRNs drive MN9 (and MN6, MN8, MN11) in Shiu et al. 2024 Nature.
+// Manzo et al. 2012 PNAS 109:6307). The positioning classes drive the M1c proboscis joints
+// (fly_proboscis.hpp); the pump and salivary classes wait for the M3b body model. Sugar
+// GRNs drive MN9 (and MN6, MN8, MN11) in Shiu et al. 2024 Nature.
 struct ProboscisMuscleClass {
   const char *name;
   const char *aliases;  // BANC v888 cell types and McKellar names
@@ -168,7 +169,7 @@ struct ProboscisMuscleClass {
   bool in_banc;          // false: the class has no BANC v888 neuron
 };
 
-// Proboscis and pharynx MNs (wired, silent until M1c gives the proboscis joints and M4
+// Proboscis and pharynx MNs (the positioning classes move the M1c proboscis joints; M4
 // imports the MNs). Source: the taste/feeding evidence record
 // docs/research/drosophila-taste-feeding-2026-12-14/proboscis_mn.csv (McKellar et al. 2020
 // eLife; Schwarz et al. 2017 eLife; Gordon & Scott 2009; Shiu et al. 2024 Nature; BANC v888).

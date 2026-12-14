@@ -5,9 +5,13 @@
 #pragma once
 
 // Webots side of the DrosophilaMelanogaster muscle layer: finds the body's motors and
-// joint sensors, runs the leg muscles (fly_muscles.hpp) and the wings (fly_wings.hpp) every
-// basic time step, applies the leg torques with the motors in torque mode, poses the
-// kinematic wing hinges and applies the cycle-averaged aerodynamic force at each hinge.
+// joint sensors, runs the leg muscles (fly_muscles.hpp), the proboscis muscles
+// (fly_proboscis.hpp) and the wings (fly_wings.hpp) every basic time step, applies the leg
+// and proboscis torques with the motors in torque mode, poses the kinematic wing hinges and
+// applies the cycle-averaged aerodynamic force at each hinge. It also reads the labellum
+// contact sensors (bumper TouchSensors: binary contact; Webots measures force only on a
+// TouchSensor fixed to its parent, never on a joint endPoint such as a lobe) for the
+// sensory side.
 //
 // Used only for the DrosophilaMelanogaster PROTO (detect_bio_body). The legacy fly PROTOs
 // keep FlyEffectors (neural_effectors.hpp) until the owner-gated fleet switch (M7).
@@ -20,12 +24,14 @@
 #include <webots/Node.hpp>
 #include <webots/PositionSensor.hpp>
 #include <webots/Supervisor.hpp>
+#include <webots/TouchSensor.hpp>
 
 #include <cmath>
 #include <cstdlib>
 #include <string>
 #include <vector>
 
+#include "fly_proboscis.hpp"
 #include "fly_wings.hpp"
 
 namespace nm_webots::fly {
@@ -60,6 +66,13 @@ class FlyBioBody {
       if (!motors_[i] || !sensors_[i])
         missing_.push_back(kDofs[i].motor);
     }
+    for (int i = 0; i < kTouchSensorCount; ++i) {
+      touch_[i] = dynamic_cast<webots::TouchSensor *>(robot.getDevice(kTouchSensors[i]));
+      if (touch_[i])
+        touch_[i]->enable(timestep_ms);
+      else
+        missing_.push_back(kTouchSensors[i]);
+    }
     q_.assign(kDofCount, 0.0);
     q_prev_.assign(kDofCount, 0.0);
     qdot_.assign(kDofCount, 0.0);
@@ -74,11 +87,21 @@ class FlyBioBody {
   void configure(const FlyMotorMap &map) {
     map_ = map;
     legs_.configure(map_);
+    proboscis_.configure(map_);
     wings_.configure(map_);
   }
   const FlyMotorMap &map() const { return map_; }
   FlyLegMuscles &legs() { return legs_; }
   FlyWingMuscles &wings() { return wings_; }
+  FlyProboscisMuscles &proboscis() { return proboscis_; }
+  // Labellum contact (kTouchSensors order): true while the lobe's collider touches another
+  // solid. Binary, no force (the sensor is a joint endPoint).
+  bool labellum_contact(int lobe) const {
+    if (lobe < 0 || lobe >= kTouchSensorCount || !touch_[lobe])
+      return false;
+    const double v = touch_[lobe]->getValue();
+    return std::isfinite(v) && v > 0.5;
+  }
   const std::vector<double> &q() const { return q_; }
   const std::vector<double> &torque() const { return torque_; }
   const WingForce &left_force() const { return force_[0]; }
@@ -105,6 +128,7 @@ class FlyBioBody {
     }
     std::fill(torque_.begin(), torque_.end(), 0.0);
     legs_.step(excitation, q_.data(), qdot_.data(), dt, torque_.data());
+    proboscis_.step(excitation, dt, torque_.data());
     for (int i = 0; i < kDofCount; ++i)
       if (motors_[i] && !kDofs[i].kinematic)
         motors_[i]->setTorque(torque_[i]);
@@ -174,7 +198,9 @@ class FlyBioBody {
   std::vector<double> q_, q_prev_, qdot_, torque_;
   FlyMotorMap map_;
   FlyLegMuscles legs_;
+  FlyProboscisMuscles proboscis_;
   FlyWingMuscles wings_;
+  webots::TouchSensor *touch_[kTouchSensorCount] = {};
   WingForce force_[2];
 };
 
