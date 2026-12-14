@@ -516,9 +516,17 @@ class Coordinator:
 
     def observe_load(self, w: Worker, now: float) -> None:
         """Feed a worker's measured step time to the balancer's speed
-        correction once its bodies have been unchanged for a while."""
+        correction once its bodies have been unchanged for a while. A worker
+        that holds nothing measures nothing; its correction relaxes toward 1
+        instead, so a host once measured slow is tried again."""
+        if not w.comp:
+            if w.last_observe and now - w.last_observe >= 2.0:
+                self.balancer.relax(w.wid, now - w.last_observe)
+            if not w.last_observe or now - w.last_observe >= 2.0:
+                w.last_observe = now
+            return
         if (w.step_ms is None or w.busy or w.catching_up or now - w.comp_since < self.args.observe_settle_s
-                or now - w.last_observe < 2.0 or not w.comp):
+                or now - w.last_observe < 2.0):
             return
         if any(m["src"] == w.wid or m["dst"] == w.wid for m in self.migrating.values()):
             return

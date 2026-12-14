@@ -75,6 +75,15 @@ In short:
   calibrated step rate (one waving NAO, cached per host for a week). The
   balancer learns a speed correction per worker from the step times the
   worker reports.
+  - It learns "slower" only from steps longer than the physics step. Workers
+    run Webots in realtime mode, so a lightly loaded worker reports about
+    real time whatever it holds. In the 14 December soak that read as slow
+    and drove both sm01 workers' corrections to the 0.5 floor, so they held
+    nothing. Steps at or under `basic_ms × realtime_floor` (1.02) can now
+    raise the correction but never lower it.
+  - A worker that holds nothing measures nothing. Its correction relaxes
+    toward 1 with a half-life of `idle_relax_s` (1800 s), so an old penalty
+    cannot keep a host empty for good.
 - **Rule.** An island is an interaction group or a single body. Islands are
   placed to minimise the largest per-worker step time. arm64 and amd64
   workers are used together.

@@ -278,6 +278,28 @@ class Learning(unittest.TestCase):
         self.assertAlmostEqual(b.correction["a"], 1.5, places=6)
         self.assertEqual(b.observe(w, 1.0, 0.0), 1.5)  # no sample, no change
 
+    def test_paced_step_never_lowers_the_correction(self) -> None:
+        # 14 Dec soak: an idle realtime worker reported ~7.5 ms per 8 ms step
+        # for a 0.2 ms prediction, and its correction sank to the floor.
+        w = WorkerState("a", "h1", "amd64", 2, 3072, 2.2)
+        b = Balancer(BalancerConfig(correction_alpha=1.0))
+        self.assertEqual(b.observe(w, 0.1, 7.5), 1.0)
+        self.assertEqual(b.observe(w, 0.1, 8.1), 1.0)  # within the floor
+        self.assertLess(b.observe(w, 4.0, 9.0), 1.0)  # slower than real time: learnt
+        b.correction["a"] = 0.6
+        self.assertEqual(b.observe(w, 0.1, 7.5), 0.6)  # paced: no lower, no higher
+        self.assertGreater(b.observe(w, 12.0, 7.5), 0.6)  # fast enough to show it
+
+    def test_idle_correction_relaxes_toward_one(self) -> None:
+        b = Balancer(BalancerConfig(idle_relax_s=100.0))
+        self.assertEqual(b.relax("a", 50.0), 1.0)  # nothing learnt: nothing to do
+        b.correction["a"] = 0.5
+        self.assertAlmostEqual(b.relax("a", 100.0), 0.75, places=6)
+        self.assertAlmostEqual(b.relax("a", 100.0), 0.875, places=6)
+        b.correction["b"] = 1.8
+        self.assertAlmostEqual(b.relax("b", 200.0), 1.2, places=6)
+        self.assertEqual(b.relax("b", 0.0), b.correction["b"])
+
     def test_uncalibrated_worker_runs_at_reference_speed(self) -> None:
         b = Balancer(BalancerConfig())
         self.assertEqual(b.speed(WorkerState("a", "h", "amd64", 4, 8000, None)), 1.0)
@@ -292,6 +314,10 @@ class Config(unittest.TestCase):
             BalancerConfig.from_dict({"no_such": 1})
         with self.assertRaises(ValueError):
             BalancerConfig.from_dict({"hysteresis": 1.5})
+        with self.assertRaises(ValueError):
+            BalancerConfig.from_dict({"realtime_floor": 0.9})
+        with self.assertRaises(ValueError):
+            BalancerConfig.from_dict({"idle_relax_s": 0})
 
     def test_host_policy_from_dict(self) -> None:
         self.assertEqual(HostPolicy.from_dict({"enabled": False}), HostPolicy(False, 1.0))

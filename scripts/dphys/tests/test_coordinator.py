@@ -265,6 +265,33 @@ class BalancedPlacementTest(QuietTest):
         c.observe_load(w, time.monotonic())
         self.assertLess(c.balancer.correction["w0"], 1.0)
 
+    def test_idle_worker_correction_relaxes(self) -> None:
+        # A worker that holds nothing is never measured; its old penalty
+        # must wear off so the balancer tries the host again.
+        c = make("--observe-settle-s", "0")
+        add_worker(c, "w5", "sm01", "amd64", 2.26)
+        w = c.workers["w5"]
+        w.comp = frozenset()
+        w.step_ms = 30.0
+        c.balancer.correction["w5"] = 0.5
+        t = time.monotonic()
+        c.observe_load(w, t)  # first sight: starts the clock only
+        self.assertEqual(c.balancer.correction["w5"], 0.5)
+        c.observe_load(w, t + 1800.0)
+        self.assertAlmostEqual(c.balancer.correction["w5"], 0.75, places=6)
+        c.observe_load(w, t + 1801.0)  # under 2 s later: unchanged
+        self.assertAlmostEqual(c.balancer.correction["w5"], 0.75, places=6)
+
+    def test_paced_worker_is_not_marked_slow(self) -> None:
+        c = make("--observe-settle-s", "0")
+        add_worker(c, "w5", "sm01", "amd64", 2.26)
+        w = c.workers["w5"]
+        w.comp = frozenset({NAO_A})
+        w.comp_since = time.monotonic() - 60
+        w.step_ms = 31.5  # realtime mode: 7.9 ms per 8 ms step, whatever it holds
+        c.observe_load(w, time.monotonic())
+        self.assertGreaterEqual(c.balancer.correction.get("w5", 1.0), 1.0)
+
 
 class RestartSafetyTest(QuietTest):
     def test_state_round_trip(self) -> None:
