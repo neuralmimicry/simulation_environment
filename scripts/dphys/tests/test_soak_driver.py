@@ -98,6 +98,54 @@ class SoakDriverTest(unittest.TestCase):
         self.assertEqual(self.got["sleeps"].split(), ["20", "20", "2", "4", "8", "16", "20", "20"])
         self.assertIn("try 5 of 5", err)
 
+    def test_service_commands_run_from_root(self) -> None:
+        # 14 Dec soak: rootless podman, run by sudo from the operator's
+        # directory, failed "cannot chdir" and the coordinator kill never
+        # happened. The fake sudo records its working directory.
+        curl = ('case "$*" in\n'
+                '  */status*) echo \'{"workers": {"w3": {"owns": []}}}\' ;;\n'
+                'esac\n'
+                'exit 0')
+        rc, rows, err = self.run_driver(
+            "--hours", "1",
+            fakes={"curl": curl, "sleep": SLEEP, "date": FAKE_DATE,
+                   "sudo": 'pwd >> "$HOME/sudo_cwd"; echo "$*" >> "$HOME/sudo_args"'},
+            files={"now": "1700000000", "stop_after": "5"}, read=("sudo_cwd", "sudo_args"))
+        kinds = [r["kind"] for r in rows]
+        self.assertIn("coordinator_restart", kinds, err)
+        self.assertEqual(set(self.got["sudo_cwd"].split()), {"/"})
+        self.assertIn("systemctl --user restart nm-dphys-coordinator.service", self.got["sudo_args"])
+        self.assertNotIn("driver_error", kinds)
+
+    def test_a_stall_without_a_webots_pid_is_logged(self) -> None:
+        curl = ('case "$*" in\n'
+                '  */status*) echo \'{"workers": {"w3": {"owns": [], "host": "elsewhere"}}}\' ;;\n'
+                'esac\n'
+                'exit 0')
+        rc, rows, err = self.run_driver(
+            "--hours", "1", "--stall-at", "0",
+            fakes={"curl": curl, "sleep": SLEEP, "date": FAKE_DATE, "sudo": "exit 0", "ssh": "exit 0"},
+            files={"now": "1700000000"})
+        errors = [r for r in rows if r["kind"] == "driver_error"]
+        self.assertNotIn("stall", [r["kind"] for r in rows])
+        self.assertEqual(len(errors), 1, rows)
+        self.assertIn("stall w3: no webots_pid", errors[0]["what"])
+
+    def test_a_stall_stops_and_continues_the_webots_pid(self) -> None:
+        curl = ('case "$*" in\n'
+                '  */status*) echo \'{"workers": {"w3": {"owns": [], "host": "elsewhere", "webots_pid": 4321}}}\' ;;\n'
+                'esac\n'
+                'exit 0')
+        rc, rows, err = self.run_driver(
+            "--hours", "1", "--stall-at", "0",
+            fakes={"curl": curl, "sleep": SLEEP, "date": FAKE_DATE, "sudo": "exit 0",
+                   "ssh": 'echo "$*" >> "$HOME/ssh_args"'},
+            files={"now": "1700000000"}, read=("ssh_args",))
+        self.assertIn(("stall", "w3"), [(r["kind"], r.get("worker")) for r in rows])
+        self.assertNotIn("driver_error", [r["kind"] for r in rows])
+        self.assertIn("elsewhere cd / && sudo -u nm-dphys sh -c 'kill -STOP 4321; sleep 2; kill -CONT 4321'",
+                      self.got["ssh_args"])
+
     def test_note_logs_one_perturbation(self) -> None:
         rc, rows, _err = self.run_driver("--note", "worker_restart", "w5", fakes={})
         self.assertEqual(rc, 0)
