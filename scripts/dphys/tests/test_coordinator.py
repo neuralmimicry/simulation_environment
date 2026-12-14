@@ -1485,5 +1485,253 @@ class StatusTest(QuietTest):
         self.assertEqual(res[4][0], 404)
 
 
+class SoakRaceTest(QuietTest):
+    """14 December soak: a worker whose Webots restarted with a coordinator
+    restart said hello owning a fly to restore; a handoff of that fly from
+    it started 19 ms later, before its first report, and swapped the world
+    file's copy to another worker while the restore imported a second one.
+    The duplicate was only logged, for 44 min and then 1 h 45 min."""
+
+    FLY = FLY_N
+
+    @staticmethod
+    def hello(wid: str, pid: int, resuming: bool) -> dict:
+        return {"type": "hello", "worker": wid, "host": "qc03", "basic_ms": 8, "agent_ms": 32,
+                "webots_pid": pid, "own_applied": resuming, "t_ms": 1000.0}
+
+    @staticmethod
+    def state(t: float, names: list[str]) -> dict:
+        return {"type": "state", "t_ms": t, "own_applied": True,
+                "ents": {n: {"p": SPREAD[n], "v": [0, 0, 0]} for n in names}}
+
+    def world(self, *argv: str) -> co.Coordinator:
+        c = make(*argv)
+        place(c, SPREAD)
+        c.checkpoints = {n: (900.0, "Robot { }") for n in c.owner}
+        c.restore = {self.FLY}
+        # The plan wants the fly on w1 now.
+        c.desired_owners = lambda: {self.FLY: "w1"}  # type: ignore[method-assign]
+        c.migration_ready = lambda *a: True  # type: ignore[method-assign]
+        return c
+
+    def test_no_handoff_from_a_fresh_worker_before_its_restore(self) -> None:
+        c = self.world()
+        seen = record_events(c)
+
+        async def go() -> None:
+            l1 = LiveLink(c)
+            await l1.send(self.hello("w1", 102, True), self.state(1032.0, []))
+            l0 = LiveLink(c)
+            await l0.send(self.hello("w0", 201, False))
+            self.assertEqual(c.workers["w0"].restore_names, [self.FLY])
+            self.assertIsNone(c.start_next_handoff(time.monotonic()))  # not reported yet
+            await l0.send(self.state(1032.0, list(c.owner)))
+            self.assertEqual(c.pending_adopt[self.FLY][0], "w0")  # the restore
+            self.assertIsNone(c.start_next_handoff(time.monotonic()))  # restore in flight
+            await l0.send({"type": "adopted", "name": self.FLY, "t_ms": 1064.0, "mode": "import",
+                           "tag": "restore"})
+            self.assertNotIn(self.FLY, c.pending_adopt)
+            self.assertEqual(c.start_next_handoff(time.monotonic()), self.FLY)  # now it may go
+            await l0.close()
+            await l1.close()
+
+        asyncio.run(go())
+        names = [e["ev"] for e in seen]
+        self.assertLess(names.index("restore"), names.index("migrate_start"))
+
+    def test_restore_skips_a_body_already_on_its_way(self) -> None:
+        c = self.world()
+
+        async def go() -> None:
+            l1 = LiveLink(c)
+            await l1.send(self.hello("w1", 102, True), self.state(1032.0, []))
+            l0 = LiveLink(c)
+            await l0.send(self.hello("w0", 201, False))
+            c.workers["w0"].reported = True  # as if the guard had let it through
+            c.start_migration(self.FLY, "w0", "w1", "test")
+            await l0.send(self.state(1032.0, list(c.owner)))
+            self.assertNotIn({"type": "adopt", "name": self.FLY, "wbt": "Robot { }", "tag": "restore"},
+                             l0.writer.sent)
+            self.assertNotIn(self.FLY, c.pending_adopt)
+            await l0.close()
+            await l1.close()
+
+        asyncio.run(go())
+
+    def test_a_landed_handoff_cancels_a_pending_import_elsewhere(self) -> None:
+        c = make()
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 1.8)
+        add_worker(c, "w1", "qc04", "arm64", 1.8)
+        w0, w1 = c.workers["w0"], c.workers["w1"]
+        c.checkpoints[self.FLY] = (900.0, "Robot { }")
+        c.owner[self.FLY] = "w0"
+        w0.last_ents = {self.FLY}
+        seen = record_events(c)
+        c.start_migration(self.FLY, "w0", "w1", "test")
+        c.pending_adopt[self.FLY] = ("w0", time.monotonic())  # the racing restore
+        c.on_adopted(w1, {"type": "adopted", "name": self.FLY, "t_ms": 1.0, "mode": "swap"})
+        self.assertEqual(c.owner[self.FLY], "w1")
+        self.assertNotIn(self.FLY, c.pending_adopt)
+        self.assertIn("adopt_cancelled", [e["ev"] for e in seen])
+        # The restore lands anyway: it is the second copy, so it is dropped
+        # and the owner stays w1 (before: w0 took it, and both ran).
+        w0.last_ents = set()
+        c.on_adopted(w0, {"type": "adopted", "name": self.FLY, "t_ms": 2.0, "mode": "import"})
+        self.assertEqual(c.owner[self.FLY], "w1")
+        self.assertEqual(w0.writer.sent[-1], {"type": "release", "name": self.FLY, "tag": "drop"})
+
+
+class DuplicateResolutionTest(QuietTest):
+    """A body a live worker reports while another live worker owns it is
+    resolved after --dup-grace-s, and logged every 5 s, not every report."""
+
+    def pair(self, *argv: str) -> tuple[co.Coordinator, co.Worker, co.Worker, list[dict]]:
+        c = make(*argv)
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 1.8)
+        add_worker(c, "w1", "qc04", "arm64", 1.8)
+        c.owner[FLY_N] = "w0"
+        return c, c.workers["w0"], c.workers["w1"], record_events(c)
+
+    def test_the_owner_holds_it_so_the_other_copy_is_dropped(self) -> None:
+        c, w0, w1, seen = self.pair("--dup-grace-s", "0")
+        w0.last_ents = {FLY_N}
+        c.track_duplicates(w1, [FLY_N], 1000.0)
+        self.assertEqual(w1.writer.sent[-1], {"type": "release", "name": FLY_N, "tag": "drop"})
+        self.assertEqual(c.owner[FLY_N], "w0")
+        drop = next(e for e in seen if e["ev"] == "duplicate_adopt")
+        self.assertEqual((drop["worker"], drop["why"]), ("w1", "duplicate_body"))
+        self.assertEqual(c.dup_since, {})
+
+    def test_the_owner_lacks_it_so_the_only_copy_becomes_the_owners(self) -> None:
+        c, w0, w1, seen = self.pair("--dup-grace-s", "0")
+        w0.last_ents = set()
+        c.track_duplicates(w1, [FLY_N], 1000.0)
+        self.assertEqual(c.owner[FLY_N], "w1")
+        found = next(e for e in seen if e["ev"] == "body_found")
+        self.assertEqual((found["was"], found["why"]), ("w0", "duplicate_body"))
+        self.assertNotIn({"type": "release", "name": FLY_N, "tag": "drop"}, w1.writer.sent)
+
+    def test_an_owner_still_loading_is_waited_for(self) -> None:
+        c, w0, w1, _seen = self.pair("--dup-grace-s", "0")
+        w0.reported = False
+        c.track_duplicates(w1, [FLY_N], 1000.0)
+        self.assertEqual(c.owner[FLY_N], "w0")
+        self.assertEqual(w1.writer.sent, [])
+        self.assertIn(("w1", FLY_N), c.dup_since)
+
+    def test_grace_and_throttled_logging(self) -> None:
+        c, w0, w1, seen = self.pair()  # --dup-grace-s 2
+        w0.last_ents = {FLY_N}
+        for t in (1000.0, 1032.0, 1064.0):
+            c.track_duplicates(w1, [FLY_N], t)
+        self.assertEqual([e["ev"] for e in seen], ["duplicate_body"])
+        self.assertEqual(w1.writer.sent, [])
+        c.dup_since[("w1", FLY_N)] -= 3.0  # past the grace
+        c.track_duplicates(w1, [FLY_N], 1096.0)
+        self.assertEqual(w1.writer.sent[-1], {"type": "release", "name": FLY_N, "tag": "drop"})
+        # Gone from the report: forgotten.
+        c.track_duplicates(w1, [], 1128.0)
+        self.assertEqual((c.dup_since, c.dup_logged), ({}, {}))
+
+    def test_through_the_handler(self) -> None:
+        c = make()
+        place(c, SPREAD)
+        c.checkpoints = {n: (900.0, "Robot { }") for n in c.owner}
+        seen = record_events(c)
+        others = [n for n in c.owner if n != FLY_N]
+
+        async def go() -> None:
+            l0, l1 = LiveLink(c), LiveLink(c)
+            await l0.send(DuplicateGuardTest.hello("w0", 101), DuplicateGuardTest.state(1032.0, list(c.owner)))
+            await l1.send(DuplicateGuardTest.hello("w1", 102))
+            for i in range(5):
+                await l1.send(DuplicateGuardTest.state(1032.0 + 32 * i, [FLY_N]))
+            self.assertEqual(c.owner[FLY_N], "w0")
+            c.dup_since[("w1", FLY_N)] -= 3.0
+            await l1.send(DuplicateGuardTest.state(1300.0, [FLY_N]))
+            self.assertEqual(l1.writer.sent[-1], {"type": "release", "name": FLY_N, "tag": "drop"})
+            self.assertTrue(others)
+            await l0.close()
+            await l1.close()
+
+        asyncio.run(go())
+        self.assertEqual([e["ev"] for e in seen].count("duplicate_body"), 1)
+
+
+class SoakFollowUpTest(QuietTest):
+    """Replica cost, a fresh Webots' correction, per-host dead_s and the
+    status fields the soak driver needs."""
+
+    def test_parked_replicas_count_in_the_workers_load(self) -> None:
+        c = make()
+        place(c, SPREAD)
+        add_worker(c, "w1", "qc04", "arm64", 1.8)
+        c.replicas["w1"] = {FLY_N, FLY_S}
+        c.owner[FLY_S] = "w1"  # a replica of a body it owns is not counted
+        self.assertAlmostEqual(c.worker_states()["w1"].extra_ms, c.entity_cost(FLY_N), places=3)
+        # Pre-built for a move planned onto w1: it will be the live body,
+        # counted once as the island's cost.
+        c.unit_targets[FLY_N] = ("w1", time.monotonic(), "balance")
+        self.assertEqual(c.worker_states()["w1"].extra_ms, 0.0)
+        c0 = make("--replica-cost", "0")
+        add_worker(c0, "w1", "qc04", "arm64", 1.8)
+        c0.replicas["w1"] = {FLY_N}
+        self.assertEqual(c0.worker_states()["w1"].extra_ms, 0.0)
+
+    def test_a_fresh_webots_forgets_the_old_correction(self) -> None:
+        c = make()
+        seen = record_events(c)
+        c.saved_clocks = {"w1": {"webots_pid": 100, "host": "qc03", "offset_ms": 0.0, "local_t_ms": 0.0}}
+        c.balancer.correction.update({"w1": 0.5, "w2": 0.5, "w3": 0.5})
+
+        async def go() -> None:
+            links = [LiveLink(c) for _ in range(3)]
+            await links[0].send(SoakRaceTest.hello("w1", 101, False))  # new PID, fresh
+            await links[1].send(SoakRaceTest.hello("w2", 102, True))  # resuming: same process
+            c.saved_clocks["w3"] = {"webots_pid": 103, "host": "qc03"}
+            await links[2].send(SoakRaceTest.hello("w3", 103, False))  # same PID: same process
+            for link in links:
+                await link.close()
+
+        asyncio.run(go())
+        self.assertNotIn("w1", c.balancer.correction)
+        self.assertEqual((c.balancer.correction["w2"], c.balancer.correction["w3"]), (0.5, 0.5))
+        reset = [e for e in seen if e["ev"] == "correction_reset"]
+        self.assertEqual([(e["worker"], e["was_pid"]) for e in reset], [("w1", 100)])
+
+    def test_per_host_dead_s(self) -> None:
+        cfg = json.loads(json.dumps(CFG))
+        cfg["hosts"] = {"sm01": {"enabled": True, "dead_s": 8}}
+        c = make(cfg=cfg)
+        add_worker(c, "w0", "qc03", "arm64", 1.8)
+        w5 = add_worker(c, "w5", "sm01", "amd64", 2.25)
+        c.send_leases()
+        lease = [m for m in w5.sent if m["type"] == "lease"][-1]
+        self.assertEqual((lease["dead_s"], lease["busy_dead_s"]), (8.0, 30.0))
+        self.assertEqual([m for m in c.workers["w0"].writer.sent if m["type"] == "lease"][-1]["dead_s"], 3.0)
+        now = time.monotonic()
+        for w in c.workers.values():
+            w.seen = now - 5.0  # silent 5 s: dead on qc03, not yet on sm01
+        c.reap()
+        self.assertFalse(c.workers["w0"].alive)
+        self.assertTrue(c.workers["w5"].alive)
+        c.workers["w5"].seen = now - 9.0
+        c.reap()
+        self.assertFalse(c.workers["w5"].alive)
+
+    def test_status_gives_the_webots_pid(self) -> None:
+        c = make()
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 1.8)
+        c.workers["w0"].webots_pid, c.workers["w0"].pgid = 4321, 4300
+        c.replicas["w0"] = {FLY_N}
+        c.owner[FLY_N] = "w1"
+        doc = json.loads(json.dumps(c.status_doc()))["workers"]["w0"]
+        self.assertEqual((doc["webots_pid"], doc["pgid"], doc["dead_s"]), (4321, 4300, 3.0))
+        self.assertAlmostEqual(doc["replica_ms"], c.entity_cost(FLY_N), places=3)
+
+
 if __name__ == "__main__":
     unittest.main()

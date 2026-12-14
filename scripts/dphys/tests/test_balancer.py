@@ -300,6 +300,18 @@ class Learning(unittest.TestCase):
         self.assertAlmostEqual(b.relax("b", 200.0), 1.2, places=6)
         self.assertEqual(b.relax("b", 0.0), b.correction["b"])
 
+    def test_parked_replicas_count_in_load_and_learning(self) -> None:
+        # 14 Dec soak: sm01's workers held one live fly and parked fly
+        # replicas; measured against the live fly alone their correction
+        # sank to the floor (0.5). Counted, the same step time learns 1.
+        b = Balancer(BalancerConfig(correction_alpha=1.0, base_ms=0.0))
+        bare = WorkerState("a", "sm01", "amd64", 2, 3072, 2.2)
+        parked = WorkerState("a", "sm01", "amd64", 2, 3072, 2.2, extra_ms=20.0)
+        self.assertAlmostEqual(b.load_of(parked, 20.0), 2 * b.load_of(bare, 20.0), places=6)
+        self.assertAlmostEqual(b.observe(bare, 20.0, 40.0), 0.5, places=6)
+        b.forget("a")
+        self.assertAlmostEqual(b.observe(parked, 20.0, 40.0), 1.0, places=6)
+
     def test_uncalibrated_worker_runs_at_reference_speed(self) -> None:
         b = Balancer(BalancerConfig())
         self.assertEqual(b.speed(WorkerState("a", "h", "amd64", 4, 8000, None)), 1.0)
@@ -323,6 +335,10 @@ class Config(unittest.TestCase):
         self.assertEqual(HostPolicy.from_dict({"enabled": False}), HostPolicy(False, 1.0))
         with self.assertRaises(ValueError):
             HostPolicy.from_dict({"max_share": 2})
+        self.assertEqual(HostPolicy.from_dict({"dead_s": 8}).dead_s, 8.0)
+        self.assertIsNone(HostPolicy.from_dict({}).dead_s)
+        with self.assertRaises(ValueError):
+            HostPolicy.from_dict({"dead_s": 0.5})  # not above the lease margin
 
     def test_plan_is_deterministic(self) -> None:
         plans = [Balancer(BalancerConfig(), hosts()).plan(pool(), units({}), 0.0) for _ in range(3)]

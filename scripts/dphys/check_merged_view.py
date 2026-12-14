@@ -18,6 +18,7 @@ async def main(url, seconds):
     async with websockets.connect(url, max_size=None) as ws:
         await ws.send("w3d")
         ids, robots, report = set(), {}, {"unknown_update_ids": 0, "updates": 0, "events": []}
+        root_of = {}  # a node or delete message may come before the first model
         loop = asyncio.get_running_loop()
         end = loop.time() + seconds
         while loop.time() < end:

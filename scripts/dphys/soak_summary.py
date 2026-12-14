@@ -38,9 +38,17 @@ Measured:
   the deliberate kill or of a logged worker restart of that worker;
   duplicate bodies, unhosted bodies,
   adoption timeouts;
-- ghosts: merged-view checks with a ghost node or a robot shown twice;
+- ghosts: merged-view checks with a ghost node or a robot shown twice; a
+  view file that is empty, not JSON, or holds no model (the check never saw
+  the merged scene) is a failed check, not a crash;
+- duplicates: duplicate_body events, grouped into episodes per worker and
+  body (a gap over 30 s starts a new one), with their durations;
 - overruns: for each deliberate stall in the perturbation log, the clock
-  deficit 10 s and 60 s later (does the world catch up with wall time?).
+  deficit 10 s and 60 s later (does the world catch up with wall time?);
+  a missing stall record (the driver skipped it) fails stalls_recorded;
+- driver errors: every driver_error record of the perturbation log (a
+  failed systemctl, podman, curl or kill, or a skipped stall) fails
+  driver_clean: the perturbation it stood for never happened.
 
 Perturbation log: JSON lines {"t": epoch_s, "kind": "coordinator_restart" |
 "coordinator_kill" | "drain" | "undrain" | "worker_restart" | "stall",
@@ -104,12 +112,74 @@ def pct(values: list[float], q: float) -> float | None:
     return s[min(len(s) - 1, max(0, int(round(q * (len(s) - 1)))))]
 
 
+# The fleet's slots by species, as in coordinator.KINDS: the 14 December soak
+# counted its 32 fly handoffs as "robot".
+SLOT_KINDS = {"AARNN_SLOT_06": "fly", "AARNN_SLOT_09": "fly", "AARNN_SLOT_07": "fish"}
+
+
 def body_kind(name: str) -> str:
+    for slot, kind in SLOT_KINDS.items():
+        if name.startswith(slot):
+            return kind
     for key, kind in (("CELEGANS", "worm"), ("NAO", "nao"), ("SHARED_SNN", "nao"), ("HEXAPOD", "hexapod"),
                       ("DROSOPHILA", "fly"), ("ZEBRAFISH", "fish")):
         if key in name:
             return kind
     return "robot" if name.startswith("AARNN_") else "prop"
+
+
+def load_views(directory: str) -> list[dict]:
+    """The merged-view reports of a directory. A file that is empty, not a
+    JSON object, or has no model (the check never received the merged
+    scene) becomes {"invalid": reason, "file": name}: a failed check. In
+    the 14 December soak every hourly file was empty (the command failed
+    before the checker ran) and the summary stopped on the first one."""
+    out = []
+    for p in sorted(Path(directory).glob("*.json")):
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            out.append({"invalid": f"unreadable: {e}", "file": p.name})
+            continue
+        if not text.strip():
+            out.append({"invalid": "empty", "file": p.name})
+            continue
+        try:
+            doc = json.loads(text)
+        except json.JSONDecodeError as e:
+            out.append({"invalid": f"not JSON: {e.msg}", "file": p.name})
+            continue
+        if not isinstance(doc, dict):
+            out.append({"invalid": "not a JSON object", "file": p.name})
+        elif "model_robots" not in doc:
+            out.append({**doc, "invalid": "no model", "file": p.name})
+        else:
+            out.append({**doc, "file": p.name})
+    return out
+
+
+def duplicate_episodes(dups: list[dict], gap_s: float = 30.0) -> list[dict]:
+    """duplicate_body events grouped per (worker, body): a gap of more than
+    gap_s starts a new episode."""
+    open_: dict[tuple[str, str], dict] = {}
+    done: list[dict] = []
+    for e in dups:
+        owners = e.get("owners") or {}
+        for name in e.get("names") or []:
+            key = (str(e.get("worker")), str(name))
+            ep = open_.get(key)
+            if ep is not None and e["t"] - ep["end"] > gap_s:
+                done.append(ep)
+                ep = None
+            if ep is None:
+                ep = open_[key] = {"worker": key[0], "name": key[1], "owner": owners.get(name),
+                                   "start": e["t"], "end": e["t"], "events": 0}
+            ep["end"] = e["t"]
+            ep["events"] += 1
+    done.extend(open_.values())
+    for ep in done:
+        ep["duration_s"] = round(ep["end"] - ep["start"], 1)
+    return sorted(done, key=lambda x: x["start"])
 
 
 def summarise(events: list[dict], views: list[dict], perturbations: list[dict], *,
@@ -252,9 +322,13 @@ def summarise(events: list[dict], views: list[dict], perturbations: list[dict], 
             point["rehosted_s"] = round(back["t"] - s, 1) if back is not None else None
         restarts.append(point)
 
+    invalid_views = [v for v in views if v.get("invalid")]
     ghost_views = [v for v in views if v.get("ghosts_in_model", 0) > 0
                    or any(n > 1 for n in (v.get("model_robots") or {}).values())]
     unknown_ids = sum(v.get("unknown_update_ids", 0) for v in views)
+    driver_errors = [{k: p.get(k) for k in ("t", "rc", "what")} for p in perturbations
+                     if p.get("kind") == "driver_error"]
+    stalls = [p for p in perturbations if p.get("kind") == "stall"]
 
     overruns = []
     by_t = [(r["t"], r["world_t_ms"]) for r in reports if r.get("world_t_ms") is not None]
@@ -298,15 +372,21 @@ def summarise(events: list[dict], views: list[dict], perturbations: list[dict], 
         "webots_restarts": webots_restarts,
         "bodies_lost": [{k: x.get(k) for k in ("t", "name", "why", "expected")} for x in lost],
         "duplicate_bodies": len(dups),
+        "duplicate_episodes": duplicate_episodes(dups),
         "unhosted_events": len(unhosted),
         "adopt_timeouts": len(adopt_timeouts),
-        "views": {"checks": len(views), "with_ghosts": len(ghost_views), "unknown_update_ids": unknown_ids},
+        "views": {"checks": len(views), "with_ghosts": len(ghost_views), "unknown_update_ids": unknown_ids,
+                  "invalid": len(invalid_views),
+                  "invalid_files": [{"file": v.get("file"), "why": v.get("invalid")} for v in invalid_views]},
+        "stalls": len(stalls),
         "overruns": overruns,
+        "driver_errors": driver_errors,
     }
 
 
 def verdicts(s: dict, *, min_hours: float, min_handoffs: int, min_planned_restarts: int,
-             expected_kills: int, max_pause_s: float, rehost_s: float = 600.0) -> dict:
+             expected_kills: int, max_pause_s: float, rehost_s: float = 600.0,
+             expected_stalls: int = 0) -> dict:
     planned = [r for r in s["coordinator_restarts"] if r["planned"]]
     unplanned = [r for r in s["coordinator_restarts"] if not r["planned"]]
     pace = s["pace"]
@@ -324,18 +404,24 @@ def verdicts(s: dict, *, min_hours: float, min_handoffs: int, min_planned_restar
         "handoff_aborts": s["handoffs"]["aborted"] <= max(1, done // 50),
         "handoff_p95": (s["handoffs"]["wall_ms_p95"] or 0) <= 2000,
         "no_duplicates": s["duplicate_bodies"] == 0,
-        "no_ghosts": s["views"]["checks"] > 0 and s["views"]["with_ghosts"] == 0,
+        "no_ghosts": (s["views"]["checks"] > 0 and s["views"]["with_ghosts"] == 0
+                      and not s["views"].get("invalid")),
         "planned_restarts_done": len(planned) >= min_planned_restarts,
         "planned_restarts_keep_webots": all(not r["webots_restarted"] for r in planned),
         "planned_restarts_nothing_in_flight": all(not r["inflight"] for r in planned),
         "planned_restart_pause": all(r["pause_s"] is not None and r["pause_s"] <= max_pause_s for r in planned),
         "unplanned_restarts_are_the_kills": len(unplanned) == expected_kills,
-        "bodies_hosted_after_kill": all(r.get("rehosted_s") is not None and r["rehosted_s"] <= rehost_s
-                                        for r in unplanned),
+        # No unplanned restart when a kill was due is a fail, not a pass:
+        # the 14 December soak's kill never ran (driver_error).
+        "bodies_hosted_after_kill": ((bool(unplanned) or expected_kills == 0)
+                                     and all(r.get("rehosted_s") is not None and r["rehosted_s"] <= rehost_s
+                                             for r in unplanned)),
         "fences_only_after_kill": all(f["expected"] for f in s["fences"]),
         "webots_restarts_only_when_planned": all(x["expected"] for x in s["webots_restarts"]),
         "no_lost_bodies": all(x["expected"] for x in s["bodies_lost"]),
         "no_adopt_timeouts": s["adopt_timeouts"] == 0,
+        "stalls_recorded": s.get("stalls", 0) >= expected_stalls,
+        "driver_clean": not s.get("driver_errors"),
     }
 
 
@@ -350,6 +436,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-handoffs", type=int, default=50, help="per direction between architectures")
     ap.add_argument("--min-planned-restarts", type=int, default=10)
     ap.add_argument("--expected-kills", type=int, default=1, help="deliberate coordinator kills")
+    ap.add_argument("--expected-stalls", type=int, default=2,
+                    help="deliberate Webots stalls the driver must have logged (h 6:40 and h 18:40)")
     ap.add_argument("--max-pause-s", type=float, default=30.0)
     ap.add_argument("--rehost-s", type=float, default=600.0,
                     help="every body hosted again within this after an unplanned restart")
@@ -361,10 +449,7 @@ def main(argv: list[str] | None = None) -> int:
         events, skipped_events = load_jsonl(args.events)
         perturbations, skipped_perturbations = (load_jsonl(args.perturbations) if args.perturbations
                                                 else ([], 0))
-        views = []
-        if args.views:
-            for p in sorted(Path(args.views).glob("*.json")):
-                views.append(json.loads(p.read_text(encoding="utf-8")))
+        views = load_views(args.views) if args.views else []
         s = summarise(events, views, perturbations, since=args.since, until=args.until,
                       after_s=args.after_s)
     except (OSError, ValueError) as e:
@@ -374,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
     s["criteria"] = verdicts(s, min_hours=args.min_hours, min_handoffs=args.min_handoffs,
                              min_planned_restarts=args.min_planned_restarts,
                              expected_kills=args.expected_kills, max_pause_s=args.max_pause_s,
-                             rehost_s=args.rehost_s)
+                             rehost_s=args.rehost_s, expected_stalls=args.expected_stalls)
     s["pass"] = all(s["criteria"].values())
     print(json.dumps(s, indent=1))
     return 0 if s["pass"] else 1

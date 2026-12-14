@@ -20,6 +20,7 @@
 #   --stall-worker W worker whose Webots is stopped for 2 s at h 6:40 and
 #                    h 18:40 (default w3; it must run on this host or be
 #                    reachable as its host name over ssh)
+#   --stall-at LIST  minutes of the stalls (default 400,1120)
 #
 # Schedule, from the start (minutes):
 #   every 30 min    drain the next worker for 10 min, then undrain;
@@ -29,12 +30,16 @@
 # Drains never start within 5 min of a coordinator restart, nor in the hour
 # after the kill. Stop it with Ctrl-C: it undrains whatever it drained.
 # A failed curl, systemctl, podman or kill is logged ("driver_error") and the
-# soak goes on; it never stops the driver. An undrain is retried 5 times
+# soak goes on; it never stops the driver. A stall whose Webots PID the
+# coordinator's status does not give is logged as a driver_error too. sudo,
+# systemctl and podman run from /: rootless podman fails ("cannot chdir")
+# when the service user cannot enter the operator's working directory, which
+# stopped the 14 December soak's coordinator kill. An undrain is retried 5 times
 # (2, 4, 8, 16 s apart); if all fail, it is logged and tried again on the
 # next pass, and the driver restarts nothing while a worker stays drained.
 set -euo pipefail
 dry=0 hours=24 log="$HOME/dphys-soak/perturbations.jsonl" note_only="" note_worker="" note_window=""
-status=http://127.0.0.1:47493 svc=nm-dphys rotation=w3,w5,w1,w4,w6,w2 stall_worker=w3
+status=http://127.0.0.1:47493 svc=nm-dphys rotation=w3,w5,w1,w4,w6,w2 stall_worker=w3 stall_at=400,1120
 usage() { sed -n '/^# Drive/,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0" >&2; exit 2; }
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -51,10 +56,12 @@ while [ $# -gt 0 ]; do
     --user) svc=$2; shift 2 ;;
     --rotation) rotation=$2; shift 2 ;;
     --stall-worker) stall_worker=$2; shift 2 ;;
+    --stall-at) stall_at=$2; shift 2 ;;
     *) usage ;;
   esac
 done
 if [ -n "$note_window" ] && [ -z "$note_only" ]; then echo "--window-s goes with --note" >&2; exit 2; fi
+case "$log" in /*) ;; *) log="$PWD/$log" ;; esac  # the service commands run from /
 mkdir -p "$(dirname "$log")"
 IFS=, read -r -a workers <<< "$rotation"
 uid=$(id -u "$svc" 2>/dev/null || echo 0)
@@ -73,12 +80,16 @@ run() {
   local rc=0
   "$@" || rc=$?
   if [ "$rc" != 0 ]; then
-    printf '{"t": %s, "kind": "driver_error", "rc": %s, "what": "%s"}\n' "$(date +%s.%N)" "$rc" "$(printf '%s' "$*" | tr -d '"\\' | cut -c1-200)" >> "$log"
+    driver_error "$rc" "$*"
     echo "$(date -u +%H:%M:%S) failed (rc $rc): $*" >&2
   fi
   return 0
 }
-as_svc() { run sudo -u "$svc" env XDG_RUNTIME_DIR="/run/user/$uid" "$@"; }
+driver_error() {
+  printf '{"t": %s, "kind": "driver_error", "rc": %s, "what": "%s"}\n' "$(date +%s.%N)" "$1" "$(printf '%s' "$2" | tr -d '"\\' | cut -c1-200)" >> "$log"
+}
+# From /: the service user may not be able to enter the operator's directory.
+as_svc() { (cd / && run sudo -u "$svc" env XDG_RUNTIME_DIR="/run/user/$uid" "$@"); }
 post() { run curl -fsS -X POST "$status/$1?worker=$2" -o /dev/null; }
 # A worker left drained stays empty for the rest of the soak, so an undrain
 # is retried with a backoff; returns 1 (and logs driver_error) if all fail.
@@ -101,7 +112,7 @@ cleanup() { if [ -n "$drained" ] && undrain "$drained"; then note undrain "$drai
 trap cleanup EXIT
 
 [ "$dry" = 1 ] || note start  # soak_summary.py's window starts here
-start=$(date +%s) next_drain=0 next_restart=15 killed=0 stalls="400 1120" i=0
+start=$(date +%s) next_drain=0 next_restart=15 killed=0 stalls=" ${stall_at//,/ } " i=0
 end=$((start + hours * 3600))
 while [ "$(date +%s)" -lt "$end" ]; do
   min=$(( ($(date +%s) - start) / 60 ))
@@ -119,12 +130,18 @@ while [ "$(date +%s)" -lt "$end" ]; do
     if [ "$min" -eq "$s" ]; then
       pid=$(worker_field "$stall_worker" webots_pid 2>/dev/null || echo "")
       host=$(worker_field "$stall_worker" host 2>/dev/null || echo "")
-      if [ -n "$pid" ] && [ "$pid" != None ]; then
-        note stall "$stall_worker"
-        stall="kill -STOP $pid; sleep 2; kill -CONT $pid"
-        if [ "$host" = "$(hostname)" ]; then run sudo -u "$svc" sh -c "$stall"; else run ssh "$host" "sudo -u $svc sh -c '$stall'"; fi
-      fi
-      stalls=${stalls/$s/}
+      case "$pid" in
+        ''|None|*[!0-9]*)
+          # Never silent: the 14 December soak skipped both stalls unnoticed.
+          if [ "$dry" = 1 ]; then echo "  would stall $stall_worker (no Webots PID now)"
+          else driver_error 1 "stall $stall_worker: no webots_pid in $status/status"; fi ;;
+        *)
+          note stall "$stall_worker"
+          stall="kill -STOP $pid; sleep 2; kill -CONT $pid"
+          if [ "$host" = "$(hostname)" ]; then (cd / && run sudo -u "$svc" sh -c "$stall")
+          else run ssh "$host" "cd / && sudo -u $svc sh -c '$stall'"; fi ;;
+      esac
+      stalls=${stalls/ $s / }
     fi
   done
   near_restart=$(( (next_restart - min) <= 5 || (min - (next_restart - 120)) < 2 ))

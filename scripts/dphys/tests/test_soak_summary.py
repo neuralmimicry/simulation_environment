@@ -69,6 +69,7 @@ def soak(hours: float = 23.0, restarts: int = 10, handoffs_each_way: int = 60, k
     for i in range(3):
         ev.append({"ev": "migrate_done", "t": T0 + 7200 + i * 600, "name": "AARNN_NETWORK_CELEGANS_01",
                    "src": "w1", "dst": "w2", "wall_ms": 900.0})
+    perturb.append({"t": T0 + 15 * 3600, "kind": "stall", "worker": "w1", "s": 2.0})
     perturb.append({"t": T0 + 3 * 3600, "kind": "stall", "worker": "w1", "s": 2.0})
     return ev, perturb
 
@@ -84,7 +85,7 @@ class SoakSummaryTest(unittest.TestCase):
             ep.write_text("".join(json.dumps(e) + "\n" for e in events))
             pp.write_text("".join(json.dumps(p) + "\n" for p in perturb))
             for i, v in enumerate(views):
-                (vd / f"{i:03d}.json").write_text(json.dumps(v))
+                (vd / f"{i:03d}.json").write_text(v if isinstance(v, str) else json.dumps(v))
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 rc = ss.main(["--events", str(ep), "--perturbations", str(pp), "--views", str(vd), *extra])
@@ -254,9 +255,60 @@ class SoakSummaryTest(unittest.TestCase):
             if e.get("ev") == "report" and e["t"] > stall:
                 e["world_t_ms"] -= 2000.0
         rc, s = self.run_cli(events, perturb)
-        o = s["overruns"][0]
+        o = next(x for x in s["overruns"] if x["t"] == stall)
         self.assertAlmostEqual(o["deficit_s_after_10s"], 2.0, places=3)
         self.assertAlmostEqual(o["deficit_s_after_60s"], 2.0, places=3)
+
+    # ----- 14 December soak: what the summary missed or could not read
+    def test_empty_or_modelless_views_fail_without_a_crash(self) -> None:
+        nomodel = {"unknown_update_ids": 0, "updates": 0, "events": []}
+        rc, s = self.run_cli(*soak(), views=(GOOD_VIEW, "", "{torn", nomodel))
+        self.assertEqual(rc, 1)
+        self.assertFalse(s["criteria"]["no_ghosts"])
+        self.assertEqual((s["views"]["checks"], s["views"]["invalid"]), (4, 3))
+        self.assertEqual([v["why"] for v in s["views"]["invalid_files"]][0], "empty")
+        self.assertEqual([v["why"] for v in s["views"]["invalid_files"]][2], "no model")
+
+    def test_driver_errors_fail(self) -> None:
+        events, perturb = soak()
+        err = {"t": T0 + 12 * 3600, "kind": "driver_error", "rc": 1,
+               "what": "sudo -u nm-dphys env XDG_RUNTIME_DIR=/run/user/995 podman kill --signal KILL x"}
+        rc, s = self.run_cli(events, perturb + [err])
+        self.assertEqual(rc, 1)
+        self.assertFalse(s["criteria"]["driver_clean"])
+        self.assertEqual(s["driver_errors"][0]["rc"], 1)
+
+    def test_a_kill_that_never_happened_fails(self) -> None:
+        # The driver logged the kill, podman failed: no unplanned restart.
+        events, perturb = soak(kill=False)
+        rc, s = self.run_cli(events, perturb + [{"t": T0 + 12 * 3600, "kind": "coordinator_kill"}])
+        self.assertEqual(rc, 1)
+        self.assertFalse(s["criteria"]["unplanned_restarts_are_the_kills"])
+        self.assertFalse(s["criteria"]["bodies_hosted_after_kill"])
+        rc, s = self.run_cli(events, perturb, extra=("--expected-kills", "0"))
+        self.assertEqual(rc, 0, s["criteria"])
+
+    def test_missing_stalls_fail(self) -> None:
+        events, perturb = soak()
+        rc, s = self.run_cli(events, [p for p in perturb if p["kind"] != "stall"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(s["stalls"], 0)
+        self.assertFalse(s["criteria"]["stalls_recorded"])
+
+    def test_fleet_slots_are_counted_by_species(self) -> None:
+        self.assertEqual([ss.body_kind(n) for n in ("AARNN_SLOT_06", "AARNN_SLOT_09", "AARNN_SLOT_07")],
+                         ["fly", "fly", "fish"])
+        self.assertEqual(ss.body_kind("AARNN_SLOT_03"), "robot")
+
+    def test_duplicates_are_grouped_into_episodes(self) -> None:
+        events, perturb = soak()
+        for dt in (0, 5, 10, 100):
+            events.append({"ev": "duplicate_body", "t": T0 + 3600 + dt, "worker": "w2",
+                           "names": ["AARNN_SLOT_09"], "owners": {"AARNN_SLOT_09": "w1"}})
+        rc, s = self.run_cli(events, perturb)
+        self.assertFalse(s["criteria"]["no_duplicates"])
+        eps = s["duplicate_episodes"]
+        self.assertEqual([(e["events"], e["duration_s"], e["owner"]) for e in eps], [(3, 10.0, "w1"), (1, 0.0, "w1")])
 
 
 if __name__ == "__main__":
