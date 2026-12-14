@@ -2,8 +2,12 @@
 // SPDX-License-Identifier: MIT
 //
 // Licensed under the MIT License. See LICENSE in the project root.
+#include <webots/Camera.hpp>
+#include <webots/Device.hpp>
+#include <webots/Node.hpp>
 #include <webots/Supervisor.hpp>
 #include <device_mapper.hpp>
+#include "camera_sampling.hpp"
 #include "coalesced_frame_metrics.hpp"
 #include "exploration_gate.hpp"
 #include "inference_retry_policy.hpp"
@@ -22,6 +26,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -113,6 +118,30 @@ double load_world_elapsed_seconds(const std::string &world_path) {
 std::string env_or(const char *key, const char *fallback) {
   const char *value = std::getenv(key);
   return value && *value ? value : fallback;
+}
+
+// Distributed physics: before a robot changes physics worker, the worker
+// agent asks its controller to exit, so Webots never has to stop a running
+// controller (that hung R2025a workers in trials). The request is a file
+// NM_DPHYS_CTL_DIR/<robot name>.exit holding a token; the controller writes
+// the token to <robot name>.exit_ack and exits.
+bool dphys_exit_requested(const std::string &request_path) {
+  if (request_path.empty())
+    return false;
+  std::ifstream request(request_path);
+  if (!request)
+    return false;
+  std::string token;
+  std::getline(request, token);
+  const std::string ack = request_path + "_ack";
+  {
+    std::ofstream out(ack + ".tmp");
+    out << token << "\n";
+  }
+  std::rename((ack + ".tmp").c_str(), ack.c_str());
+  std::cout << "[nm_api_robot] exit requested by the physics worker: " << request_path
+            << std::endl;
+  return true;
 }
 
 std::string make_session_id(const std::string &robot_name) {
@@ -812,6 +841,21 @@ int main() {
     mapper.discover(robot, timestep);
     sensor_names = mapper.get_sensor_names();
     actuator_names = mapper.get_actuator_names();
+    const int camera_period = nm_webots::camera_sample_period_ms(
+        timestep, nm_webots::parse_camera_period_ms(std::getenv("NM_WEBOTS_CAMERA_PERIOD_MS")));
+    if (camera_period > timestep) {
+      int cameras = 0;
+      for (int i = 0; i < robot.getNumberOfDevices(); ++i) {
+        webots::Device *device = robot.getDeviceByIndex(i);
+        if (device && device->getNodeType() == webots::Node::CAMERA) {
+          static_cast<webots::Camera *>(device)->enable(camera_period);
+          ++cameras;
+        }
+      }
+      if (cameras > 0)
+        std::cout << "[nm_api_robot] camera sampling robot=" << robot_name
+                  << " cameras=" << cameras << " period_ms=" << camera_period << std::endl;
+    }
   }
 
   std::unique_ptr<InferenceWorker> worker;
@@ -963,6 +1007,9 @@ int main() {
   std::vector<float> all_actuators(static_cast<std::size_t>(mapper.get_output_size()), 0.5f);
   std::vector<std::chrono::steady_clock::time_point> output_until(actuator_indices.size());
   auto next_motor_status_log = std::chrono::steady_clock::time_point::min();
+  // Seconds between "motor outputs applied" lines (default 30).
+  const auto motor_status_interval = std::chrono::milliseconds(static_cast<long>(
+      1000.0 * std::clamp(std::atof(env_or("NM_WEBOTS_MOTOR_LOG_S", "30").c_str()), 0.5, 3600.0)));
   webots::Node *fly_body = worker && fly_effectors.active() ? robot.getSelf() : nullptr;
   double fly_lift_force = 0.0;
   double previous_fly_altitude = 0.0;
@@ -997,7 +1044,13 @@ int main() {
     worker->submit(std::move(frame));
   };
 
+  const std::string dphys_exit_path =
+      env_or("NM_DPHYS_CTL_DIR", "").empty()
+          ? std::string()
+          : env_or("NM_DPHYS_CTL_DIR", "") + "/" + robot.getName() + ".exit";
   while (robot.step(timestep) != -1) {
+    if (dphys_exit_requested(dphys_exit_path))
+      break;
     if (nao) {
       // The NAO body runs whether or not a network is bound, so an unbound or
       // paused NAO still stands and rights itself.
@@ -1049,7 +1102,7 @@ int main() {
                   << (nao->joint_mode() ? nao->joint_drive().active_channels(sim_ms)
                                         : nao->effectors().active_channels(sim_ms))
                   << std::endl;
-        next_motor_status_log = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        next_motor_status_log = std::chrono::steady_clock::now() + motor_status_interval;
       }
       continue;
     }
@@ -1102,7 +1155,7 @@ int main() {
         std::cout << "[nm_api_robot] motor outputs applied robot=" << robot_name
                   << " network=" << binding.network_id
                   << " active_motors=" << active_motors << std::endl;
-        next_motor_status_log = now + std::chrono::seconds(30);
+        next_motor_status_log = now + motor_status_interval;
       }
     }
   }

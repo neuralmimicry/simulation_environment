@@ -6,6 +6,7 @@
 #include <webots/Node.hpp>
 #include <webots/Supervisor.hpp>
 #include <nlohmann/json.hpp>
+#include "dphys_view.hpp"
 #include "habitat_policy.hpp"
 #include "light_response.hpp"
 #include "play_area_runtime.hpp"
@@ -63,7 +64,8 @@ std::string env_or(const char *key, const char *fallback) {
 
 void remove_unbound_robots(Supervisor &supervisor, const std::string &fleet_path,
                            const std::string &capabilities_path,
-                           RobotMobility &mobility_by_robot, Bounds3d &water_bounds) {
+                           RobotMobility &mobility_by_robot, Bounds3d &water_bounds,
+                           bool prune) {
   json robots = json::object();
   json profiles = json::object();
   json slots = json::object();
@@ -131,14 +133,21 @@ void remove_unbound_robots(Supervisor &supervisor, const std::string &fleet_path
         binding != robots.end() && binding->is_object()
             ? binding->value("network_id", std::string{})
             : std::string{};
-    if (network_id.find_first_not_of(" \t\r\n") == std::string::npos) {
+    if (network_id.find_first_not_of(" \t\r\n") == std::string::npos && prune) {
       std::cout << "[nm_ecology] removing unbound robot slot=" << robot_name << std::endl;
       node->remove();
       ++removed;
     } else {
-      const std::string profile = binding->value("robot_profile", std::string{});
-      const auto profile_config = profiles.find(profile);
+      // Under distributed physics the coordinator places every slot, so an
+      // unbound one is kept; with no binding it takes the slot's own profile.
       const auto slot_profile = slots.find(robot_name);
+      const bool bound = binding != robots.end() && binding->is_object();
+      const std::string profile =
+          bound ? binding->value("robot_profile", std::string{})
+                : (slot_profile != slots.end() && slot_profile->is_string()
+                       ? slot_profile->get<std::string>()
+                       : std::string{});
+      const auto profile_config = profiles.find(profile);
       const bool profile_matches_slot = slot_profile != slots.end() &&
           slot_profile->is_string() && slot_profile->get<std::string>() == profile;
       if (profile_matches_slot && profile_config != profiles.end() && profile_config->is_object()) {
@@ -259,6 +268,11 @@ bool save_world_clock(const std::filesystem::path &path, double elapsed) {
 
 int main() {
   Supervisor supervisor;
+  nm_webots::DphysView dphys;
+  const bool distributed = dphys.enabled();
+  if (distributed)
+    std::cout << "[nm_ecology] distributed physics: acting only on bodies this worker owns"
+              << std::endl;
   const int step_ms = static_cast<int>(supervisor.getBasicTimeStep());
   RobotMobility mobility_by_robot;
   Bounds3d water_bounds{2.82, 7.38, -2.28, 2.28, 0.06, 0.44};
@@ -267,11 +281,12 @@ int main() {
       "/opt/neuralmimicry/simulation_environment/webots_world/configs/robot_capabilities.json");
   remove_unbound_robots(
       supervisor, env_or("NM_WEBOTS_FLEET_CONFIG", "/etc/neuralmimicry/webots/fleet.json"),
-      capabilities_path, mobility_by_robot, water_bounds);
+      capabilities_path, mobility_by_robot, water_bounds, !distributed);
   // The NAO play area's layout sits next to the capability contract.
   const std::string default_play_area =
       (std::filesystem::path(capabilities_path).parent_path() / "nao_play_area.json").string();
   nm_webots::PlayAreaRuntime play_area;
+  play_area.set_dphys(&dphys);
   play_area.load(supervisor, env_or("NM_WEBOTS_PLAY_AREA_FILE", default_play_area.c_str()),
                  step_ms);
   Node *daylight = supervisor.getFromDef("NM_DAYLIGHT");
@@ -300,24 +315,34 @@ int main() {
     Mobility mobility;
   };
   std::vector<TrackedRobot> tracked_robots;
-  Node *root = supervisor.getRoot();
-  Field *children = root ? root->getField("children") : nullptr;
-  if (children) {
+  // Habitat limits apply to the robots this worker simulates. Under
+  // distributed physics the list is rebuilt whenever ownership changes,
+  // because a robot handed to or from another worker has new handles.
+  auto rebuild_tracked = [&]() {
+    tracked_robots.clear();
+    Node *root = supervisor.getRoot();
+    Field *children = root ? root->getField("children") : nullptr;
+    if (!children)
+      return;
     for (int index = 0; index < children->getCount(); ++index) {
       Node *node = children->getMFNode(index);
       Field *name_field = node ? node->getField("name") : nullptr;
       if (!name_field)
         continue;
-      const auto mobility = mobility_by_robot.find(name_field->getSFString());
-      if (mobility == mobility_by_robot.end())
+      const std::string name = name_field->getSFString();
+      const auto mobility = mobility_by_robot.find(name);
+      if (mobility == mobility_by_robot.end() || !dphys.owns(name))
         continue;
       Field *translation = node->getField("translation");
       if (translation)
         tracked_robots.push_back({translation, mobility->second});
     }
-  }
+  };
+  rebuild_tracked();
 
-  const std::string state_path = env_or("NM_WEBOTS_RUNTIME_WORLD_FILE", "");
+  // A worker holds only part of the world, so it never saves the world file;
+  // the coordinator's checkpoints cover distributed runs.
+  const std::string state_path = distributed ? "" : env_or("NM_WEBOTS_RUNTIME_WORLD_FILE", "");
   const auto state_file = state_path.empty() ? std::filesystem::path{} : std::filesystem::path(state_path);
   const auto clock_file = state_path.empty() ? std::filesystem::path{} : std::filesystem::path(state_path + ".clock");
   const double elapsed_before_start = load_world_clock(clock_file);
@@ -328,8 +353,16 @@ int main() {
             << "ms; state=" << (state_path.empty() ? "disabled" : state_path)
             << "; prior_elapsed=" << elapsed_before_start << "s\n";
 
+  std::uint64_t steps = 0;
   while (supervisor.step(step_ms) != -1) {
     const double t = elapsed_before_start + supervisor.getTime();
+    if (distributed && ++steps % 4 == 0 && dphys.refresh()) {
+      rebuild_tracked();
+      play_area.on_ownership_change();
+      std::cout << "[nm_ecology] ownership epoch=" << dphys.epoch() << " worker=" << dphys.worker()
+                << " owned=" << dphys.owned_count() << " habitat_tracked=" << tracked_robots.size()
+                << std::endl;
+    }
     // All robots and ecology use this one world clock. Real-time mode targets
     // wall-clock pacing; network inference never owns or advances a private clock.
     // A complete day-night cycle takes twelve world-clock minutes and a seasonal

@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Headless runtime of the neuralmimicry Webots fork (R2027a with engine
+# acoustics) for distributed-physics workers, one file for linux/amd64 and
+# linux/arm64. It follows the fork's scripts/neuralmimicry/Containerfile.runtime
+# (same Ubuntu packages, same tarball layout under /usr/local/webots); every
+# worker, whatever its architecture, must run the same fork build, because
+# R2027a changed the controller wire format.
+#
+# Targets:
+#   runtime  Webots, Xvfb, Mesa (llvmpipe), Python 3: what a worker runs.
+#   devel    runtime plus a C++ toolchain, libcurl and nlohmann-json: builds
+#            the C++ robot controllers against this image's libController
+#            (they must be rebuilt for each Webots build and architecture).
+# BASE must be the Ubuntu release the tarball was built on: 24.04 (default)
+# or 26.04. Build context: a directory holding only the tarball. Use
+# build_runtime.sh, which checks the tarball's checksum and names the image.
+# Unlike the fork's image this one leaves out Java (no worker controller uses
+# it) and adds libcurl (nm_api_robot_controller) and util-linux (flock, used
+# by the calibration).
+ARG BASE=docker.io/library/ubuntu:24.04
+FROM ${BASE} AS runtime
+ARG TARBALL
+ARG WEBOTS_BUILD=r2027a-acoustics-1
+ARG SOURCE_COMMIT=unknown
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8
+# Package names that differ: 24.04 has the t64-suffixed Qt 6.4 libraries and
+# assimp 5, 26.04 Qt 6.10 without the suffix (except QtCore) and assimp 6.
+RUN . /etc/os-release && case "$VERSION_ID" in \
+      24.04) t64=t64 assimp=libassimp5 ;; \
+      26.04) t64= assimp=libassimp6 ;; \
+      *) echo "unsupported Ubuntu release: $VERSION_ID" >&2; exit 1 ;; \
+    esac \
+ && apt-get update && apt-get install -y --no-install-recommends \
+      libqt6core6t64 libqt6gui6$t64 libqt6widgets6$t64 libqt6network6$t64 libqt6opengl6$t64 \
+      libqt6openglwidgets6$t64 libqt6printsupport6$t64 libqt6qml6 libqt6websockets6 libqt6xml6$t64 \
+      libqt6dbus6$t64 qt6-qpa-plugins libxkbcommon-x11-0 libxcb-cursor0 \
+      $assimp libois-1.3.0v5 libttspico0t64 libttspico-data libopenal1 libglu1-mesa libgl1 \
+      libfreetype6 libssh-4 ffmpeg \
+      xvfb xauth libgl1-mesa-dri libglx-mesa0 python3 python3-numpy ca-certificates procps xz-utils \
+      util-linux libcurl4t64 \
+ && rm -rf /var/lib/apt/lists/*
+# Multi-threaded xz, and the archive never lands in a layer.
+RUN --mount=type=bind,source=${TARBALL},target=/tmp/webots.tar.xz \
+    tar -I 'xz -T4' -xf /tmp/webots.tar.xz -C /usr/local \
+ && test -x /usr/local/webots/webots \
+ && echo "${WEBOTS_BUILD}" > /usr/local/webots/neuralmimicry-build.txt
+ENV WEBOTS_HOME=/usr/local/webots PATH=/usr/local/webots:$PATH USER=webots
+LABEL org.opencontainers.image.title="webots-nm-runtime" \
+      org.opencontainers.image.description="Headless neuralmimicry Webots fork for distributed-physics workers" \
+      org.opencontainers.image.version="${WEBOTS_BUILD}" \
+      org.opencontainers.image.revision="${SOURCE_COMMIT}" \
+      org.opencontainers.image.source="https://github.com/neuralmimicry/simulation_environment" \
+      org.opencontainers.image.licenses="Apache-2.0 AND MIT" \
+      ai.neuralmimicry.webots.tarball="${TARBALL}"
+
+FROM runtime AS devel
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      g++ make pkg-config libcurl4-openssl-dev nlohmann-json3-dev \
+ && rm -rf /var/lib/apt/lists/*

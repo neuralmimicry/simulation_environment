@@ -1,0 +1,1610 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+"""Distributed Webots physics coordinator.
+
+Owns the authority map of one shared world that several Webots physics
+workers simulate together. Each entity (robot or loose prop) is simulated by
+exactly one worker; the others show it as a ghost avatar.
+
+Interaction groups: entities closer than their pair's merge radius form one
+group, which always lives in a single worker, so contact between them (two
+NAOs, a NAO and a ball) is solved exactly by one ODE island. Co-located pairs
+split only beyond 1.33x the merge radius (hysteresis).
+
+Placement, ``--placement balanced`` (default): every group, or single body,
+is an island, and balancer.py places the islands on the workers so as to
+minimise the most loaded worker's step time. Workers register their
+architecture, CPUs, memory and calibrated step rate, and report the wall time
+their steps take; arm64 and amd64 workers are used together. Islands stay
+where they are unless a move lowers the maximum by more than the hysteresis,
+outside a per-body cooldown; hosts can be disabled (sm01 by default) or
+capped to a share of the world. Regions (cells) seed placement and break
+ties, and have sticky owners, but crossing a cell edge alone hands nothing
+over.
+
+``--placement static`` keeps the prototype's rules for its trials: an entity
+belongs to the worker that the config's cell_worker map gives its cell; a
+group lives on the worker that owns its robots' cells when every robot
+stands inside that worker's cells (past the margin), else on the worker that
+already holds most of it (robots count double).
+
+Status: GET /status (placement, per-worker load, regions, islands, holds),
+/metrics (Prometheus text) and /healthz on ``--status-listen``.
+
+Restart safety: with ``--state-file`` the owner map, the latest checkpoint of
+every body and the balancer's sticky state are saved every few seconds and on
+SIGTERM. A restarted coordinator reloads them; fresh workers then remove
+those bodies at start-up and import them from the checkpoints, and resuming
+workers keep the bodies they still hold.
+
+Clock: every worker may run at most WINDOW ms ahead of the slowest live one.
+A worker silent for DEAD_S seconds is dropped from the window, and its
+entities are re-adopted elsewhere from their last checkpoint.
+
+Handoff: the source and target workers are held at a common sim time T; the
+source exports the node (pose, hidden joint positions and body velocities)
+and removes it; the target imports it. The robot's controller restarts in
+the target from the shared world clock.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import os
+import re
+import signal
+import socket
+import time
+from typing import Any
+
+from balancer import (
+    DEFAULT_COSTS_MS,
+    DEFAULT_MAX_STEP_MS,
+    Balancer,
+    BalancerConfig,
+    HostPolicy,
+    Plan,
+    Unit,
+    WorkerState,
+    unit_key,
+)
+
+STATE_VERSION = 1
+# Hosts the balancer leaves alone unless the config's "hosts" says otherwise:
+# sm01 is Gail's host, and Gail has priority there.
+DEFAULT_HOSTS: dict[str, dict[str, Any]] = {"sm01": {"enabled": False}}
+
+KINDS = {  # prefix -> (kind, merge radius m)
+    "AARNN_NETWORK_SHARED_SNN": ("nao", 1.2),
+    "AARNN_NETWORK_NAO": ("nao", 1.2),
+    "AARNN_NETWORK_CELEGANS": ("worm", 0.3),
+    "AARNN_SLOT_06": ("fly", 0.3),
+    "AARNN_SLOT_09": ("fly", 0.3),
+    "AARNN_SLOT_07": ("fish", 0.4),
+    "NM_PLAY_": ("prop", 0.35),
+}
+
+
+def kind_of(name):
+    for prefix, (kind, radius) in KINDS.items():
+        if name.startswith(prefix):
+            return kind, radius
+    return "prop", 0.35
+
+
+def pair_radius(a, b):
+    ka, ra = kind_of(a)
+    kb, rb = kind_of(b)
+    if ka == "prop" and kb == "prop":
+        return 0.25
+    if "prop" in (ka, kb):
+        other = rb if ka == "prop" else ra
+        return min(0.6, max(0.35, other * 0.5))
+    return max(ra, rb)
+
+
+class Worker:
+    def __init__(self, wid: str, writer: asyncio.StreamWriter) -> None:
+        self.wid = wid
+        self.writer = writer
+        self.t_ms = 0.0
+        self.pace = 0.0
+        self.seen = time.monotonic()
+        self.basic_ms = 8
+        self.agent_ms = 32
+        self.host = "?"
+        self.alive = True
+        # Registration (balancer inputs) and the reported load.
+        self.arch = "unknown"
+        self.cores = 1.0
+        self.mem_mb = 0
+        self.step_rate: float | None = None
+        self.webots = ""
+        self.ghost_removal = False
+        self.world_host = False
+        self.step_ms: float | None = None  # wall ms per agent step inside Webots' step
+        self.comp: frozenset[str] = frozenset()  # bodies held, and since when
+        self.comp_since = time.monotonic()
+        self.restore_names: list[str] = []  # checkpoints to import once ownership is applied
+        self.resuming = False  # had applied an ownership before it said hello (coordinator restart)
+        self.drained = False  # operator drain: islands move off, nothing new arrives
+        self.last_observe = 0.0
+        self.hello_at = time.monotonic()
+        self.hold_ms = None
+        self.ents = {}
+        self.busy = False  # inside a blocking scene change (import, controller start)
+        self.reported = False  # has sent a state message since hello
+        self.catching_up = False  # paused for a scene change, now running free
+        self.gate_sent = None
+        # Fencing: how to stop this worker's Webots, and whether it has been.
+        self.webots_pid = None
+        self.pgid = None
+        self.fence_started = False
+        self.fenced = False
+        self.last_ents = set()
+
+    def send(self, msg):
+        if not self.alive:
+            return
+        try:
+            self.writer.write((json.dumps(msg, separators=(",", ":")) + "\n").encode())
+        except Exception:
+            self.alive = False
+
+
+class Coordinator:
+    def __init__(self, cfg: dict[str, Any], args: argparse.Namespace) -> None:
+        self.cfg = cfg
+        self.args = args
+        self.workers: dict[str, Worker] = {}
+        self.owner: dict[str, str] = dict(cfg["initial_owner"])  # entity -> worker id
+        self.pos = {}
+        self.vel = {}
+        self.checkpoints = {}  # entity -> (t_ms, wbt)
+        self.migrating = {}  # entity -> migration record
+        self.events = open(args.events, "a") if args.events else None
+        self.t0 = time.monotonic()
+        self.contacts = {}
+        self.cell_of = {}
+        # World hold: time during which every live worker is blocked at once.
+        self.hold_cur_ms = 0.0
+        self.hold_max_ms = 0.0
+        self.hold_total_ms = 0.0
+        self.hold_count = 0
+        self.hold_busy = set()
+        self.hold_prev_blocked = False
+        self.last_hold_check = None
+        # Pre-built replicas on each worker, as the workers report them.
+        self.replicas = {}  # wid -> set of names
+        self.prebuild_inflight = {}  # wid -> (name, wall)
+        self.replica_needed = {}  # (wid, name) -> last wall time it was a likely owner
+        self.yaw = {}
+        self.observers = []
+        self.fence_tasks = set()
+        # Balanced placement.
+        self.placement = args.placement
+        self.balancer = Balancer(
+            BalancerConfig.from_dict(cfg.get("balancer")),
+            {h: HostPolicy.from_dict(p) for h, p in {**DEFAULT_HOSTS, **(cfg.get("hosts") or {})}.items()},
+            HostPolicy.from_dict(cfg.get("default_host")),
+            region_owner=cfg.get("cell_worker") or {})
+        self.costs: dict[str, float] = {**DEFAULT_COSTS_MS, **(cfg.get("kind_costs_ms") or {})}
+        self.entity_costs: dict[str, float] = dict(cfg.get("entity_costs_ms") or {})
+        self.max_steps: dict[str, int] = {**DEFAULT_MAX_STEP_MS, **(cfg.get("max_step_ms") or {})}
+        self.pins: dict[str, str] = dict(cfg.get("pins") or {})
+        self.unit_targets: dict[str, tuple[str, float, str]] = {}  # entity -> (worker, since, reason)
+        self.last_plan: Plan | None = None
+        self.last_plan_at = 0.0
+        self.last_bound: str | None = None
+        self.moves_total = 0
+        self.handoffs_total = 0
+        self.recoveries_total = 0
+        # Restart safety.
+        self.restore: set[str] = set()  # bodies to import from checkpoints on their owner
+        self.pending_adopt: dict[str, tuple[str, float]] = {}  # entity -> (worker, since)
+        self.unhosted_logged: set[str] = set()
+        self.group_logged: dict[str, float] = {}
+        self.loop_tick = time.monotonic()
+        self.last_saved = 0.0
+        self.save_task: asyncio.Future[None] | None = None
+        self.world_t_ms: float | None = None
+        self.world_pace: float | None = None
+        if args.state_file:
+            self.load_state(args.state_file)
+
+    # ----- logging
+    def event(self, **kw):
+        kw["wall_s"] = round(time.monotonic() - self.t0, 3)
+        kw["t"] = round(time.time(), 3)
+        line = json.dumps(kw, separators=(",", ":"))
+        print(line, flush=True)
+        if self.events:
+            self.events.write(line + "\n")
+            self.events.flush()
+
+    # ----- geometry
+    def cell(self, p):
+        for c in self.cfg["cells"]:
+            if c["x"][0] <= p[0] < c["x"][1] and c["y"][0] <= p[1] < c["y"][1]:
+                return c["name"]
+        return self.cfg.get("default_cell", "centre")
+
+    def inside_margin(self, p, name, margin=0.25):
+        for c in self.cfg["cells"]:
+            if c["name"] == name:
+                return (c["x"][0] + margin <= p[0] < c["x"][1] - margin
+                        and c["y"][0] + margin <= p[1] < c["y"][1] - margin)
+        return True
+
+    def live(self):
+        return [w for w in self.workers.values() if w.alive]
+
+    # ----- placement
+    def entity_cost(self, name: str) -> float:
+        if name in self.entity_costs:
+            return float(self.entity_costs[name])
+        return float(self.costs.get(kind_of(name)[0], self.costs.get("prop", 0.05)))
+
+    def entity_max_step(self, name: str) -> int:
+        return int(self.max_steps.get(kind_of(name)[0], 8))
+
+    def groups(self) -> list[list[str]]:
+        """Interaction groups (islands) of the entities with a known position."""
+        names = [n for n in self.owner if n in self.pos]
+        parent = {n: n for n in names}
+
+        def find(x: str) -> str:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for i, a in enumerate(names):
+            pa = self.pos[a]
+            for b in names[i + 1:]:
+                pb = self.pos[b]
+                r = pair_radius(a, b)
+                if self.owner.get(a) == self.owner.get(b):
+                    r *= 1.33  # hysteresis: co-located groups split later
+                if math.hypot(pa[0] - pb[0], pa[1] - pb[1]) < r:
+                    parent[find(a)] = find(b)
+        groups: dict[str, list[str]] = {}
+        for n in names:
+            groups.setdefault(find(n), []).append(n)
+        return [sorted(g) for g in groups.values()]
+
+    def predicted_ms(self, wid: str) -> float:
+        plan = self.last_plan
+        if plan is not None and wid in plan.predicted_ms:
+            return plan.predicted_ms[wid]
+        return self.cost_on(wid)
+
+    def unit_owner(self, members: list[str], live_ids: set[str]) -> str | None:
+        """The worker holding most of an island's cost (ties: the less loaded)."""
+        held: dict[str, float] = {}
+        for m in members:
+            o = self.owner.get(m)
+            if o in live_ids:
+                held[o] = held.get(o, 0.0) + self.entity_cost(m)
+        if not held:
+            return self.owner.get(members[0])
+        return max(sorted(held), key=lambda w: (held[w], -self.predicted_ms(w)))
+
+    def build_units(self) -> list[Unit]:
+        live_ids = {w.wid for w in self.live()}
+        units = []
+        for members in self.groups():
+            anchor = max(members, key=lambda m: (self.entity_cost(m), m))
+            pinned = next((self.pins[m] for m in members if m in self.pins), None)
+            movable = not any(m in self.migrating or m in self.pending_adopt for m in members)
+            units.append(Unit(unit_key(members), tuple(members),
+                              round(sum(self.entity_cost(m) for m in members), 4),
+                              self.cell(self.pos[anchor]), self.unit_owner(members, live_ids),
+                              min(self.entity_max_step(m) for m in members), movable, pinned))
+        return units
+
+    def worker_states(self) -> dict[str, WorkerState]:
+        # A worker is offered islands once it has reported (it has loaded its
+        # world and applied its start-up ownership).
+        return {w.wid: WorkerState(w.wid, w.host, w.arch, w.cores, w.mem_mb, w.step_rate,
+                                   w.basic_ms, w.world_host, w.alive and w.reported and not w.drained)
+                for w in self.workers.values()}
+
+    def desired_owners(self):
+        if self.placement == "balanced":
+            return self.desired_owners_balanced()
+        return self.desired_owners_static()
+
+    def desired_owners_balanced(self) -> dict[str, str]:
+        """Every member of an island goes to the island's worker: the one
+        the last balancer plan chose for it, else the one holding most of it."""
+        live_ids = {w.wid for w in self.live()}
+        desired: dict[str, str] = {}
+        for members in self.groups():
+            target = self.unit_owner(members, live_ids)
+            planned = {self.unit_targets[m][0] for m in members if m in self.unit_targets}
+            if len(planned) == 1 and all(m in self.unit_targets for m in members):
+                t = next(iter(planned))
+                if t in live_ids:
+                    target = t
+            if target is None:
+                continue
+            for m in members:
+                desired[m] = target
+            if len(members) > 1 and len({self.owner.get(m) for m in members}) > 1:
+                self.log_group(members, target)
+        return {m: w for m, w in desired.items() if w in live_ids}
+
+    def log_group(self, members: list[str], target: str) -> None:
+        """A group split over workers, logged once per target (and again
+        after 5 s), not on every loop round."""
+        key = unit_key(members) + ">" + target
+        now = time.monotonic()
+        if now - self.group_logged.get(key, -math.inf) >= 5.0:
+            self.group_logged[key] = now
+            self.event(ev="group", members=sorted(members), target=target)
+
+    def desired_owners_static(self):
+        cell_map = self.cfg["cell_worker"]
+        live_ids = {w.wid for w in self.live()}
+        desired = {}
+        for members in self.groups():
+            robots = [m for m in members if not m.startswith("NM_PLAY_")]
+            if len(members) > 1:
+                count = {}
+                for m in members:
+                    count[self.owner[m]] = count.get(self.owner[m], 0) + (2 if m in robots else 1)
+                target = max(sorted(count), key=lambda w: (count[w], -self.load(w)))
+                # A group follows its robots across a region boundary: when
+                # every robot in it stands inside (past the margin) cells of
+                # one live worker, the whole group moves there. Otherwise a
+                # NAO with props near it would never leave its first worker.
+                if robots:
+                    owners = {cell_map.get(self.cell(self.pos[r])) for r in robots}
+                    if (len(owners) == 1 and owners <= live_ids
+                            and all(self.inside_margin(self.pos[r], self.cell(self.pos[r]))
+                                    for r in robots)):
+                        target = owners.pop()
+                for m in members:
+                    desired[m] = target
+                if len({self.owner[m] for m in members}) > 1:
+                    self.log_group(members, target)
+            else:
+                m = members[0]
+                c = self.cell(self.pos[m])
+                target = cell_map.get(c, self.owner[m])
+                if target != self.owner[m] and not self.inside_margin(self.pos[m], c):
+                    target = self.owner[m]
+                desired[m] = target
+        return {m: w for m, w in desired.items() if w in live_ids}
+
+    def load(self, wid):
+        return sum(1 for o in self.owner.values() if o == wid)
+
+    def cost_on(self, wid: str) -> float:
+        return round(sum(self.entity_cost(n) for n, o in self.owner.items() if o == wid), 3)
+
+    # ----- balancing
+    def balance_round(self, now: float) -> None:
+        """Plan once; planned moves become targets the handoff loop carries out."""
+        for name, (wid, since, _reason) in list(self.unit_targets.items()):
+            w = self.workers.get(wid)
+            if (self.owner.get(name) == wid or w is None or not w.alive
+                    or now - since > self.args.target_ttl_s):
+                self.unit_targets.pop(name, None)
+        units = self.build_units()
+        states = self.worker_states()
+        plan = self.balancer.plan(states, units, now)
+        self.last_plan, self.last_plan_at = plan, now
+        for mv in plan.moves:
+            src = self.workers.get(mv.src) if mv.src else None
+            if src is not None and not src.alive:
+                continue  # a dead worker's bodies are recovered once it is fenced
+            if all(self.unit_targets.get(m, (None,))[0] == mv.dst for m in mv.members):
+                continue
+            for m in mv.members:
+                self.unit_targets[m] = (mv.dst, now, mv.reason)
+            self.balancer.record_move(mv.members, now)
+            self.moves_total += 1
+            self.event(ev="balance_move", unit=mv.unit, members=list(mv.members), src=mv.src,
+                       dst=mv.dst, reason=mv.reason, gain_ms=mv.gain_ms,
+                       predicted_ms=plan.predicted_ms, max_load=plan.max_load)
+        if plan.bound_by != self.last_bound:
+            self.last_bound = plan.bound_by
+            if plan.bound_by:
+                self.event(ev="balance_bound", unit=plan.bound_by, worker=plan.bottleneck,
+                           predicted_ms=plan.predicted_ms.get(plan.bottleneck or "", 0.0))
+        if plan.unplaced or plan.cap_violations:
+            self.event(ev="balance_unplaced", unplaced=plan.unplaced, cap_violations=plan.cap_violations)
+
+    def recovery_targets(self, names: list[str]) -> dict[str, str]:
+        """Live workers for bodies whose worker is gone, by the balancer."""
+        states = self.worker_states()
+        units = self.build_units()
+        plan = self.balancer.placement(states, units)
+        out: dict[str, str] = {}
+        by_member = {m: u for u in units for m in u.members}
+        for name in names:
+            u = by_member.get(name)
+            target = plan.assignment.get(u.key) if u is not None else None
+            if target is None:
+                target = self.balancer.choose_worker(
+                    states, units, self.entity_cost(name),
+                    self.cell(self.pos.get(name, [0.0, 0.0, 0.0])), self.entity_max_step(name))
+            if target is not None:
+                out[name] = target
+        return out
+
+    def migration_ready(self, name: str, target: str, now: float) -> bool:
+        """A planned move waits (up to --prebuild-wait-s) for its replica, so
+        the handoff is a state swap; contact merges never wait."""
+        if self.placement != "balanced" or self.args.handoff != "swap" or self.import_only(name):
+            return True
+        planned = self.unit_targets.get(name)
+        if planned is None or planned[0] != target:
+            return True
+        if name in self.replicas.get(target, set()):
+            return True
+        return now - planned[1] >= self.args.prebuild_wait_s
+
+    def observe_load(self, w: Worker, now: float) -> None:
+        """Feed a worker's measured step time to the balancer's speed
+        correction once its bodies have been unchanged for a while."""
+        if (w.step_ms is None or w.busy or w.catching_up or now - w.comp_since < self.args.observe_settle_s
+                or now - w.last_observe < 2.0 or not w.comp):
+            return
+        if any(m["src"] == w.wid or m["dst"] == w.wid for m in self.migrating.values()):
+            return
+        w.last_observe = now
+        cost = sum(self.entity_cost(n) for n in w.comp)
+        per_step = w.step_ms * w.basic_ms / max(w.agent_ms, w.basic_ms)
+        state = self.worker_states()[w.wid]
+        self.balancer.observe(state, cost, per_step)
+
+    # ----- pre-built replicas
+    def likely_owners(self, name):
+        """Workers other than the owner that may own this body soon."""
+        p = self.pos.get(name)
+        own = self.owner.get(name)
+        if p is None or own is None:
+            return set()
+        out = set()
+        if self.placement == "balanced":
+            # Cells hand nothing over here: replicas go where the balancer
+            # plans to move the body, and to workers whose bodies it is about
+            # to meet.
+            target = self.unit_targets.get(name)
+            if target is not None and target[0] != own:
+                out.add(target[0])
+            for other, q in self.pos.items():
+                o = self.owner.get(other)
+                if other == name or o is None or o == own:
+                    continue
+                if math.hypot(p[0] - q[0], p[1] - q[1]) < pair_radius(name, other) * 1.6:
+                    out.add(o)
+            return out & {w.wid for w in self.live()}
+        band = self.args.prebuild_band_m
+        v = self.vel.get(name) or [0.0, 0.0, 0.0]
+        moving = math.hypot(v[0], v[1]) > 0.02
+        for c in self.cfg["cells"]:
+            w = self.cfg["cell_worker"].get(c["name"])
+            if w is None or w == own or not moving:
+                continue
+            # Nearest point of the cell; count it only when heading towards it.
+            nx = min(max(p[0], c["x"][0]), c["x"][1])
+            ny = min(max(p[1], c["y"][0]), c["y"][1])
+            dx, dy = nx - p[0], ny - p[1]
+            if math.hypot(dx, dy) <= band and dx * v[0] + dy * v[1] > 0.0:
+                out.add(w)
+        v = self.vel.get(name)
+        if v is not None:
+            q = [p[0] + v[0] * self.args.prebuild_horizon_s, p[1] + v[1] * self.args.prebuild_horizon_s]
+            w = self.cfg["cell_worker"].get(self.cell(q))
+            if w is not None and w != own:
+                out.add(w)
+        for other, q in self.pos.items():
+            o = self.owner.get(other)
+            if other == name or o is None or o == own:
+                continue
+            if math.hypot(p[0] - q[0], p[1] - q[1]) < pair_radius(name, other) * 1.6:
+                out.add(o)
+        live_ids = {w.wid for w in self.live()}
+        return out & live_ids
+
+    def schedule_prebuilds(self, now):
+        if self.args.handoff != "swap":
+            return
+        for wid, (name, since) in list(self.prebuild_inflight.items()):
+            if now - since > 60.0:
+                self.prebuild_inflight.pop(wid)
+        wanted = []
+        for name in list(self.owner):
+            if name in self.migrating or self.import_only(name):
+                continue
+            for wid in self.likely_owners(name):
+                self.replica_needed[(wid, name)] = now
+                if name not in self.replicas.get(wid, set()):
+                    wanted.append((wid, name))
+        for wid, name in wanted:
+            w = self.workers.get(wid)
+            cp = self.checkpoints.get(name)
+            if w is None or not w.alive or cp is None or wid in self.prebuild_inflight:
+                continue
+            # A prebuild blocks its worker for up to ~2 s. Never start one
+            # while every other worker is busy or migrating, or the whole
+            # world stops; one prebuild at a time keeps a worker free.
+            others = [o for o in self.live() if o.wid != wid]
+            if self.prebuild_inflight or not others or all(o.busy for o in others) or self.migrating:
+                continue
+            self.prebuild_inflight[wid] = (name, now)
+            w.send({"type": "prebuild", "name": name, "wbt": cp[1]})
+            self.event(ev="prebuild_start", name=name, worker=wid, checkpoint_t_ms=cp[0])
+        # Replicas nobody is likely to need any more are dropped.
+        for wid, names in self.replicas.items():
+            ttl = self.replica_ttl(wid)
+            for name in names:
+                last = self.replica_needed.get((wid, name), now)
+                self.replica_needed.setdefault((wid, name), now)
+                if (ttl > 0 and now - last > ttl
+                        and self.owner.get(name) != wid):
+                    w = self.workers.get(wid)
+                    if w is not None and w.alive:
+                        w.send({"type": "drop_replica", "name": name})
+                        self.replica_needed[(wid, name)] = now
+                        self.event(ev="drop_replica", name=name, worker=wid)
+
+    def replica_ttl(self, wid: str) -> float:
+        """Seconds an unneeded replica is kept; 0 keeps it for good.
+
+        Auto (a negative --replica-ttl-s): 120 s on a worker whose Webots
+        removes runtime-imported nodes safely (it registered ghost_removal),
+        else 0, because removing a replica hung R2025a (hb5).
+        """
+        if self.args.replica_ttl_s >= 0:
+            return self.args.replica_ttl_s
+        w = self.workers.get(wid)
+        return 120.0 if w is not None and w.ghost_removal else 0.0
+
+    def broadcast_world(self):
+        msg = {"type": "world", "owners": self.owner, "migrating": sorted(self.migrating),
+               "pos": {n: [round(c, 4) for c in p] for n, p in self.pos.items()},
+               "yaw": {n: round(y, 4) for n, y in self.yaw.items()}}
+        for w in self.live():
+            w.send(msg)
+        line = (json.dumps({"type": "owners", "owners": self.owner}, separators=(",", ":")) + "\n").encode()
+        for ob in list(self.observers):
+            try:
+                ob.write(line)
+            except Exception:
+                self.observers.remove(ob)
+
+    # ----- clock
+    def window_base(self):
+        """Lowest clock among workers inside the window.
+
+        A worker inside a blocking scene change is left out, so the rest of
+        the world keeps stepping. Afterwards it runs free until it is back
+        within one window; past --max-lag-ms it rejoins and the world waits.
+        """
+        live = self.live()
+        if not live:
+            return None
+        exempt = self.args.handoff != "hold"
+
+        def base_of():
+            parts = [w for w in live if not (exempt and (w.busy or w.catching_up))]
+            return min(w.t_ms for w in (parts or live))
+
+        base = base_of()
+        changed = False
+        for w in live:
+            if w.catching_up and not w.busy:
+                lag = base - w.t_ms
+                if lag <= self.args.window_ms:
+                    w.catching_up = False
+                    changed = True
+                    self.event(ev="caught_up", worker=w.wid, t_ms=w.t_ms)
+                elif lag > self.args.max_lag_ms:
+                    w.catching_up = False
+                    changed = True
+                    self.event(ev="lag_cap", worker=w.wid, lag_ms=round(lag, 1))
+        return base_of() if changed else base
+
+    def window_gate(self):
+        base = self.window_base()
+        return None if base is None else base + self.args.window_ms
+
+    def push_gates(self):
+        g = self.window_gate()
+        if g is None:
+            return
+        for w in self.live():
+            gate = g if w.hold_ms is None else min(g, w.hold_ms)
+            if gate != w.gate_sent:
+                w.gate_sent = gate
+                w.send({"type": "gate", "t_ms": gate})
+
+    def track_world_hold(self):
+        """Accumulate intervals in which every live worker is blocked."""
+        now = time.monotonic()
+        dt = 0.0 if self.last_hold_check is None else (now - self.last_hold_check) * 1000.0
+        self.last_hold_check = now
+        live = self.live()
+        # The interval since the last check counts if the world was blocked
+        # at the last check: a hold usually ends with the very message (busy
+        # off, a state past the gate) that is being handled now.
+        if self.hold_prev_blocked:
+            self.hold_cur_ms += dt
+            for m in self.migrating.values():
+                m["world_hold_ms"] = m.get("world_hold_ms", 0.0) + dt
+        blocked = bool(live) and all(
+            w.busy or (w.gate_sent is not None and w.t_ms >= w.gate_sent) for w in live)
+        self.hold_prev_blocked = blocked
+        if blocked:
+            self.hold_busy |= {w.wid for w in live if w.busy}
+        elif self.hold_cur_ms > 0.0:
+            ms = self.hold_cur_ms
+            self.hold_total_ms += ms
+            self.hold_max_ms = max(self.hold_max_ms, ms)
+            self.hold_count += 1
+            if ms > self.args.window_ms:
+                self.event(ev="world_hold", ms=round(ms, 1), busy=sorted(self.hold_busy),
+                           migrating=sorted(self.migrating))
+            self.hold_cur_ms = 0.0
+            self.hold_busy = set()
+
+    # ----- migrations
+    def start_migration(self, name, src, dst, reason):
+        ws, wd = self.workers.get(src), self.workers.get(dst)
+        if not ws or not wd or not ws.alive or not wd.alive:
+            return
+        if self.args.handoff == "hold":
+            # Original protocol: hold both workers at a common time T.
+            lcm = ws.basic_ms * wd.basic_ms // math.gcd(ws.basic_ms, wd.basic_ms)
+            step = max(lcm, 32)
+            T = math.ceil((max(ws.t_ms, wd.t_ms) + step) / step) * step
+            ws.hold_ms = T
+            wd.hold_ms = T
+            phase = "hold"
+        else:
+            # Asynchronous: the source exports at its own time and keeps
+            # stepping; the destination imports at its own time, which is
+            # within one window of the source's. With a replica already
+            # built on the destination, the handoff is a state swap.
+            T, phase = None, "export"
+        self.migrating[name] = {"src": src, "dst": dst, "T": T, "phase": phase,
+                                "wall0": time.monotonic(), "reason": reason,
+                                "pos0": self.pos.get(name), "world_hold_ms": 0.0}
+        self.event(ev="migrate_start", name=name, src=src, dst=dst, T_ms=T, reason=reason,
+                   mode=self.args.handoff)
+        if phase == "export":
+            swap = (self.args.handoff == "swap" and name in self.replicas.get(dst, set())
+                    and not self.import_only(name))
+            self.migrating[name]["swap"] = swap
+            ws.send({"type": "release", "name": name, "tag": "async", "mode": "swap" if swap else "export"})
+        self.push_gates()
+
+    def progress_migrations(self):
+        for name, m in list(self.migrating.items()):
+            ws, wd = self.workers.get(m["src"]), self.workers.get(m["dst"])
+            if m["phase"] == "hold" and ws and wd and ws.t_ms >= m["T"] and wd.t_ms >= m["T"]:
+                m["phase"] = "export"
+                ws.send({"type": "release", "name": name, "tag": m["T"]})
+            if not (ws and ws.alive) or not (wd and wd.alive):
+                self.event(ev="migrate_abort", name=name)
+                if ws:
+                    ws.hold_ms = None
+                if wd:
+                    wd.hold_ms = None
+                self.migrating.pop(name)
+
+    def on_exported(self, w, msg):
+        name = msg["name"]
+        m = self.migrating.get(name)
+        if m and "state" in msg:
+            m["export_ms"] = msg.get("export_ms")
+            m["phase"] = "swap"
+            m["pos_export"] = msg.get("pos")
+            m["vel_export"] = msg.get("vel")
+            m["t_export"] = msg.get("t_ms")
+            self.workers[m["dst"]].send({"type": "swap_in", "name": name, "state": msg["state"],
+                                         "tag": "swap"})
+            return
+        if not m or "wbt" not in msg:
+            self.event(ev="export_error", name=name, err=msg.get("error"))
+            return
+        m["export_ms"] = msg.get("export_ms")
+        m["phase"] = "import"
+        m["pos_export"] = msg.get("pos")
+        m["t_export"] = msg.get("t_ms")
+        m["vel_export"] = msg.get("vel")
+        self.checkpoints[name] = (msg["t_ms"], msg["wbt"])
+        self.workers[m["dst"]].send({"type": "adopt", "name": name, "wbt": msg["wbt"], "tag": m["T"]})
+
+    def on_adopted(self, w, msg):
+        name = msg["name"]
+        if msg.get("error"):
+            # No replica after all: fall back to the last checkpoint.
+            cp = self.checkpoints.get(name)
+            self.event(ev="swap_fallback", name=name, worker=w.wid, err=msg["error"])
+            if cp is not None:
+                w.send({"type": "adopt", "name": name, "wbt": cp[1], "tag": "fallback"})
+            return
+        m = self.migrating.pop(name, None)
+        self.owner[name] = w.wid
+        self.pending_adopt.pop(name, None)
+        self.restore.discard(name)
+        if m:
+            self.handoffs_total += 1
+            self.workers[m["src"]].hold_ms = None
+            w.hold_ms = None
+            self.event(ev="migrate_done", name=name, src=m["src"], dst=w.wid, T_ms=m["T"],
+                       reason=m["reason"], mode=self.args.handoff,
+                       wall_ms=round((time.monotonic() - m["wall0"]) * 1000, 1),
+                       world_hold_ms=round(m.get("world_hold_ms", 0.0), 1),
+                       handoff=msg.get("mode", "import"),
+                       dst_busy_ms=round(msg.get("busy_ms") or 0, 1),
+                       t_export_ms=m.get("t_export"), t_adopt_ms=msg.get("t_ms"),
+                       export_ms=round(m.get("export_ms") or 0, 2),
+                       import_ms=round(msg.get("import_ms") or 0, 2),
+                       pos_export=m.get("pos_export"), pos_adopt=msg.get("pos"),
+                       vel_export=m.get("vel_export"))
+        self.push_gates()
+        self.broadcast_world()
+
+    # ----- failure handling
+    def reap(self):
+        now = time.monotonic()
+        for w in list(self.workers.values()):
+            # A busy worker, or one still starting (ghost imports, first
+            # controller starts), is blocked inside Webots and cannot report;
+            # it gets the longer limit. Declaring a live worker dead would
+            # re-adopt its bodies elsewhere while it still runs them.
+            limit = self.args.dead_s if (w.reported and not w.busy) else self.args.busy_dead_s
+            if w.alive and now - w.seen > limit:
+                w.alive = False
+                self.event(ev="worker_dead", worker=w.wid, last_t_ms=w.t_ms)
+                self.start_fence(w, "silent")
+        # A dead worker's bodies are re-created only once it is fenced:
+        # its Webots is confirmed stopped, or its lease has run out.
+        dead = {w.wid for w in self.workers.values() if not w.alive and w.fenced}
+        live = self.live()
+        if not live:
+            return
+        lost = [n for n, wid in self.owner.items() if wid in dead and n not in self.migrating]
+        if not lost:
+            return
+        if self.placement == "balanced":
+            targets = self.recovery_targets(lost)
+        else:
+            targets = {}
+        for name in lost:
+            cp = self.checkpoints.get(name)
+            if not cp:
+                continue
+            wid = targets.get(name)
+            if wid is None or wid not in self.workers or not self.workers[wid].alive:
+                wid = min(live, key=lambda x: self.load(x.wid)).wid
+            self.adopt_from_checkpoint(name, wid, "recover")
+            self.recoveries_total += 1
+
+    def adopt_from_checkpoint(self, name: str, wid: str, tag: str) -> None:
+        cp = self.checkpoints[name]
+        target = self.workers[wid]
+        self.owner[name] = wid
+        self.unit_targets.pop(name, None)
+        self.pending_adopt[name] = (wid, time.monotonic())
+        target.send({"type": "adopt", "name": name, "wbt": cp[1], "tag": tag})
+        self.event(ev=tag, name=name, dst=wid, checkpoint_t_ms=cp[0])
+
+    def adopt_unhosted(self, now: float) -> None:
+        """Bodies whose worker never connected (after a restart, or a host
+        left the fleet) are imported elsewhere from their checkpoints once
+        the start-up grace is over."""
+        if self.placement != "balanced" or now - self.t0 < self.args.startup_grace_s:
+            return
+        if not any(w.alive and w.reported for w in self.workers.values()):
+            return
+        lost = [n for n, wid in self.owner.items()
+                if wid not in self.workers and n not in self.pending_adopt and n not in self.migrating]
+        if not lost:
+            return
+        targets = self.recovery_targets(lost)
+        for name in lost:
+            if name not in self.checkpoints:
+                if name not in self.unhosted_logged:
+                    self.unhosted_logged.add(name)
+                    self.event(ev="unhosted", name=name, owner=self.owner.get(name))
+                continue
+            wid = targets.get(name)
+            if wid is not None:
+                self.adopt_from_checkpoint(name, wid, "adopt_unhosted")
+                self.recoveries_total += 1
+
+    def import_only(self, name):
+        """Bodies handed over by export and import, never by a state swap."""
+        return bool(self.args.import_handoff) and re.search(self.args.import_handoff, name) is not None
+
+    # ----- fencing
+    def start_fence(self, w, reason, self_wait_s=0.0):
+        if w.fence_started:
+            return
+        w.fence_started = True
+        if not self.args.fence:
+            w.fenced = True  # control trials: recover at once, as before
+            self.event(ev="fence", worker=w.wid, reason=reason, method="off", confirmed=False)
+            return
+        task = asyncio.ensure_future(self.fence(w, reason, self_wait_s))
+        self.fence_tasks.add(task)
+        task.add_done_callback(self.fence_tasks.discard)
+
+    async def fence(self, w, reason, self_wait_s=0.0):
+        t0 = time.monotonic()
+        # A worker fencing itself kills its own Webots, after a backtrace
+        # when a debugger is set up; give it that long before killing it.
+        deadline = t0 + self_wait_s
+        if self_wait_s and w.host not in (socket.gethostname(), "localhost", "127.0.0.1"):
+            await asyncio.sleep(self_wait_s)  # remote: no cheap way to watch the pid
+        while self_wait_s and time.monotonic() < deadline and w.webots_pid \
+                and self.pid_running(w.webots_pid):
+            await asyncio.sleep(0.1)
+        try:
+            ok, how = await self.kill_worker(w)
+            if self_wait_s and how == "kill":
+                how = "self" if time.monotonic() < deadline else "kill after self-fence wait"
+        except Exception as e:  # never leave a worker unfenced on a bug
+            ok, how = False, f"error {e}"
+        if not ok:
+            # Fall back on the lease: the agent kills its own Webots once
+            # it has heard nothing for its limit (minus a margin). Nothing
+            # is sent to a dead worker, so waiting out the limit is enough.
+            grace = self.args.busy_dead_s if (w.busy or not w.reported) else self.args.dead_s
+            self.event(ev="fence_wait_lease", worker=w.wid, method=how, wait_s=grace + 1.0)
+            await asyncio.sleep(grace + 1.0)
+            how += "+lease"
+        w.fenced = True
+        self.event(ev="fence", worker=w.wid, reason=reason, method=how, confirmed=ok,
+                   webots_pid=w.webots_pid, host=w.host,
+                   ms=round((time.monotonic() - t0) * 1000.0, 1))
+
+    @staticmethod
+    def pid_running(pid):
+        """True if pid exists and is not a zombie (a zombie runs no physics)."""
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except (OSError, IndexError):
+            return False
+
+    async def kill_worker(self, w):
+        if not w.webots_pid:
+            return False, "no pid"
+        local = w.host in (socket.gethostname(), "localhost", "127.0.0.1")
+        if local:
+            own_group = os.getpgid(0)
+            for target, kill in ((w.pgid, os.killpg), (w.webots_pid, os.kill)):
+                if not target or (kill is os.killpg and target == own_group):
+                    continue
+                try:
+                    kill(target, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            for _ in range(100):
+                if not self.pid_running(w.webots_pid):
+                    return True, "kill"
+                await asyncio.sleep(0.05)
+            return False, "kill unconfirmed"
+        pid, pg = int(w.webots_pid), int(w.pgid or 0)
+        script = (f"[ {pg} -gt 1 ] && kill -KILL -- -{pg} 2>/dev/null; kill -KILL {pid} 2>/dev/null; "
+                  f"for i in $(seq 50); do s=$(ps -o stat= -p {pid}); "
+                  f"case \"$s\" in ''|Z*) exit 0;; esac; sleep 0.1; done; exit 1")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", w.host, script,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            rc = await asyncio.wait_for(proc.wait(), 15.0)
+        except (OSError, asyncio.TimeoutError):
+            return False, "ssh failed"
+        return rc == 0, "ssh kill" if rc == 0 else f"ssh kill rc={rc}"
+
+    def send_leases(self):
+        for w in self.live():
+            w.send({"type": "lease", "fence": bool(self.args.fence), "dead_s": self.args.dead_s,
+                    "busy_dead_s": self.args.busy_dead_s, "margin_s": 0.5})
+
+    def expire_adopts(self, now: float) -> None:
+        for name, (wid, since) in list(self.pending_adopt.items()):
+            w = self.workers.get(wid)
+            if w is None or not w.alive or now - since > self.args.adopt_timeout_s:
+                self.pending_adopt.pop(name, None)
+                if w is not None and w.alive:
+                    self.event(ev="adopt_timeout", name=name, worker=wid)
+
+    # ----- restart safety
+    def state_doc(self) -> dict[str, Any]:
+        return {
+            "version": STATE_VERSION,
+            "saved_at": round(time.time(), 3),
+            "owner": dict(self.owner),
+            "checkpoints": {n: [t, wbt] for n, (t, wbt) in self.checkpoints.items()},
+            "pos": {n: [round(c, 4) for c in p] for n, p in self.pos.items()},
+            "region_owner": dict(self.balancer.region_owner),
+            "correction": {w: round(c, 4) for w, c in self.balancer.correction.items()},
+        }
+
+    @staticmethod
+    def write_atomic(path: str, data: bytes) -> None:
+        """Write, fsync, rename and fsync the directory: a crash leaves the
+        old file or the new one, never a torn one."""
+        directory = os.path.dirname(os.path.abspath(path))
+        tmp = f"{path}.tmp.{os.getpid()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        dfd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+
+    def save_state_soon(self) -> None:
+        """Encode now, write in a thread; one write at a time."""
+        if self.save_task is not None and not self.save_task.done():
+            return
+        data = json.dumps(self.state_doc(), separators=(",", ":")).encode()
+        loop = asyncio.get_running_loop()
+        self.save_task = loop.run_in_executor(None, self.write_atomic, self.args.state_file, data)
+        self.save_task.add_done_callback(self._saved)
+
+    def _saved(self, fut: asyncio.Future[None]) -> None:
+        if fut.cancelled():
+            return
+        err = fut.exception()
+        if err is not None:
+            self.event(ev="state_save_error", err=str(err))
+        else:
+            self.last_saved = time.monotonic()
+
+    def save_state_now(self) -> None:
+        try:
+            self.write_atomic(self.args.state_file,
+                              json.dumps(self.state_doc(), separators=(",", ":")).encode())
+            self.event(ev="state_saved", path=self.args.state_file, bodies=len(self.checkpoints))
+        except OSError as e:
+            self.event(ev="state_save_error", err=str(e))
+
+    def load_state(self, path: str) -> None:
+        try:
+            with open(path, "rb") as f:
+                doc = json.loads(f.read())
+        except FileNotFoundError:
+            self.event(ev="state_none", path=path)
+            return
+        except (OSError, ValueError) as e:
+            # A broken file must not stop the world: start from the config.
+            self.event(ev="state_unreadable", path=path, err=str(e))
+            return
+        if doc.get("version") != STATE_VERSION:
+            self.event(ev="state_version_mismatch", path=path, version=doc.get("version"))
+            return
+        known = set(self.owner)
+        for name, wid in (doc.get("owner") or {}).items():
+            if name in known:
+                self.owner[name] = str(wid)
+        for name, (t_ms, wbt) in (doc.get("checkpoints") or {}).items():
+            if name in known:
+                self.checkpoints[name] = (float(t_ms), str(wbt))
+        for name, p in (doc.get("pos") or {}).items():
+            if name in known:
+                self.pos[name] = list(p)
+        self.balancer.region_owner.update(doc.get("region_owner") or {})
+        self.balancer.correction.update({w: float(c) for w, c in (doc.get("correction") or {}).items()})
+        self.restore = set(self.checkpoints)
+        self.event(ev="state_loaded", path=path, saved_at=doc.get("saved_at"),
+                   bodies=sorted(self.checkpoints), owner=self.owner)
+
+    # ----- status
+    def status_doc(self) -> dict[str, Any]:
+        now = time.monotonic()
+        plan = self.last_plan
+        units = self.build_units()
+        states = self.worker_states()
+        workers = {}
+        for w in sorted(self.workers.values(), key=lambda x: x.wid):
+            state = states[w.wid]
+            workers[w.wid] = {
+                "host": w.host, "arch": w.arch, "cores": w.cores, "mem_mb": w.mem_mb,
+                "step_rate": w.step_rate, "webots": w.webots, "ghost_removal": w.ghost_removal,
+                "world_host": w.world_host, "basic_ms": w.basic_ms, "agent_ms": w.agent_ms,
+                "alive": w.alive, "reported": w.reported, "busy": w.busy, "drained": w.drained,
+                "fenced": w.fenced, "eligible": self.balancer.eligible(state),
+                "t_ms": w.t_ms, "pace": round(w.pace, 4), "silent_s": round(now - w.seen, 2),
+                "step_ms": w.step_ms,
+                "speed": round(self.balancer.speed(state), 4),
+                "correction": round(self.balancer.correction.get(w.wid, 1.0), 4),
+                "cost_ms": self.cost_on(w.wid),
+                "predicted_ms": plan.predicted_ms.get(w.wid) if plan else None,
+                "load": plan.load.get(w.wid) if plan else None,
+                "owns": sorted(n for n, o in self.owner.items() if o == w.wid),
+                "replicas": sorted(self.replicas.get(w.wid, set())),
+            }
+        live_ids = {w.wid for w in self.live()}
+        return {
+            "version": STATE_VERSION,
+            "placement_mode": self.placement,
+            "uptime_s": round(now - self.t0, 1),
+            "world_t_ms": self.world_t_ms,
+            "world_pace": None if self.world_pace is None else round(self.world_pace, 4),
+            "workers": workers,
+            "placement": {
+                "owner": dict(sorted(self.owner.items())),
+                "islands": [{"key": u.key, "members": list(u.members), "cost_ms": u.cost_ms,
+                             "cell": u.cell, "owner": u.owner,
+                             "target": (plan.assignment.get(u.key) if plan else None),
+                             "max_step_ms": u.max_step_ms, "movable": u.movable, "pinned": u.pinned}
+                            for u in units],
+                "targets": {n: {"worker": wid, "age_s": round(now - since, 1), "reason": r}
+                            for n, (wid, since, r) in sorted(self.unit_targets.items())},
+                "region_owner": dict(sorted(self.balancer.region_owner.items())),
+                "host_share": plan.host_share if plan else {},
+                "arch_share": plan.arch_share if plan else {},
+                "bottleneck": plan.bottleneck if plan else None,
+                "bound_by": plan.bound_by if plan else None,
+                "max_load": plan.max_load if plan else None,
+                "predicted_pace": plan.predicted_pace if plan else None,
+                "unplaced": plan.unplaced if plan else [],
+                "cap_violations": plan.cap_violations if plan else [],
+                "plan_age_s": round(now - self.last_plan_at, 1) if plan else None,
+                "unhosted": sorted(n for n, o in self.owner.items() if o not in live_ids),
+            },
+            "migrating": {n: {"src": m["src"], "dst": m["dst"], "phase": m["phase"],
+                              "reason": m["reason"], "age_s": round(now - m["wall0"], 1)}
+                          for n, m in self.migrating.items()},
+            "pending_adopt": {n: {"worker": wid, "age_s": round(now - since, 1)}
+                              for n, (wid, since) in self.pending_adopt.items()},
+            "world_hold": {"max_ms": round(self.hold_max_ms, 1), "total_ms": round(self.hold_total_ms, 1),
+                           "count": self.hold_count},
+            "checkpoints": {n: round(t, 1) for n, (t, _wbt) in sorted(self.checkpoints.items())},
+            "counters": {"moves": self.moves_total, "handoffs": self.handoffs_total,
+                         "recoveries": self.recoveries_total},
+            "state_saved_s_ago": round(now - self.last_saved, 1) if self.last_saved else None,
+        }
+
+    def metrics_text(self) -> str:
+        def esc(v: object) -> str:
+            return str(v).replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+
+        doc = self.status_doc()
+        out: list[str] = []
+
+        def gauge(name: str, help_: str, rows: list[tuple[dict[str, object], float | None]],
+                  kind: str = "gauge") -> None:
+            out.append(f"# HELP {name} {help_}")
+            out.append(f"# TYPE {name} {kind}")
+            for labels, value in rows:
+                if value is None:
+                    continue
+                lab = ",".join(f'{k}="{esc(v)}"' for k, v in labels.items())
+                out.append(f"{name}{{{lab}}} {float(value):g}" if lab else f"{name} {float(value):g}")
+
+        ws = doc["workers"]
+
+        def lab(wid: str) -> dict[str, object]:
+            return {"worker": wid, "host": ws[wid]["host"], "arch": ws[wid]["arch"]}
+
+        gauge("dphys_worker_up", "1 if the worker is alive and reporting",
+              [(lab(w), 1.0 if v["alive"] and v["reported"] else 0.0) for w, v in ws.items()])
+        gauge("dphys_worker_bodies", "bodies the worker simulates",
+              [(lab(w), float(len(v["owns"]))) for w, v in ws.items()])
+        gauge("dphys_worker_cost_ms", "reference cost of the worker's bodies, ms per step",
+              [(lab(w), v["cost_ms"]) for w, v in ws.items()])
+        gauge("dphys_worker_predicted_ms", "predicted wall ms per 8 ms of simulated time",
+              [(lab(w), v["predicted_ms"]) for w, v in ws.items()])
+        gauge("dphys_worker_step_ms", "measured wall ms per agent step inside Webots",
+              [(lab(w), v["step_ms"]) for w, v in ws.items()])
+        gauge("dphys_worker_pace", "simulated seconds per wall second",
+              [(lab(w), v["pace"]) for w, v in ws.items()])
+        gauge("dphys_worker_speed", "speed relative to the reference core",
+              [(lab(w), v["speed"]) for w, v in ws.items()])
+        gauge("dphys_worker_drained", "1 if drained by an operator",
+              [(lab(w), 1.0 if v["drained"] else 0.0) for w, v in ws.items()])
+        pl = doc["placement"]
+        gauge("dphys_world_pace", "simulated seconds per wall second of the slowest worker",
+              [({}, doc["world_pace"])])
+        gauge("dphys_max_load", "planned wall seconds per sim second of the most loaded worker",
+              [({}, pl["max_load"])])
+        gauge("dphys_arch_share", "share of the world's physics cost per architecture",
+              [({"arch": a}, v) for a, v in pl["arch_share"].items()])
+        gauge("dphys_host_share", "share of the world's physics cost per host",
+              [({"host": h}, v) for h, v in pl["host_share"].items()])
+        gauge("dphys_bodies_unhosted", "bodies whose worker is not live", [({}, float(len(pl["unhosted"])))])
+        gauge("dphys_migrations_inflight", "handoffs in progress", [({}, float(len(doc["migrating"])))])
+        gauge("dphys_world_hold_max_ms", "longest time every worker was blocked at once",
+              [({}, doc["world_hold"]["max_ms"])])
+        for key, help_ in (("moves", "balancer moves planned"), ("handoffs", "handoffs completed"),
+                           ("recoveries", "bodies re-created from checkpoints")):
+            gauge(f"dphys_{key}_total", help_, [({}, float(doc["counters"][key]))], kind="counter")
+        return "\n".join(out) + "\n"
+
+    def healthy(self) -> bool:
+        return time.monotonic() - self.loop_tick < 5.0
+
+    def set_drain(self, wid: str, on: bool) -> bool:
+        w = self.workers.get(wid)
+        if w is None:
+            return False
+        w.drained = on
+        self.event(ev="drain" if on else "undrain", worker=wid)
+        return True
+
+    async def handle_http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Tiny HTTP/1.1 endpoint: GET /status, /metrics, /healthz; POST
+        /drain?worker=ID and /undrain?worker=ID. It has no authentication:
+        bind it to localhost or a trusted network. Drains are accepted only
+        from the coordinator's own host (a loopback peer)."""
+        code, ctype, body = 400, "text/plain", b"bad request\n"
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
+            method, target, _ = head.split(b"\r\n", 1)[0].decode("latin-1").split(" ", 2)
+            path, _, query = target.partition("?")
+            params = dict(kv.partition("=")[::2] for kv in query.split("&") if kv)
+            if method == "GET" and path == "/healthz":
+                ok = self.healthy()
+                code, body = (200, b"ok\n") if ok else (503, b"control loop stalled\n")
+            elif method == "GET" and path == "/status":
+                code, ctype = 200, "application/json"
+                body = (json.dumps(self.status_doc(), indent=1) + "\n").encode()
+            elif method == "GET" and path == "/metrics":
+                code, ctype = 200, "text/plain; version=0.0.4"
+                body = self.metrics_text().encode()
+            elif method == "POST" and path in ("/drain", "/undrain"):
+                peer = writer.get_extra_info("peername")
+                if not peer or peer[0] not in ("127.0.0.1", "::1"):
+                    code, body = 403, b"drains only from the coordinator's host\n"
+                else:
+                    ok = self.set_drain(params.get("worker", ""), path == "/drain")
+                    code, body = (200, b"ok\n") if ok else (404, b"no such worker\n")
+            else:
+                code, body = 404, b"not found\n"
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError,
+                ValueError, ConnectionError):
+            pass
+        reason = {200: "OK", 400: "Bad Request", 403: "Forbidden", 404: "Not Found",
+                  503: "Service Unavailable"}[code]
+        try:
+            writer.write(f"HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\n"
+                         f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
+            await asyncio.wait_for(writer.drain(), timeout=5.0)
+        except (asyncio.TimeoutError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+    # ----- protocol
+    @staticmethod
+    def register(w: Worker, msg: dict[str, Any]) -> None:
+        w.webots_pid = msg.get("webots_pid")
+        w.pgid = msg.get("pgid")
+        w.basic_ms = int(msg.get("basic_ms", 8))
+        w.agent_ms = int(msg.get("agent_ms", w.basic_ms * 4))
+        w.host = str(msg.get("host", "?"))
+        w.arch = str(msg.get("arch") or "unknown")
+        w.cores = float(msg.get("cores") or 1.0)
+        w.mem_mb = int(msg.get("mem_mb") or 0)
+        rate = msg.get("step_rate")
+        w.step_rate = float(rate) if rate else None
+        w.webots = str(msg.get("webots") or "")
+        w.ghost_removal = bool(msg.get("ghost_removal", False))
+        w.world_host = bool(msg.get("world_host", False))
+
+    def claim_resumed(self, w: Worker, names: set[str]) -> None:
+        """A resuming worker's first report: it keeps what it holds unless a
+        live worker already owns it."""
+        w.resuming = False
+        claimed, refused = [], []
+        for name in sorted(names):
+            cur = self.owner.get(name)
+            other = self.workers.get(cur) if cur is not None else None
+            if cur in (None, w.wid) or other is None or not other.alive:
+                self.owner[name] = w.wid
+                self.restore.discard(name)
+                claimed.append(name)
+            else:
+                refused.append(name)
+        self.event(ev="resume_claim", worker=w.wid, claimed=claimed, refused=refused)
+
+    async def handle(self, reader, writer):
+        w = None
+        try:
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                msg = json.loads(line)
+                t = msg.get("type")
+                if t == "observe":
+                    self.observers.append(writer)
+                    writer.write((json.dumps({"type": "owners", "owners": self.owner}) + "\n").encode())
+                    continue
+                if t == "hello":
+                    old = self.workers.get(msg["worker"])
+                    resuming = bool(msg.get("own_applied", False))
+                    if (old is not None and not old.alive and self.args.fence
+                            and (resuming or not old.fenced)):
+                        # Declared dead: its bodies may already live elsewhere.
+                        # A fresh Webots (restarted by its unit) is welcome
+                        # once the old one is fenced; it starts empty.
+                        writer.write((json.dumps({"type": "fenced"}) + "\n").encode())
+                        self.event(ev="rehello_refused", worker=msg["worker"], resuming=resuming)
+                        continue
+                    w = Worker(msg["worker"], writer)
+                    self.register(w, msg)
+                    if old is not None:
+                        w.drained = old.drained
+                    self.workers[w.wid] = w
+                    mine = [n for n, o in self.owner.items() if o == w.wid]
+                    if resuming:
+                        # It kept running while this coordinator restarted
+                        # (no fencing): it keeps the bodies it holds, which
+                        # its first state message claims.
+                        w.resuming = True
+                    else:
+                        # A fresh Webots holds every body of its world file.
+                        # Seed checkpoints for bodies that have none, so any
+                        # of them can be imported elsewhere later.
+                        seed = [n for n in self.owner if n not in self.checkpoints]
+                        if seed and (self.placement == "balanced" or self.args.state_file):
+                            w.send({"type": "checkpoint", "names": seed})
+                        # Bodies saved by a previous coordinator, or held by
+                        # this worker's previous instance, come back from
+                        # their checkpoints, not from the world file.
+                        w.restore_names = [n for n in mine if (n in self.restore or old is not None)
+                                           and n in self.checkpoints]
+                        w.send({"type": "own", "names": [n for n in mine if n not in w.restore_names]})
+                    self.event(ev="hello", worker=w.wid, host=w.host, basic_ms=w.basic_ms, owns=mine,
+                               webots_pid=w.webots_pid, pgid=w.pgid, slurm_job=msg.get("slurm_job"),
+                               arch=w.arch, cores=w.cores, mem_mb=w.mem_mb, step_rate=w.step_rate,
+                               webots=w.webots, ghost_removal=w.ghost_removal, resuming=resuming,
+                               restore=w.restore_names)
+                    self.send_leases()
+                    if self.args.watch:
+                        w.send({"type": "watch_contacts", "names": self.args.watch.split(",")})
+                    self.push_gates()
+                    continue
+                if w is None:
+                    continue
+                w.seen = time.monotonic()
+                if t == "state":
+                    # Physics after death: a worker declared dead that still
+                    # steps runs bodies that may exist elsewhere too.
+                    names = set(msg["ents"])
+                    if not w.alive:
+                        self.event(ev="zombie_state", worker=w.wid, t_ms=msg["t_ms"],
+                                   ents=sorted(names))
+                    if w.resuming and w.alive:
+                        self.claim_resumed(w, names)
+                    if w.restore_names and msg.get("own_applied") and w.alive:
+                        for name in w.restore_names:
+                            if self.owner.get(name) == w.wid and name in self.checkpoints:
+                                self.adopt_from_checkpoint(name, w.wid, "restore")
+                            self.restore.discard(name)
+                        w.restore_names = []
+                    now_m = time.monotonic()
+                    comp = frozenset(names)
+                    if comp != w.comp:
+                        w.comp, w.comp_since = comp, now_m
+                    if msg.get("step_ms") is not None:
+                        w.step_ms = float(msg["step_ms"])
+                        self.observe_load(w, now_m)
+                    # Before it applies its start-up ownership a worker still
+                    # holds every entity of the world file.
+                    dup = sorted(n for n in names
+                                 if msg.get("own_applied", True)
+                                 and self.owner.get(n) not in (None, w.wid) and n not in self.migrating)
+                    if dup:
+                        self.event(ev="duplicate_body", worker=w.wid, t_ms=msg["t_ms"], names=dup,
+                                   owners={n: self.owner.get(n) for n in dup})
+                    w.last_ents = names
+                    w.reported = True
+                    w.t_ms = msg["t_ms"]
+                    w.pace = msg.get("pace", 0.0)
+                    for name, e in msg["ents"].items():
+                        if self.owner.get(name) == w.wid:
+                            self.pos[name] = e["p"]
+                            self.vel[name] = e["v"]
+                            if "yaw" in e:
+                                self.yaw[name] = e["yaw"]
+                    if "replicas" in msg:
+                        self.replicas[w.wid] = set(msg["replicas"])
+                    self.push_gates()
+                    for name, c in (msg.get("contacts") or {}).items():
+                        if c:
+                            self.event(ev="contact", worker=w.wid, name=name, t_ms=w.t_ms, contacts=c)
+                elif t == "busy":
+                    w.busy = bool(msg.get("on"))
+                    if not w.busy:
+                        w.catching_up = True
+                    self.push_gates()
+                elif t == "fencing":
+                    self.event(ev="fencing_self", worker=w.wid, why=msg.get("why"))
+                    if w.alive:
+                        w.alive = False
+                        self.event(ev="worker_dead", worker=w.wid, last_t_ms=w.t_ms, reason="self-fencing")
+                    self.start_fence(w, "self-fencing", self_wait_s=130.0 if msg.get("gdb") else 5.0)
+                elif t == "ctl_exit":
+                    self.event(ev="ctl_exit", worker=w.wid, name=msg.get("name"),
+                               acked=msg.get("acked"), steps=msg.get("steps"),
+                               ms=round(msg.get("ms", 0.0), 1))
+                elif t == "exported":
+                    self.on_exported(w, msg)
+                elif t == "adopted":
+                    self.on_adopted(w, msg)
+                elif t == "prebuilt":
+                    self.prebuild_inflight.pop(w.wid, None)
+                    self.replicas.setdefault(w.wid, set()).add(msg["name"])
+                    self.event(ev="prebuild_done", name=msg["name"], worker=w.wid,
+                               import_ms=round(msg.get("import_ms", 0.0), 1),
+                               busy_ms=round(msg.get("busy_ms", 0.0), 1))
+                elif t == "checkpoint":
+                    for name, wbt in msg["states"].items():
+                        # Only the owner's copy is the body; another worker's
+                        # (a start-up seed) only fills a gap.
+                        m = self.migrating.get(name)
+                        if (self.owner.get(name) == w.wid or name not in self.checkpoints
+                                or (m is not None and m["dst"] == w.wid)):
+                            self.checkpoints[name] = (msg["t_ms"], wbt)
+        except (ConnectionError, json.JSONDecodeError) as e:
+            self.event(ev="link_error", worker=w.wid if w else None, err=str(e))
+        finally:
+            if w is not None and self.workers.get(w.wid) is w and w.alive:
+                w.alive = False
+                self.event(ev="worker_disconnected", worker=w.wid, last_t_ms=w.t_ms)
+                self.start_fence(w, "disconnected")
+
+    async def control_loop(self):
+        last_ghost = last_cp = last_report = 0.0
+        last_min_t, last_min_wall = None, None
+        drives_sent = set()
+        seek_sent, last_seek = {}, 0.0
+        last_prebuild = 0.0
+        last_lease = 0.0
+        last_balance = 0.0
+        last_save = time.monotonic()
+        patrol_dir = {}
+        while True:
+            await asyncio.sleep(0.02)
+            now = time.monotonic()
+            self.loop_tick = now
+            self.reap()
+            self.adopt_unhosted(now)
+            self.expire_adopts(now)
+            self.progress_migrations()
+            self.push_gates()
+            self.track_world_hold()
+            if now - last_lease >= 0.5:
+                last_lease = now
+                self.send_leases()
+            if now - last_prebuild >= 0.25:
+                last_prebuild = now
+                self.schedule_prebuilds(now)
+                self.broadcast_world()
+            if (self.placement == "balanced" and not self.migrating
+                    and now - last_balance >= self.args.balance_s):
+                last_balance = now
+                self.balance_round(now)
+            if not self.migrating:
+                for name, target in self.desired_owners().items():
+                    if (target == self.owner.get(name) or name in self.migrating
+                            or name in self.pending_adopt or not self.migration_ready(name, target, now)):
+                        continue
+                    reason = "group/cell"
+                    if self.placement == "balanced":
+                        planned = self.unit_targets.get(name)
+                        reason = planned[2] if planned and planned[0] == target else "group"
+                    self.start_migration(name, self.owner[name], target, reason)
+                    break  # one handoff at a time
+            if self.args.state_file and now - last_save >= self.args.state_save_s:
+                last_save = now
+                self.save_state_soon()
+            if now - last_ghost >= self.args.ghost_s:
+                last_ghost = now
+                for w in self.live():
+                    items = {n: [kind_of(n)[0], p] for n, p in self.pos.items()
+                             if self.owner.get(n) != w.wid and not n.startswith("NM_PLAY_")}
+                    w.send({"type": "ghosts", "items": items})
+            if now - last_cp >= self.args.checkpoint_s:
+                last_cp = now
+                for w in self.live():
+                    w.send({"type": "checkpoint"})
+            # Scenario drives (test only): name -> [[start_s, stop_s, vx, vy], ...]
+            for name, windows in self.cfg.get("drives", {}).items():
+                if windows and not isinstance(windows[0], list):
+                    windows = [windows]
+                el = now - self.t0
+                owner = self.workers.get(self.owner.get(name))
+                active = next((i for i, (a, b, _x, _y) in enumerate(windows) if a <= el < b), None)
+                key = (name, self.owner.get(name), active)
+                if key in drives_sent or owner is None or name in self.migrating:
+                    continue
+                drives_sent.add(key)
+                v = None if active is None else [windows[active][2], windows[active][3]]
+                owner.send({"type": "drive", "name": name, "v": v})
+                self.event(ev="drive", name=name, worker=owner.wid, active=active is not None, v=v)
+            # Patrols (test only): name -> [start_s, stop_s, axis, lo, hi, speed]:
+            # move along x (axis 0) or y (1) between lo and hi, turning at
+            # each end, so a body crosses a cell boundary again and again.
+            for name, (start, stop, axis, lo, hi, speed) in self.cfg.get("patrols", {}).items():
+                owner = self.workers.get(self.owner.get(name))
+                if owner is None or name in self.migrating or name not in self.pos:
+                    continue
+                el = now - self.t0
+                d = patrol_dir.get(name, 1.0)
+                if start <= el < stop:
+                    p = self.pos[name][int(axis)]
+                    if p <= lo:
+                        d = 1.0
+                    elif p >= hi:
+                        d = -1.0
+                    patrol_dir[name] = d
+                    v = [0.0, 0.0]
+                    v[int(axis)] = d * speed
+                else:
+                    v = None
+                if seek_sent.get(name) != (owner.wid, v):
+                    seek_sent[name] = (owner.wid, v)
+                    owner.send({"type": "drive", "name": name, "v": v})
+                    self.event(ev="patrol", name=name, worker=owner.wid, v=v)
+            # Seek drives (test only): name -> (start_s, stop_s, target, speed).
+            # Re-aimed at the target's current position every 0.5 s, so two
+            # robots on different workers are brought together.
+            if now - last_seek >= 0.5:
+                last_seek = now
+                el = now - self.t0
+                for name, (start, stop, target, speed) in self.cfg.get("seeks", {}).items():
+                    owner = self.workers.get(self.owner.get(name))
+                    if owner is None or name in self.migrating:
+                        continue
+                    v = None
+                    if start <= el < stop and name in self.pos and target in self.pos:
+                        dx = self.pos[target][0] - self.pos[name][0]
+                        dy = self.pos[target][1] - self.pos[name][1]
+                        d = math.hypot(dx, dy)
+                        v = [round(speed * dx / d, 3), round(speed * dy / d, 3)] if d > 0.15 else [0.0, 0.0]
+                    if seek_sent.get(name) != (owner.wid, v):
+                        seek_sent[name] = (owner.wid, v)
+                        owner.send({"type": "drive", "name": name, "v": v})
+                        self.event(ev="seek", name=name, worker=owner.wid, target=target, v=v)
+            if now - last_report >= self.args.report_s:
+                last_report = now
+                live = self.live()
+                if live:
+                    min_t = min(w.t_ms for w in live)
+                    world_pace = None
+                    if last_min_t is not None and now > last_min_wall:
+                        world_pace = (min_t - last_min_t) / 1000.0 / (now - last_min_wall)
+                    last_min_t, last_min_wall = min_t, now
+                    self.world_t_ms, self.world_pace = min_t, world_pace
+                    self.event(ev="report", world_t_ms=min_t,
+                               world_pace=round(world_pace, 4) if world_pace is not None else None,
+                               workers={w.wid: {"t_ms": w.t_ms, "pace": round(w.pace, 4), "host": w.host,
+                                                "arch": w.arch, "step_ms": w.step_ms,
+                                                "cost_ms": self.cost_on(w.wid),
+                                                "predicted_ms": (self.last_plan.predicted_ms.get(w.wid)
+                                                                 if self.last_plan else None),
+                                                "owns": sorted(n for n, o in self.owner.items() if o == w.wid)}
+                                        for w in self.workers.values() if w.alive},
+                               pos={n: [round(c, 3) for c in p] for n, p in self.pos.items()
+                                    if not n.startswith("NM_PLAY_")},
+                               world_hold={"max_ms": round(self.hold_max_ms, 1),
+                                           "total_ms": round(self.hold_total_ms, 1),
+                                           "count": self.hold_count},
+                               lagging={w.wid: round(min_t - w.t_ms, 1) for w in live
+                                        if w.busy or w.catching_up})
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    ap.add_argument("--config", required=True)
+    ap.add_argument("--listen", default="0.0.0.0:47391")
+    ap.add_argument("--window-ms", type=float, default=64.0)
+    ap.add_argument("--dead-s", type=float, default=3.0)
+    ap.add_argument("--busy-dead-s", type=float, default=30.0,
+                    help="silence limit for a busy or still-starting worker")
+    ap.add_argument("--ghost-s", type=float, default=0.064)
+    ap.add_argument("--checkpoint-s", type=float, default=1.0)
+    ap.add_argument("--report-s", type=float, default=5.0)
+    ap.add_argument("--events", default="")
+    ap.add_argument("--watch", default="", help="robots whose contacts the owner reports")
+    ap.add_argument("--handoff", choices=("swap", "async", "hold"), default="swap",
+                    help="swap: pre-build replicas on likely next owners and hand over by state; "
+                         "async: no holds, import on handoff, a worker in a scene change leaves "
+                         "the window; hold: hold both workers at a common time (original protocol)")
+    ap.add_argument("--prebuild-band-m", type=float, default=0.75)
+    ap.add_argument("--prebuild-horizon-s", type=float, default=3.0)
+    # Removing a runtime-imported robot was followed by a worker hang in hb5
+    # (R2025a), like ghost removal before; R2027a fixed node removal.
+    ap.add_argument("--replica-ttl-s", type=float, default=-1.0,
+                    help="drop replicas unused for this long; 0 keeps them; negative (default): "
+                         "120 s on workers that remove nodes safely (R2027a), keep on R2025a")
+    # A swap teleports the body (into the garage on the source, out of it on
+    # the destination). For the 240-joint worm that left ODE's LCP solver
+    # stuck in the next step in 3 of 15 swaps (gdb: dLCP::solve1 in
+    # dWorldStep); export and import never did.
+    ap.add_argument("--import-handoff", default="CELEGANS",
+                    help="regex of bodies handed over by export/import, not by swap ('' for none)")
+    ap.add_argument("--fence", action=argparse.BooleanOptionalAction, default=True,
+                    help="stop a dead worker's Webots (kill, or its lease) before re-creating "
+                         "its bodies; --no-fence is for control trials only")
+    ap.add_argument("--max-lag-ms", type=float, default=500.0,
+                    help="sim-time lag after which a catching-up worker rejoins the window")
+    ap.add_argument("--placement", choices=("balanced", "static"), default="balanced",
+                    help="balanced: islands placed by balancer.py; static: the config's cell map "
+                         "(the prototype trials)")
+    ap.add_argument("--balance-s", type=float, default=2.0, help="seconds between balancing rounds")
+    ap.add_argument("--target-ttl-s", type=float, default=60.0,
+                    help="a planned move not carried out by then is planned again")
+    ap.add_argument("--prebuild-wait-s", type=float, default=10.0,
+                    help="how long a planned move waits for its replica before export/import")
+    ap.add_argument("--observe-settle-s", type=float, default=10.0,
+                    help="a worker's step time is learnt only once its bodies are unchanged this long")
+    ap.add_argument("--startup-grace-s", type=float, default=120.0,
+                    help="bodies whose worker has not connected by then are imported elsewhere")
+    ap.add_argument("--adopt-timeout-s", type=float, default=120.0)
+    ap.add_argument("--status-listen", default="127.0.0.1:47393",
+                    help="HTTP status endpoint (/status, /metrics, /healthz); '' disables it")
+    ap.add_argument("--state-file", default="",
+                    help="owner map, checkpoints and balancer state, saved for restarts")
+    ap.add_argument("--state-save-s", type=float, default=2.0)
+    return ap
+
+
+async def main() -> None:
+    args = build_parser().parse_args()
+    with open(args.config) as f:
+        cfg = json.load(f)
+    c = Coordinator(cfg, args)
+    h, p = args.listen.rsplit(":", 1)
+    # Checkpoint lines carry whole exported robots (tens of KiB each).
+    server = await asyncio.start_server(c.handle, h, int(p), limit=1 << 24)
+    servers = [server]
+    if args.status_listen:
+        sh, sp = args.status_listen.rsplit(":", 1)
+        servers.append(await asyncio.start_server(c.handle_http, sh, int(sp), limit=1 << 14))
+    c.event(ev="listening", addr=args.listen, status=args.status_listen, placement=args.placement,
+            initial_owner=cfg["initial_owner"])
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
+    control = asyncio.ensure_future(c.control_loop())
+    stopper = asyncio.ensure_future(stop.wait())
+    await asyncio.wait({control, stopper}, return_when=asyncio.FIRST_COMPLETED)
+    control.cancel()
+    stopper.cancel()
+    for srv in servers:
+        srv.close()
+    if args.state_file:
+        if c.save_task is not None and not c.save_task.done():
+            await asyncio.wait({c.save_task}, timeout=10.0)
+        c.save_state_now()
+    c.event(ev="stopped", reason="signal" if stop.is_set() else "control loop ended")
+    if control.done() and not control.cancelled() and control.exception() is not None:
+        raise control.exception()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

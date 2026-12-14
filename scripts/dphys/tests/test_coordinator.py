@@ -1,0 +1,386 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+"""Unit tests for the coordinator's balanced placement, restart safety and
+status endpoint (scripts/dphys/coordinator.py). No Webots needed: workers
+are fake stream writers."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import coordinator as co  # noqa: E402
+
+NAO_A = "AARNN_NETWORK_SHARED_SNN"
+NAO_B = "AARNN_NETWORK_NAO_0"
+FLY_N = "AARNN_SLOT_09"
+FLY_S = "AARNN_SLOT_06"
+BALL = "NM_PLAY_BALL_RED"
+
+CFG = {
+    "cells": [
+        {"name": "west", "x": [-10, 0], "y": [-10, 10]},
+        {"name": "east", "x": [0, 10], "y": [-10, 10]},
+    ],
+    "cell_worker": {"west": "w0", "east": "w1"},
+    "initial_owner": {NAO_A: "w0", NAO_B: "w0", FLY_N: "w0", FLY_S: "w0", BALL: "w0"},
+    "hosts": {"sm01": {"enabled": False}},
+}
+
+
+class FakeWriter:
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+
+    def write(self, data: bytes) -> None:
+        for line in data.decode().splitlines():
+            if line.strip():
+                self.sent.append(json.loads(line))
+
+    def types(self) -> list[str]:
+        return [m["type"] for m in self.sent]
+
+
+def make(*argv: str, cfg: dict | None = None) -> co.Coordinator:
+    args = co.build_parser().parse_args(["--config", "unused", "--no-fence", *argv])
+    with contextlib.redirect_stdout(io.StringIO()):
+        return co.Coordinator(json.loads(json.dumps(cfg or CFG)), args)
+
+
+def add_worker(c: co.Coordinator, wid: str, host: str, arch: str, rate: float,
+               cores: float = 8.0) -> FakeWriter:
+    writer = FakeWriter()
+    w = co.Worker(wid, writer)  # type: ignore[arg-type]
+    c.register(w, {"host": host, "arch": arch, "cores": cores, "mem_mb": 16000, "step_rate": rate,
+                   "basic_ms": 8, "agent_ms": 32, "webots": "R2027a", "ghost_removal": True})
+    w.reported = True
+    c.workers[wid] = w
+    return writer
+
+
+def place(c: co.Coordinator, positions: dict[str, list[float]]) -> None:
+    for name, p in positions.items():
+        c.pos[name] = p
+
+
+SPREAD = {NAO_A: [5.0, -5.0, 0.3], NAO_B: [-5.0, -5.0, 0.3], FLY_N: [-5.0, 5.0, 0.1],
+          FLY_S: [5.0, 5.0, 0.1], BALL: [5.2, -5.0, 0.1]}
+
+
+class QuietTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._out = contextlib.redirect_stdout(io.StringIO())
+        self._out.__enter__()
+
+    def tearDown(self) -> None:
+        self._out.__exit__(None, None, None)
+
+
+class UnitBuildingTest(QuietTest):
+    def test_close_bodies_form_one_island_with_summed_cost(self) -> None:
+        c = make()
+        place(c, SPREAD)
+        units = {u.key: u for u in c.build_units()}
+        key = co.unit_key([NAO_A, BALL])
+        self.assertIn(key, units)  # the ball 0.2 m from the NAO shares its island
+        self.assertAlmostEqual(units[key].cost_ms, 4.45, places=3)
+        self.assertEqual(units[key].max_step_ms, 16)
+        self.assertEqual(units[co.unit_key([FLY_N])].max_step_ms, 8)
+        self.assertEqual(len(units), 4)
+
+    def test_config_costs_override_defaults(self) -> None:
+        cfg = dict(CFG, entity_costs_ms={FLY_N: 30.0}, kind_costs_ms={"nao": 6.0})
+        c = make(cfg=cfg)
+        self.assertEqual(c.entity_cost(FLY_N), 30.0)
+        self.assertEqual(c.entity_cost(NAO_A), 6.0)
+        self.assertEqual(c.entity_cost(FLY_S), 20.0)
+
+
+class BalancedPlacementTest(QuietTest):
+    def test_round_moves_an_island_to_the_idle_arm64_worker(self) -> None:
+        c = make()
+        place(c, SPREAD)
+        add_worker(c, "w0", "sm00", "amd64", 2.5)
+        add_worker(c, "w1", "qc04", "arm64", 1.8)
+        c.balance_round(time.monotonic())
+        self.assertTrue(c.unit_targets)
+        moved = {n for n, (wid, _t, _r) in c.unit_targets.items() if wid == "w1"}
+        self.assertTrue(moved & {FLY_N, FLY_S})  # a fly is the move that lowers the max most
+        desired = c.desired_owners()
+        for name in moved:
+            self.assertEqual(desired[name], "w1")
+        plan = c.last_plan
+        assert plan is not None
+        self.assertEqual(plan.bottleneck, "w0")
+
+    def test_island_members_share_one_target(self) -> None:
+        c = make()
+        place(c, SPREAD)
+        add_worker(c, "w0", "sm00", "amd64", 2.5)
+        add_worker(c, "w1", "qc04", "arm64", 2.5)
+        c.owner[BALL] = "w1"  # the ball drifted onto another worker
+        desired = c.desired_owners()
+        self.assertEqual(desired[NAO_A], desired[BALL])
+        self.assertEqual(desired[NAO_A], "w0")  # the NAO is the heavier part
+
+    def test_disabled_host_and_drained_worker_are_emptied(self) -> None:
+        c = make()
+        place(c, SPREAD)
+        add_worker(c, "w0", "sm01", "amd64", 2.2)  # Gail's host: off by default
+        add_worker(c, "w1", "qc04", "arm64", 1.8)
+        add_worker(c, "w2", "qc03", "arm64", 1.8)
+        c.balance_round(time.monotonic())
+        targets = {wid for wid, _t, _r in c.unit_targets.values()}
+        self.assertNotIn("w0", targets)
+        self.assertEqual(len(c.unit_targets), len(CFG["initial_owner"]))
+        c2 = make()
+        place(c2, SPREAD)
+        add_worker(c2, "w0", "sm00", "amd64", 2.2)
+        add_worker(c2, "w1", "qc04", "arm64", 1.8)
+        self.assertTrue(c2.set_drain("w0", True))
+        c2.balance_round(time.monotonic())
+        self.assertEqual({wid for wid, _t, _r in c2.unit_targets.values()}, {"w1"})
+
+    def test_planned_move_waits_for_its_replica(self) -> None:
+        c = make("--prebuild-wait-s", "10")
+        place(c, SPREAD)
+        add_worker(c, "w0", "sm00", "amd64", 2.5)
+        add_worker(c, "w1", "qc04", "arm64", 2.5)
+        now = time.monotonic()
+        c.unit_targets[FLY_N] = ("w1", now, "balance")
+        self.assertFalse(c.migration_ready(FLY_N, "w1", now + 1.0))
+        c.replicas["w1"] = {FLY_N}
+        self.assertTrue(c.migration_ready(FLY_N, "w1", now + 1.0))
+        c.replicas["w1"] = set()
+        self.assertTrue(c.migration_ready(FLY_N, "w1", now + 11.0))
+        self.assertTrue(c.migration_ready(FLY_S, "w1", now))  # unplanned (contact merge)
+
+    def test_recovery_spreads_a_dead_workers_bodies(self) -> None:
+        c = make()
+        place(c, SPREAD)
+        add_worker(c, "w0", "sm00", "amd64", 2.5)
+        w1 = add_worker(c, "w1", "qc04", "arm64", 2.5)
+        w2 = add_worker(c, "w2", "qc03", "arm64", 2.5)
+        for name in CFG["initial_owner"]:
+            c.checkpoints[name] = (1000.0, f"Robot {{ name \"{name}\" }}")
+        c.workers["w0"].alive = False
+        c.workers["w0"].fenced = True
+        c.reap()
+        dests = {c.owner[n] for n in CFG["initial_owner"]}
+        self.assertEqual(dests, {"w1", "w2"})  # both survivors take a share
+        adopted = [m["name"] for m in w1.sent + w2.sent if m["type"] == "adopt"]
+        self.assertEqual(sorted(adopted), sorted(CFG["initial_owner"]))
+        self.assertEqual(set(c.pending_adopt), set(CFG["initial_owner"]))
+        self.assertEqual(c.recoveries_total, len(CFG["initial_owner"]))
+
+    def test_replica_ttl_auto_follows_node_removal_safety(self) -> None:
+        c = make()
+        add_worker(c, "w0", "sm00", "amd64", 2.5)
+        add_worker(c, "w1", "qc04", "arm64", 2.5)
+        c.workers["w1"].ghost_removal = False  # an R2025a worker
+        self.assertEqual(c.replica_ttl("w0"), 120.0)
+        self.assertEqual(c.replica_ttl("w1"), 0.0)
+        self.assertEqual(make("--replica-ttl-s", "30").replica_ttl("w0"), 30.0)
+
+    def test_observed_step_time_corrects_speed(self) -> None:
+        c = make("--observe-settle-s", "0")
+        add_worker(c, "w0", "sm00", "amd64", 2.2)
+        w = c.workers["w0"]
+        w.comp = frozenset({NAO_A})
+        w.comp_since = time.monotonic() - 60
+        w.step_ms = 4 * 9.0  # 9 ms per 8 ms physics step: half the speed calibration said
+        c.observe_load(w, time.monotonic())
+        self.assertLess(c.balancer.correction["w0"], 1.0)
+
+
+class RestartSafetyTest(QuietTest):
+    def test_state_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/coordinator-state.json"
+            c = make("--state-file", path)
+            c.owner[FLY_N] = "w1"
+            c.checkpoints[FLY_N] = (5000.0, "Robot { }")
+            c.pos[FLY_N] = [-5.0, 5.0, 0.1]
+            c.balancer.region_owner["west"] = "w1"
+            c.balancer.correction["w1"] = 0.8
+            c.save_state_now()
+            r = make("--state-file", path)
+            self.assertEqual(r.owner[FLY_N], "w1")
+            self.assertEqual(r.checkpoints[FLY_N], (5000.0, "Robot { }"))
+            self.assertEqual(r.pos[FLY_N], [-5.0, 5.0, 0.1])
+            self.assertEqual(r.balancer.region_owner["west"], "w1")
+            self.assertEqual(r.balancer.correction["w1"], 0.8)
+            self.assertEqual(r.restore, {FLY_N})
+
+    def test_unreadable_state_starts_from_config(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/coordinator-state.json"
+            Path(path).write_text("{ torn")
+            c = make("--state-file", path)
+            self.assertEqual(c.owner, CFG["initial_owner"])
+            self.assertFalse(c.restore)
+
+    def test_unknown_bodies_in_state_are_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/coordinator-state.json"
+            Path(path).write_text(json.dumps({"version": co.STATE_VERSION, "owner": {"GONE": "w9"},
+                                              "checkpoints": {"GONE": [1.0, "x"]}}))
+            c = make("--state-file", path)
+            self.assertNotIn("GONE", c.owner)
+            self.assertFalse(c.checkpoints)
+
+    def run_session(self, c: co.Coordinator, lines: list[dict]) -> FakeWriter:
+        writer = FakeWriter()
+
+        async def go() -> None:
+            reader = asyncio.StreamReader()
+            for msg in lines:
+                reader.feed_data((json.dumps(msg) + "\n").encode())
+            reader.feed_eof()
+            await c.handle(reader, writer)  # type: ignore[arg-type]
+
+        asyncio.run(go())
+        return writer
+
+    def test_fresh_worker_restores_saved_bodies_from_checkpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/coordinator-state.json"
+            c = make("--state-file", path)
+            for name in CFG["initial_owner"]:
+                c.checkpoints[name] = (7000.0, f"Robot {{ name \"{name}\" }}")
+            c.save_state_now()
+            r = make("--state-file", path)
+            hello = {"type": "hello", "worker": "w0", "host": "sm00", "arch": "amd64", "cores": 8,
+                     "step_rate": 2.4, "own_applied": False}
+            state = {"type": "state", "t_ms": 32.0, "ents": {}, "own_applied": True, "step_ms": 3.0}
+            writer = self.run_session(r, [hello, state])
+            own = next(m for m in writer.sent if m["type"] == "own")
+            self.assertEqual(own["names"], [])  # every body comes back from its checkpoint
+            adopted = sorted(m["name"] for m in writer.sent if m["type"] == "adopt")
+            self.assertEqual(adopted, sorted(CFG["initial_owner"]))
+            self.assertTrue(all(m["tag"] == "restore" for m in writer.sent if m["type"] == "adopt"))
+            self.assertFalse(r.restore)
+            self.assertNotIn("checkpoint", writer.types())  # nothing to seed
+
+    def test_fresh_worker_seeds_missing_checkpoints(self) -> None:
+        c = make()
+        hello = {"type": "hello", "worker": "w0", "host": "sm00", "own_applied": False}
+        writer = self.run_session(c, [hello])
+        self.assertEqual(writer.types()[:2], ["checkpoint", "own"])
+        self.assertEqual(sorted(writer.sent[0]["names"]), sorted(CFG["initial_owner"]))
+
+    def test_seed_never_overwrites_the_owners_checkpoint(self) -> None:
+        c = make()
+        c.checkpoints[NAO_A] = (9000.0, "owner copy")
+        seed = {"type": "checkpoint", "t_ms": 0.0, "states": {NAO_A: "world file copy",
+                                                             FLY_N: "world file fly"}}
+        hello = {"type": "hello", "worker": "w1", "host": "qc04", "own_applied": False}
+        self.run_session(c, [hello, seed])
+        self.assertEqual(c.checkpoints[NAO_A], (9000.0, "owner copy"))
+        self.assertEqual(c.checkpoints[FLY_N], (0.0, "world file fly"))
+
+    def test_restarted_worker_restores_from_checkpoints(self) -> None:
+        c = make()
+        for name in CFG["initial_owner"]:
+            c.checkpoints[name] = (3000.0, f"Robot {{ name \"{name}\" }}")
+        hello = {"type": "hello", "worker": "w0", "host": "sm00", "own_applied": False}
+        self.run_session(c, [hello])  # first instance, then its link drops (fenced: --no-fence)
+        state = {"type": "state", "t_ms": 32.0, "ents": {}, "own_applied": True}
+        writer = self.run_session(c, [hello, state])  # its unit restarted it
+        self.assertEqual(next(m for m in writer.sent if m["type"] == "own")["names"], [])
+        self.assertEqual(sorted(m["name"] for m in writer.sent if m["type"] == "adopt"),
+                         sorted(CFG["initial_owner"]))
+
+    def test_resumed_hello_of_a_dead_worker_is_refused(self) -> None:
+        c = make()
+        c.args.fence = True
+        hello = {"type": "hello", "worker": "w1", "host": "qc04", "own_applied": False}
+        self.run_session(c, [hello])
+        c.workers["w1"].fenced = True
+        writer = self.run_session(c, [dict(hello, own_applied=True)])
+        self.assertEqual(writer.types(), ["fenced"])
+
+    def test_resuming_worker_keeps_its_bodies(self) -> None:
+        c = make()
+        hello = {"type": "hello", "worker": "w1", "host": "qc04", "own_applied": True}
+        state = {"type": "state", "t_ms": 64000.0, "own_applied": True,
+                 "ents": {FLY_N: {"p": [-5, 5, 0.1], "v": [0, 0, 0]}}}
+        writer = self.run_session(c, [hello, state])
+        self.assertNotIn("own", writer.types())
+        self.assertEqual(c.owner[FLY_N], "w1")
+
+    def test_unhosted_bodies_are_adopted_after_grace(self) -> None:
+        c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        writer = add_worker(c, "w1", "qc04", "arm64", 2.0)
+        c.checkpoints[FLY_N] = (1.0, "Robot { }")
+        c.adopt_unhosted(time.monotonic() + 1)
+        self.assertEqual(c.owner[FLY_N], "w1")
+        self.assertIn("adopt", writer.types())
+        # Bodies without any checkpoint wait (and are logged once).
+        self.assertEqual(c.owner[NAO_A], "w0")
+        self.assertIn(NAO_A, c.unhosted_logged)
+
+
+class StatusTest(QuietTest):
+    def test_status_and_metrics(self) -> None:
+        c = make()
+        place(c, SPREAD)
+        add_worker(c, "w0", "sm00", "amd64", 2.5)
+        add_worker(c, "w1", "qc04", "arm64", 1.8)
+        c.balance_round(time.monotonic())
+        doc = json.loads(json.dumps(c.status_doc()))
+        self.assertEqual(set(doc["workers"]), {"w0", "w1"})
+        self.assertEqual(doc["workers"]["w1"]["arch"], "arm64")
+        self.assertIn("islands", doc["placement"])
+        self.assertIsNotNone(doc["placement"]["max_load"])
+        text = c.metrics_text()
+        self.assertIn('dphys_worker_up{worker="w1",host="qc04",arch="arm64"} 1', text)
+        self.assertIn("# TYPE dphys_moves_total counter", text)
+
+    def test_http_endpoint(self) -> None:
+        c = make()
+        add_worker(c, "w0", "sm00", "amd64", 2.5)
+
+        async def request(port: int, raw: bytes) -> tuple[int, bytes]:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(raw)
+            await writer.drain()
+            data = await asyncio.wait_for(reader.read(), 5.0)
+            writer.close()
+            head, _, body = data.partition(b"\r\n\r\n")
+            return int(head.split()[1]), body
+
+        async def go() -> list[tuple[int, bytes]]:
+            server = await asyncio.start_server(c.handle_http, "127.0.0.1", 0, limit=1 << 14)
+            port = server.sockets[0].getsockname()[1]
+            out = [await request(port, b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"),
+                   await request(port, b"GET /status HTTP/1.1\r\n\r\n"),
+                   await request(port, b"POST /drain?worker=w0 HTTP/1.1\r\n\r\n"),
+                   await request(port, b"POST /drain?worker=nope HTTP/1.1\r\n\r\n"),
+                   await request(port, b"GET /nothing HTTP/1.1\r\n\r\n")]
+            server.close()
+            await server.wait_closed()
+            return out
+
+        res = asyncio.run(go())
+        self.assertEqual(res[0], (200, b"ok\n"))
+        self.assertEqual(res[1][0], 200)
+        self.assertIn("w0", json.loads(res[1][1])["workers"])
+        self.assertEqual(res[2][0], 200)
+        self.assertTrue(c.workers["w0"].drained)
+        self.assertEqual(res[3][0], 404)
+        self.assertEqual(res[4][0], 404)
+
+
+if __name__ == "__main__":
+    unittest.main()

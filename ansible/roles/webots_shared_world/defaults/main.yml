@@ -111,6 +111,13 @@ simulation_environment_webots_network_bindings:
   AARNN_SLOT_06: {}
   AARNN_SLOT_07: {}
   AARNN_SLOT_08: {}
+  AARNN_SLOT_09: {}
+# Bound robot slots to leave unbound for one deploy, for example
+# -e '{"simulation_environment_webots_held_back_slots": ["AARNN_SLOT_07"]}'.
+# The world then removes those bodies from the physics scene, while their
+# bindings stay in the site profile. This stages a rollout against the
+# world-clock pace. The shared SNN's NAO cannot be held back.
+simulation_environment_webots_held_back_slots: []
 simulation_environment_webots_access_token_file_source: "{{ lookup('env', 'AARNN_WEBOTS_ACCESS_TOKEN_FILE') | default('', true) }}"
 simulation_environment_webots_access_token: >-
   {{
@@ -125,6 +132,10 @@ simulation_environment_webots_access_token: >-
     | string
     | trim
   }}
+# Sampling period for robot cameras read through DeviceMapper (fly and fish
+# eyes), rounded up to whole physics steps. 0 keeps the physics step. The
+# NAO's CameraTop has its own 64 ms period.
+simulation_environment_webots_camera_period_ms: 64
 simulation_environment_webots_require_network_bindings: false
 simulation_environment_webots_build_controllers: true
 simulation_environment_webots_runtime_service: nm-webots-shared-world.service

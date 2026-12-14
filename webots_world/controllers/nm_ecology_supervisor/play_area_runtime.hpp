@@ -11,6 +11,7 @@
 // lamp and the dock charge live in scene fields, so the supervisor's periodic
 // world snapshot persists them with the rest of the world.
 
+#include "dphys_view.hpp"
 #include "light_response.hpp"
 #include "play_area.hpp"
 
@@ -34,6 +35,25 @@ namespace nm_webots {
 
 class PlayAreaRuntime {
  public:
+  // Distributed physics: set before load(). The runtime then acts only on
+  // the play objects this worker owns, takes robot positions from the
+  // coordinator's map, and runs the button and dock on the world host only.
+  void set_dphys(const DphysView *view) { dphys_ = (view && view->enabled()) ? view : nullptr; }
+
+  // Re-binds play objects after an ownership change (handles of bodies that
+  // moved to another worker, or arrived from one, are stale).
+  void on_ownership_change() {
+    std::size_t owned = 0;
+    for (auto &object : objects_) {
+      bind(object);
+      owned += object.node ? 1 : 0;
+    }
+    if (dphys_)
+      std::cout << "[nm_play] ownership worker=" << dphys_->worker() << " epoch=" << dphys_->epoch()
+                << " objects_owned=" << owned << "/" << objects_.size()
+                << " world_host=" << (dphys_->world_host() ? "true" : "false") << std::endl;
+  }
+
   bool load(webots::Supervisor &supervisor, const std::string &config_path, int step_ms) {
     supervisor_ = &supervisor;
     std::ifstream input(config_path);
@@ -92,7 +112,9 @@ class PlayAreaRuntime {
       object.kind = entry.value("kind", std::string{"block"});
       object.node = object.def.empty() ? nullptr : supervisor.getFromDef(object.def);
       const auto home = entry.value("home", nlohmann::json::array());
-      if (!object.node || !home.is_array() || home.size() != 3) {
+      // Under distributed physics an object owned elsewhere may already be
+      // gone from this worker; it is bound when it arrives.
+      if ((!object.node && !dphys_) || object.def.empty() || !home.is_array() || home.size() != 3) {
         std::cerr << "[nm_play] skipping play object " << object.def
                   << " (missing node or home)\n";
         continue;
@@ -102,16 +124,13 @@ class PlayAreaRuntime {
       if (rotation.is_array() && rotation.size() == 4)
         object.rotation = {rotation[0].get<double>(), rotation[1].get<double>(),
                            rotation[2].get<double>(), rotation[3].get<double>()};
-      object.translation_field = object.node->getField("translation");
-      object.rotation_field = object.node->getField("rotation");
       for (const auto &colour : entry.value("palette", nlohmann::json::array()))
         if (colour.is_array() && colour.size() == 3)
           object.palette.push_back(
               {colour[0].get<double>(), colour[1].get<double>(), colour[2].get<double>()});
-      if (!object.palette.empty()) {
-        object.colour_field = appearance_field(object.node, "baseColor");
+      bind(object);
+      if (object.colour_field)
         object.colour_index = nearest_colour(object.colour_field, object.palette);
-      }
       objects_.push_back(std::move(object));
       if (objects_.size() >= UpkeepTracker::kMaxObjects)
         break;
@@ -201,8 +220,10 @@ class PlayAreaRuntime {
       started_ = true;
     }
     drive_npc(world_s);
-    update_button(world_s);
-    update_dock(world_s, dt_s);
+    if (!dphys_ || dphys_->world_host()) {
+      update_button(world_s);
+      update_dock(world_s, dt_s);
+    }
     // Each getPosition is a round trip to Webots inside the physics step, so
     // read the robot bodies every fourth step (32 ms), with the objects; the
     // keep-clear checks that use them act over seconds.
@@ -247,6 +268,52 @@ class PlayAreaRuntime {
 
   webots::Node *node(const std::string &def) const {
     return def.empty() ? nullptr : supervisor_->getFromDef(def);
+  }
+
+  // Binds an object's node and fields, or clears them when another worker
+  // owns the object.
+  void bind(PlayObject &object) {
+    object.node = (dphys_ && !dphys_->owns(object.def)) ? nullptr : node(object.def);
+    object.translation_field = object.node ? object.node->getField("translation") : nullptr;
+    object.rotation_field = object.node ? object.node->getField("rotation") : nullptr;
+    object.colour_field = object.node && !object.palette.empty()
+                              ? appearance_field(object.node, "baseColor") : nullptr;
+  }
+
+  // Position of an object: from its node when owned here, otherwise from
+  // the coordinator's map, otherwise its home.
+  std::array<double, 3> object_position(const PlayObject &object) const {
+    if (object.node) {
+      const double *p = object.node->getPosition();
+      return {p[0], p[1], p[2]};
+    }
+    if (dphys_)
+      if (const DphysEntity *e = dphys_->entity(object.def); e && e->has_pos)
+        return {e->x, e->y, e->z};
+    return object.home;
+  }
+
+  struct ResidentPose {
+    double x = 0.0;
+    double y = 0.0;
+    double heading = 0.0;
+  };
+
+  // The residents' poses, wherever they are simulated.
+  std::vector<ResidentPose> resident_poses() const {
+    std::vector<ResidentPose> out;
+    if (dphys_) {
+      for (const auto &name : resident_names_)
+        if (const DphysEntity *e = dphys_->entity(name); e && e->has_pos)
+          out.push_back({e->x, e->y, e->has_yaw ? e->yaw : 0.0});
+      return out;
+    }
+    for (webots::Node *resident : residents_) {
+      const double *p = resident->getPosition();
+      const double *o = resident->getOrientation();
+      out.push_back({p[0], p[1], std::atan2(o[3], o[0])});
+    }
+    return out;
   }
 
   // First Shape child of a Solid/Transform -> its appearance -> field.
@@ -316,6 +383,8 @@ class PlayAreaRuntime {
   void resolve_bodies() {
     residents_.clear();
     bodies_.clear();
+    if (dphys_)
+      return;  // robot positions come from the coordinator's map
     webots::Field *children = supervisor_->getRoot()->getField("children");
     if (!children)
       return;
@@ -336,6 +405,16 @@ class PlayAreaRuntime {
   }
 
   void refresh_body_positions() {
+    if (dphys_) {
+      body_positions_.clear();
+      for (const auto &[name, e] : dphys_->entities()) {
+        const bool resident =
+            std::find(resident_names_.begin(), resident_names_.end(), name) != resident_names_.end();
+        if (e.has_pos && (resident || (!body_prefix_.empty() && name.rfind(body_prefix_, 0) == 0)))
+          body_positions_.push_back({e.x, e.y});
+      }
+      return;
+    }
     for (std::size_t i = 0; i < bodies_.size(); ++i) {
       const double *p = bodies_[i]->getPosition();
       body_positions_[i] = {p[0], p[1]};
@@ -344,15 +423,13 @@ class PlayAreaRuntime {
 
   // Distance to the nearest robot body (residents and visitors).
   double occupant_distance(double x, double y) const {
-    return bodies_.empty() ? 1e9 : nearest_body_distance(body_positions_, x, y);
+    return body_positions_.empty() ? 1e9 : nearest_body_distance(body_positions_, x, y);
   }
 
   bool resident_near(double x, double y, double reach) const {
-    for (webots::Node *resident : residents_) {
-      const double *p = resident->getPosition();
-      if (std::hypot(p[0] - x, p[1] - y) < reach)
+    for (const ResidentPose &resident : resident_poses())
+      if (std::hypot(resident.x - x, resident.y - y) < reach)
         return true;
-    }
     return false;
   }
 
@@ -360,27 +437,26 @@ class PlayAreaRuntime {
     if (npc_index_ >= objects_.size())
       return;
     PlayObject &npc = objects_[npc_index_];
+    if (!npc.node)
+      return;  // simulated by another worker, which drives it
     const double *p = npc.node->getPosition();
     const double *v = npc.node->getVelocity();
     const auto bucket = static_cast<std::uint64_t>(world_s / npc_waypoint_s_) + npc_skip_;
     if (bucket != npc_bucket_) {
       // Take turns visiting the residents that are inside the pen.
-      std::vector<bool> inside(residents_.size(), false);
-      for (std::size_t i = 0; i < residents_.size(); ++i) {
-        const double *rp = residents_[i]->getPosition();
-        inside[i] = bounds_.contains(rp[0], rp[1]);
-      }
+      const std::vector<ResidentPose> residents = resident_poses();
+      std::vector<bool> inside(residents.size(), false);
+      for (std::size_t i = 0; i < residents.size(); ++i)
+        inside[i] = bounds_.contains(residents[i].x, residents[i].y);
       const std::size_t chosen = npc_visit_choice(bucket, npc_visit_every_, inside);
       PlayPoint robot{0.0, 0.0};
       double heading = 0.0;
-      if (chosen < residents_.size()) {
-        const double *rp = residents_[chosen]->getPosition();
-        const double *ro = residents_[chosen]->getOrientation();
-        robot = {rp[0], rp[1]};
-        heading = std::atan2(ro[3], ro[0]);
+      if (chosen < residents.size()) {
+        robot = {residents[chosen].x, residents[chosen].y};
+        heading = residents[chosen].heading;
       }
       const NpcWaypoint next = npc_waypoint(bucket, bounds_, npc_margin_,
-                                            chosen < residents_.size(), robot, heading,
+                                            chosen < residents.size(), robot, heading,
                                             npc_visit_every_, npc_visit_distance_);
       npc_target_ = next.target;
       npc_bucket_ = bucket;
@@ -479,6 +555,8 @@ class PlayAreaRuntime {
   void update_objects(double world_s) {
     for (std::size_t i = 0; i < objects_.size(); ++i) {
       PlayObject &object = objects_[i];
+      if (!object.node)
+        continue;  // owned by another worker
       const double *p = object.node->getPosition();
       const double *v = object.node->getVelocity();
       const double linear = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
@@ -538,6 +616,8 @@ class PlayAreaRuntime {
     std::vector<std::size_t> candidates;
     for (std::size_t i = 0; i < objects_.size(); ++i) {
       const PlayObject &object = objects_[i];
+      if (!object.node)
+        continue;
       const double *p = object.node->getPosition();
       if (object.kind == "ball" && object.bump.at_rest(world_s, 2.0) &&
           occupant_distance(p[0], p[1]) >= nudge_robot_distance_)
@@ -573,6 +653,8 @@ class PlayAreaRuntime {
     std::vector<std::size_t> movable;
     for (std::size_t i = 0; i < objects_.size(); ++i) {
       const PlayObject &object = objects_[i];
+      if (!object.node)
+        continue;
       const double *p = object.node->getPosition();
       if (object.kind != "npc" && object.bump.at_rest(world_s, 5.0) &&
           occupant_distance(p[0], p[1]) >= rearrange_robot_distance_)
@@ -589,7 +671,7 @@ class PlayAreaRuntime {
       for (const PlayObject &other : objects_) {
         if (&other == &object)
           continue;
-        const double *q = other.node->getPosition();
+        const auto q = object_position(other);
         if (std::hypot(q[0] - spot.x, q[1] - spot.y) < rearrange_object_distance_) {
           clear = false;
           break;
@@ -607,6 +689,7 @@ class PlayAreaRuntime {
   }
 
   webots::Supervisor *supervisor_ = nullptr;
+  const DphysView *dphys_ = nullptr;
   bool enabled_ = false;
   bool started_ = false;
   std::uint64_t step_count_ = 0;
