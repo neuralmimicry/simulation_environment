@@ -86,6 +86,23 @@ In short:
   - A worker that holds nothing measures nothing. Its correction relaxes
     toward 1 with a half-life of `idle_relax_s` (1800 s), so an old penalty
     cannot keep a host empty for good.
+  - Parked replicas count. A replica parked in a worker's garage still runs
+    physics: in the 14 December soak an sm01 worker that owned nothing
+    stepped at 99-175 ms per 32 ms agent step while it held one or two
+    parked fly replicas (about one live fly each), and at 30-33 ms once
+    ghost removal dropped them (h 12). The coordinator now adds the
+    replicas' cost (`--replica-cost`, default 1 times the body's cost) to
+    the worker's load and to what its measured step time is compared with
+    (`replica_ms` in `/status`), so they no longer read as a slow host.
+    A replica pre-built for a move planned onto the worker is left out
+    (it becomes the live body). In park mode (no ghost removal) every
+    handoff leaves its source a parked copy for good, so the source gains
+    nothing from the move, and a worker full of parked copies can become
+    a bottleneck no move fixes; ghost removal (replica TTL 120 s) is the
+    remedy, which is why amd64 should start with it.
+  - A fresh Webots (a hello with a new PID that does not resume) starts
+    with no correction (`correction_reset`); the old one described the old
+    process and its replicas, and the state file kept it across restarts.
 - **Rule.** An island is an interaction group or a single body. Islands are
   placed to minimise the largest per-worker step time. arm64 and amd64
   workers are used together.
@@ -97,7 +114,13 @@ In short:
     edge hands nothing over.
 - **Host caps.** Hosts can be disabled (`"enabled": false`) or capped to a
   share of the world's physics cost (`"max_share"`). sm01 is disabled
-  unless the config enables it.
+  unless the config enables it. A host can also get its own silence limit
+  (`"dead_s"`, above 0.5 s; default `--dead-s`, 3 s): its workers' leases
+  and the reaper use it, and the busy limit is at least as long. For
+  sm01, where two two-way silences of the 14 December soak coincided with
+  Gail job starts, a longer one (for example 8 s) keeps a stall from
+  becoming a fence, at the price of a slower recovery when the worker
+  really is gone.
 - **Single-island bound.** If the bottleneck worker holds a single island,
   the status names it (`bound_by`), because more workers cannot help.
 - **Aborted handoffs.** One handoff runs at a time, so a stuck one would
@@ -130,6 +153,21 @@ In short:
   - A swap whose destination has no replica falls back to the last
     checkpoint. With no checkpoint either, the body returns to the source's
     parked replica.
+  - A body a live worker reports while the owner map gives it to another
+    live worker is logged (`duplicate_body`, once and then every 5 s, with
+    `since_s`) and resolved after `--dup-grace-s` (2 s): if the owner
+    reports it too, this copy is dropped (`duplicate_adopt` with `why`
+    `duplicate_body`, then a `drop` release); if not, this copy becomes
+    the owner's (`body_found` with `why` `duplicate_body`). An owner that
+    has not reported yet is waited for. Before, it was only logged: in the
+    14 December soak a fly ran twice for 44 min and for the last 1 h 45 min.
+  - A fresh Webots that has not reported yet, or still has a body to
+    restore from its checkpoint, is never the source of a handoff of it:
+    it holds its world file's stale copy, and releasing that while the
+    restore imports the real one made those two duplicates. A restore of a
+    body already on its way elsewhere is skipped, and a handoff that lands
+    while an import of the same body is pending elsewhere cancels that
+    import (`adopt_cancelled`); if it lands anyway, it is dropped.
 
 ## Units per host
 
@@ -952,7 +990,16 @@ ghost-removal switch. It logs each perturbation to
 `~/dphys-soak/perturbations.jsonl`, after a `start` record that marks the
 soak's t = 0. A failed `curl`, `systemctl`, `podman` or `kill` (the
 coordinator restarting, say) is logged as `driver_error` and the soak goes
-on; only Ctrl-C stops the driver.
+on; only Ctrl-C stops the driver. A stall whose Webots PID `/status` does
+not give is a `driver_error` too (`--stall-at` sets its minutes).
+
+Run every `sudo -u nm-dphys ... podman` from `/`, as the driver now does
+and as the hourly commands below do with `cd /`. Rootless podman changes
+to the caller's working directory first and fails ("cannot chdir to
+/home/<operator>/...: Permission denied") when the service user cannot
+enter it. In the 14 December soak that stopped the h 12:45 kill and every
+hourly view check and `podman stats` (24 empty view files); `systemctl`
+does not change directory, so the coordinator restarts ran.
 
 | When | Action | Exercises |
 |---|---|---|
@@ -960,8 +1007,8 @@ on; only Ctrl-C stops the driver.
 | every 2 h at +15 min (12 times) | `systemctl --user restart nm-dphys-coordinator` as `nm-dphys` (SIGTERM, lease hold) | coordinator restart without a world restart |
 | h 12:45 | `podman kill --signal KILL nm-dphys-coordinator` as `nm-dphys` | crash path: fencing, restore from the state file, adoption |
 | h 6:40 and h 18:40 | stop w3's Webots for 2 s (`kill -STOP`, `kill -CONT`) | overrun behaviour under the coordinator |
-| hourly at :50 | on qc03, in the merger's container (it has the `websockets` the checker needs): `sudo -u nm-dphys env XDG_RUNTIME_DIR=/run/user/$(id -u nm-dphys) podman exec nm-dphys-merger python3 /opt/nm-dphys/project/scripts/dphys/check_merged_view.py ws://127.0.0.1:47492 60 > ~/dphys-soak/views/$(date +%H%M).json` | ghosts, avatars shown twice, unknown update ids |
-| hourly | `podman stats --no-stream` as `nm-dphys` on each host, plus `free -m` and `uptime`; on sm01 also `systemctl show aarnn-node -p MemoryCurrent` and `squeue -w sm01` | memory growth, host load, the stop rule on sm01 |
+| hourly at :50 | on qc03, in the merger's container (it has the `websockets` the checker needs), from `/`: `out=~/dphys-soak/views/$(date +%H%M).json; (cd / && sudo -u nm-dphys env XDG_RUNTIME_DIR=/run/user/$(id -u nm-dphys) podman exec nm-dphys-merger python3 /opt/nm-dphys/project/scripts/dphys/check_merged_view.py ws://127.0.0.1:47492 60) > "$out" 2> "${out%.json}.err"`. The redirections are the operator's, so `~` is the operator's home; an empty file or a non-empty `.err` is a failed check (the summary counts it) | ghosts, avatars shown twice, unknown update ids |
+| hourly | `(cd / && sudo -u nm-dphys env XDG_RUNTIME_DIR=/run/user/$(id -u nm-dphys) podman stats --no-stream)` on each host, plus `free -m` and `uptime`; on sm01 also `systemctl show aarnn-node -p MemoryCurrent` and `squeue -w sm01` | memory growth, host load, the stop rule on sm01 |
 | h 12 | the amd64 repro was SAFE (13 December), so rerun the play on sm01 with ghost removal on for amd64, from `swarmhpc/ansible` with the environment of the start (`ANSIBLE_CONFIG`, `ANSIBLE_LOG_PATH`): `/usr/bin/ansible-playbook -i inventory/webots-dphys-soak webots_distributed_physics_site.yml --limit sm01 -e webots_dphys_enable=true -e webots_dphys_restart=true -e '{"webots_dphys_ghost_removal": {"aarch64": "auto", "x86_64": "auto"}}'`. It drains, restarts and undrains w5, then w6. It pulls nothing, so it needs no registry credential; it uses the pinned source ref; sm01's memory guard applies (30 GiB, the workers' slice counted as available). Log it first, from the deployed project directory on qc03: `scripts/dphys/soak_driver.sh --note worker_restart w5 --window-s 3600` and `... --note worker_restart w6 --window-s 3600`. w6 restarts only after w5 has drained, restarted and rejoined, so its fence and new Webots PID can come well past the default 10 min; the hour covers both workers even if every wait in the play runs to its timeout (about 46 min). Without those records the summary fails the two workers' fences and new Webots PIDs. Each restarted worker starts its clock at 0 and joins with a clock offset (`clock_align` events; "World clock and worker clocks" above); the world does not wait for it | ghost removal on amd64; a fresh worker joining a running world |
 
 The driver never starts a drain within 5 min of a coordinator restart, nor
@@ -1002,14 +1049,20 @@ every criterion passes.
 - **Ghosts.**
   - From the merged-view checks: ghost nodes, a robot shown twice, and
     unknown update ids.
-  - From the coordinator: `duplicate_body` events.
+  - From the coordinator: `duplicate_body` events, grouped into episodes
+    per worker and body (`duplicate_episodes`, with durations).
+  - A view file that is empty, not JSON, or has no model is a failed check
+    (`views.invalid`), not a crash.
 - **Coordinator restarts.**
   - Planned (with an `exit_hold`) against unplanned.
   - The world pause, from the hold to the first report with a moving
     clock.
   - Whether any worker's Webots PID changed across a planned restart.
 - **Overruns.** The clock deficit 10 s and 60 s after each 2 s stall,
-  compared with the A/B in step 4.
+  compared with the A/B in step 4. A stall the driver did not log fails
+  `stalls_recorded` (`--expected-stalls`, 2).
+- **Driver errors.** Every `driver_error` record, listed; any fails
+  `driver_clean`, because the perturbation it stood for did not happen.
 - **Also:**
   - fences (reason and method), Webots restarts and lost bodies, each
     marked expected or not (see the fencing criterion);
@@ -1027,12 +1080,13 @@ every criterion passes.
 | duration | at least 22 h of coordinator events |
 | pace | median world pace at least 0.98; at least 95 % of reports at 0.9 or above outside the 60 s after a perturbation; every full hour's mean at least 0.9 (an hour without a report fails) |
 | handoffs | at least 50 arm64-to-amd64 and 50 amd64-to-arm64; at least 3 worm handoffs (export/import); aborts at most 2 %; p95 wall time at most 2 s |
-| ghosts | no ghost node and no robot shown twice in any hourly view check; no `duplicate_body` event |
+| ghosts | no ghost node and no robot shown twice in any hourly view check, and no view file empty, unreadable or without a model; no `duplicate_body` event |
 | coordinator restarts | at least 10 planned restarts. In each, no worker's Webots restarts (same PIDs), the `exit_hold` lists no handoff in flight, and the world pauses at most 30 s. The only unplanned restart is the deliberate kill, after which every body is hosted again (all in one report's owners) within 10 min |
 | fencing | fences, Webots restarts (a new Webots PID) and lost bodies (`body_lost`) only within 10 min of the deliberate kill or of a logged restart of that worker (h 12; or within the note's `--window-s`); no adoption timeout |
 | memory | each worker's memory at h 23 within 20 % of h 2, and below its 3 GB cap |
 | neighbours | no `mn-*` or `gail-*` job on qc03, qc04 or sm01 slower than usual by more than its normal spread; sm01's stop rule never fired; `aarnn-node` on sm01 never reached its `MemoryHigh` |
-| overruns | recorded, not pass or fail. If R2027a never catches up after a stall while R2025a does, decide before the cut-over whether the coordinator should compensate (for example by pacing the window to wall time) |
+| overruns | both stalls recorded (`stalls_recorded`); their deficits recorded, not pass or fail. If R2027a never catches up after a stall while R2025a does, decide before the cut-over whether the coordinator should compensate (for example by pacing the window to wall time) |
+| driver | no `driver_error` in the perturbation log (`driver_clean`); a kill that was due but left no unplanned restart fails `bodies_hosted_after_kill` too |
 
 A failed criterion stops the cut-over. Fix it, then run the soak again.
 

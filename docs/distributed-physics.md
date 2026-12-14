@@ -1549,7 +1549,10 @@ body. `--placement static` keeps the cell map for the earlier trials.
   the step times it reports (wall ms inside Webots' step, sampled once its
   bodies have been unchanged for 10 s). Its load is
   `(overhead + sum of costs) / (step * speed)`, in wall seconds per sim
-  second. The world runs at about 1 / max load.
+  second. The world runs at about 1 / max load. The overhead includes the
+  replicas the worker holds (`--replica-cost` times their cost): a parked
+  replica still runs physics, about as much as the live body for a fly
+  (14 December soak).
 - **Rule.** Each round (every 2 s, never during a handoff), the balancer
   does three things:
   1. it places islands that have no usable worker (dead, disabled,
