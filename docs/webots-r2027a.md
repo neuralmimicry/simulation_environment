@@ -9,10 +9,11 @@ and species worlds; its `feat/webots-r2027a` branch makes the same conversion.
 The target is the neuralmimicry fork's R2027a build, which adds simulated
 acoustics:
 
-- release `nm-r2027a-acoustics-1` of neuralmimicry/webots;
+- release `nm-r2027a-acoustics-2` of neuralmimicry/webots (acoustics-1 plus
+  the Hinge2Joint second-axis stop fix);
 - assets `webots-nm-R2027a-x86_64.tar.xz`, `webots-nm-R2027a-aarch64.tar.xz`
   and `webots-nm-R2027a-x86_64-ubuntu26.04.tar.xz`, each with a `.sha256`;
-- image `ghcr.io/neuralmimicry/webots-nm:nm-r2027a-acoustics-1`.
+- image `ghcr.io/neuralmimicry/webots-nm:nm-r2027a-acoustics-2`.
 
 Until that release exists, CI uses stock Cyberbotics R2027a
 (`webots-R2027a-x86-64.tar.bz2`, SHA-256
@@ -35,7 +36,7 @@ by `simulation_environment_webots_install_method`:
 |---|---|---|
 | `apt` (default, legacy) | The Cyberbotics APT package, unpinned | `/usr/local/webots` |
 | `deb` | One pinned `.deb`, by default R2025a (`webots_2025a_amd64.deb`, SHA-256 `6253d58c…0b0657`). It is cached in `/var/cache/neuralmimicry/webots`, installed with apt and held. | `/usr/local/webots` |
-| `tarball` | The fork's release tarball, pinned by `simulation_environment_webots_tarball_sha256`, unpacked into `/opt/webots-nm/R2027a-acoustics-1` | `/opt/webots-nm/current`, a symlink to that directory |
+| `tarball` | The fork's release tarball, pinned by `simulation_environment_webots_tarball_sha256`, unpacked into `/opt/webots-nm/R2027a-acoustics-2` | `/opt/webots-nm/current`, a symlink to that directory |
 
 Each method makes the role check these things before it changes the service:
 
