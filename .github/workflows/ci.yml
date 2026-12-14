@@ -170,6 +170,7 @@ jobs:
         run: |
           python -m py_compile scripts/*.py scripts/qa/*.py webots_service/*.py \
             ansible/roles/webots_shared_world/files/*.py scripts/dphys/*.py scripts/dphys/tests/*.py \
+            scripts/dphys/images/*.py \
             scripts/dphys/ghost_repro/controllers/*/*.py scripts/dphys/calibration/controllers/*/*.py \
             webots_world/controllers/nm_dphys_worker/*.py webots_world/controllers/nm_dphys_load/*.py
       - name: Distributed-physics balancer and coordinator tests
