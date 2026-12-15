@@ -180,8 +180,6 @@ simulation_environment_webots_network_bindings:
 # Drosophila to about 0.2x). The rollout releases one body at a time: remove
 # its slot here by PR, deploy, and check the "world clock pace" journal line.
 # A slot stays listed until the owner accepts the pace with it in the scene.
-# AARNN_SLOT_09 (the male biomimetic fly) also stays listed until his body no
-# longer goes NaN when lying passive (aarnn_rust ExecPlan, M7 results).
 simulation_environment_webots_held_back_slots:
   - AARNN_SLOT_07
   - AARNN_NETWORK_CELEGANS_01
