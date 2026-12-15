@@ -234,7 +234,7 @@ def summarise(events: list[dict], views: list[dict], perturbations: list[dict], 
     reports = []
     handoffs, aborts, fences, dups, unhosted, adopt_timeouts, lost = [], [], [], [], [], [], []
     failed_imports, stale_states = [], []
-    deferrals, deferral_ends = [], []
+    deferrals, deferral_ends, settled = [], [], []
     already = 0
     webots_restarts = []
     starts = []
@@ -250,6 +250,8 @@ def summarise(events: list[dict], views: list[dict], perturbations: list[dict], 
             bodies = set(e.get("initial_owner") or {}) or bodies
     for e in events:
         ev = e.get("ev")
+        if ev in SETTLES or (ev == "resume_claim" and e.get("claimed")):
+            settled.append(e)
         if ev == "listening":
             bodies = set(e.get("initial_owner") or {}) or bodies
             if e is not events[0]:
@@ -393,7 +395,7 @@ def summarise(events: list[dict], views: list[dict], perturbations: list[dict], 
         "duplicate_bodies": len(dups),
         "duplicate_episodes": duplicate_episodes(dups),
         "unhosted_events": len(unhosted),
-        "recoveries_deferred": deferral_summary(deferrals, deferral_ends),
+        "recoveries_deferred": deferral_summary(deferrals, deferral_ends, settled),
         "adopt_timeouts": len(adopt_timeouts),
         "views": {"checks": len(views), "with_ghosts": len(ghost_views), "unknown_update_ids": unknown_ids,
                   "invalid": len(invalid_views),
@@ -404,10 +406,19 @@ def summarise(events: list[dict], views: list[dict], perturbations: list[dict], 
     }
 
 
-def deferral_summary(deferrals: list[dict], ends: list[dict]) -> dict:
+# Events after which a deferred body is no longer waiting, for logs without
+# deferral_end (coordinators before it, or one that crashed): an import sent
+# or landed, the body found, its checkpoint dropped, or it given up.
+SETTLES = frozenset({"adopted", "body_found", "migrate_done", "checkpoint_dropped", "default_restore",
+                     "import_retry", "recover", "adopt_unhosted", "restore", "body_unrecoverable"})
+
+
+def deferral_summary(deferrals: list[dict], ends: list[dict], settled: list[dict] | None = None) -> dict:
     """Recoveries that waited (recovery_deferred) and how they ended
-    (deferral_end): placed, dropped, given up, found meanwhile. A body
-    deferred with no end after it is still waiting at the window's end."""
+    (deferral_end): an import sent, dropped, given up, found meanwhile. A
+    body deferred with nothing after it that ends the wait (deferral_end, or
+    one of SETTLES for that body, or a resumed worker claiming it) is still
+    waiting at the window's end."""
     outcomes: dict[str, int] = {}
     for e in ends:
         o = str(e.get("outcome"))
@@ -416,9 +427,11 @@ def deferral_summary(deferrals: list[dict], ends: list[dict]) -> dict:
     for e in deferrals:
         if e.get("why") != "stopping":  # kept for the next coordinator, not retried
             last[e.get("name")] = max(last.get(e.get("name"), 0.0), e["t"])
-    for e in ends:
-        if e.get("name") in last and e["t"] >= last[e.get("name")]:
-            del last[e.get("name")]
+    for e in list(ends) + list(settled or []):
+        names = e.get("claimed") if e.get("ev") == "resume_claim" else [e.get("name")]
+        for name in names or []:
+            if name in last and e["t"] >= last[name]:
+                del last[name]
     waits = [float(e.get("waited_s") or 0.0) for e in ends]
     return {"events": len(deferrals), "ended": len(ends), "outcomes": dict(sorted(outcomes.items())),
             "max_wait_s": max(waits) if waits else None, "still_waiting": sorted(last)}

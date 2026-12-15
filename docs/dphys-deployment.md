@@ -662,11 +662,14 @@ coordinator goes down this list:
    that speak protocol 2 and have not refused it. The handoff's source is
    first choice when it qualifies.
 5. Else the handoff's source takes the body back as a last resort, even
-   drained, on a disabled host or with a coarse step (`import_retry` with
+   with a physics step too coarse for it (`import_retry` with
    `last_resort`): it ran the body until the handoff, and the checkpoint is
    the body's live state. The planner moves it on once a worker qualifies.
-   The source stays the last resort for the whole recovery, however many
-   workers refuse before it, until the body is hosted again.
+   Host policy still holds: a drained source, or one on a disabled host,
+   is no last resort, and the checkpoint goes on down the list. The source
+   stays the last resort for the whole recovery, however many workers
+   refuse before it, until the body is hosted again (by any path, its
+   owner's report included, even when an adopt reply was lost).
 6. Else, while such workers are still starting (a fleet coming back after a
    restart: connected but not reported; dead, fenced and seen recently,
    their Webots restarting, so the only worker able to host a body is
@@ -692,8 +695,7 @@ coordinator goes down this list:
    the same way (`recovery_deferred` with `source` `default`).
 8. Otherwise the body is unhosted (`body_unrecoverable` when workers refused
    the default, else `unhosted`): host policy is never broken to place a
-   body (outside the source's last resort), and it is never owned by a
-   worker that cannot see it.
+   body, and it is never owned by a worker that cannot see it.
 - Every step is logged. Retries, defaults and every recovery (a dead
   worker's bodies, unhosted bodies) go to protocol 2 workers (below),
   protocol 1 only as in step 6, never to a worker that refused the body,

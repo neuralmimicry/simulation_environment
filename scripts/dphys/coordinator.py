@@ -64,19 +64,20 @@ next one (``recovery_deferred``); the checkpoint is retried where recovery
 placement would put it, among the workers the balancer may use (host policy,
 memory, not drained, a fine enough physics step, protocol 2) that have not
 refused it, the handoff's source first if it qualifies (``import_retry``),
-else on the handoff's source as a last resort (``last_resort``), since the
+else on the handoff's source as a last resort (``last_resort``; even with a
+coarse physics step, never drained or on a disabled host), since the
 checkpoint is the body's live state (the source is kept for the whole
-recovery); while eligible workers are still starting (a fenced dead one
-counts, its Webots restarting), or none is eligible at all, it waits
+recovery, which ends when the body is hosted again); while eligible
+workers are still starting (a fenced dead one counts, its Webots
+restarting), or none is eligible at all, it waits
 (``recovery_deferred``, ``deferral_end``), going to an eligible protocol 1
 worker if no protocol 2 worker is eligible (a rollout; once per worker and
 body per ``--refusal-memory-s``); once eligible workers exist and every one
 has refused it, it is dropped (``checkpoint_dropped``); then the body is
 placed from the world file's copy the same way, waiting the same way
 (``adopt`` with source ``default``, event ``default_restore``); otherwise it
-is unhosted (``body_unrecoverable``): host policy is never broken outside
-that last resort. Recoveries of a dead worker's bodies and of unhosted
-bodies follow the same rules. A refusal is
+is unhosted (``body_unrecoverable``): host policy is never broken. Recoveries
+of a dead worker's bodies and of unhosted bodies follow the same rules. A refusal is
 remembered per worker and body for ``--refusal-memory-s`` (at least
 ``REFUSAL_MEMORY_MIN_S``): the planner (for the body's whole island),
 handoffs and prebuilds leave that worker alone for that body until then (or
@@ -1438,8 +1439,9 @@ class Coordinator:
         adopt, reconcile, a resumed claim, a duplicate resolved, a holder
         found): its recovery is over, with its retry ladders (checkpoint
         and world default) and the handoff's source kept for it."""
-        self.ladder.pop((name, "checkpoint"), None)
-        self.ladder.pop((name, "default"), None)
+        if self.ladder:
+            self.ladder.pop((name, "checkpoint"), None)
+            self.ladder.pop((name, "default"), None)
         self.recovery_src.pop(name, None)
 
     def place_target(self, name: str, exclude: set[str], prefer: str | None = None,
@@ -1550,8 +1552,10 @@ class Coordinator:
                    checkpoint=name in self.checkpoints)
 
     def end_deferral(self, name: str, outcome: str) -> None:
-        """A deferred recovery is over (placed, dropped, given up, found
-        meanwhile): logged with how long it waited."""
+        """A deferred recovery stops waiting: an import was sent
+        ("import_sent"; a refusal of it starts the next step), its checkpoint
+        was dropped, it was given up ("unrecoverable"), found meanwhile, or
+        the coordinator stops. Logged with how long it waited."""
         d = self.deferred.pop(name, None)
         if d is not None:
             self.event(ev="deferral_end", name=name, source=d.source, outcome=outcome,
@@ -1621,6 +1625,11 @@ class Coordinator:
         and must not leave the body imported twice."""
         for name in sorted(names):
             cur = self.owner.get(name)
+            if cur == w.wid and name not in self.migrating and not self.being_dropped(w, name):
+                # Its owner reports holding it: any recovery of it is over,
+                # even one whose adopted reply was lost (the adopt timed out).
+                self.end_recovery(name)
+                continue
             if cur is None or cur == w.wid or name in self.migrating or self.being_dropped(w, name):
                 continue
             holder = self.workers.get(cur)
@@ -1816,8 +1825,9 @@ class Coordinator:
         4. a refused checkpoint is retried where recovery placement would put
            it, among the workers that have not refused it (the handoff's
            source first if it qualifies), else on the handoff's source as a
-           last resort, even drained, on a disabled host or with a coarse
-           step: the checkpoint is the body's live state (retry_checkpoint);
+           last resort, even with a coarse step (never drained or on a
+           disabled host): the checkpoint is the body's live state
+           (retry_checkpoint);
         5. else, while eligible workers are still starting or none is
            eligible at all, it waits (retry_deferred);
         6. else every eligible worker refused it: the checkpoint is dropped,
@@ -1887,7 +1897,6 @@ class Coordinator:
             self.event(ev="recovery_deferred", name=name, worker=w.wid, source=kind, why="stopping",
                        waiting=[], checkpoint=name in self.checkpoints)
         else:
-            self.end_deferral(name, "refused")  # one that waited and was refused: a new step
             if kind == "checkpoint" and cp is not None:
                 d = Deferral(time.monotonic(), "checkpoint", "import failed")
                 self.retry_checkpoint(name, d, worker=w.wid, err=msg.get("error"))
@@ -1901,10 +1910,11 @@ class Coordinator:
         """Import a body's checkpoint where recovery placement puts it, among
         the workers that have not refused it (the handoff's source first if
         it qualifies). Else, as a last resort, on the handoff's source even
-        if it does not qualify (drained, a disabled host, a coarse step): it
-        ran the body until the handoff, and the checkpoint is the body's
-        live state. The source is kept for the whole recovery
-        (recovery_src), however many workers refuse first. Else it waits
+        if its physics step is too coarse for the body: it ran the body
+        until the handoff, and the checkpoint is the body's live state. Host
+        policy still holds for it: never a drained worker or a disabled host.
+        The source is kept for the whole recovery (recovery_src), however
+        many workers refuse first. Else it waits
         (deferred) while eligible workers are still starting; with no
         eligible protocol 2 worker at all, it goes to an eligible protocol 1
         worker (a rollout's old workers, which do not say when they refuse:
@@ -1918,8 +1928,8 @@ class Coordinator:
         extra: dict[str, Any] = {}
         if target is None and src_wid is not None:
             s = self.workers.get(src_wid)
-            if (s is not None and s.alive and s.reported and s.proto >= PROTOCOL
-                    and s.wid not in refused):
+            if (s is not None and s.alive and s.reported and not s.drained and s.proto >= PROTOCOL
+                    and self.balancer.policy(s.host).enabled and s.wid not in refused):
                 target, extra = s, {"last_resort": "the handoff's source"}
         wait = self.waiting(name, refused, d.since) if target is None else None
         if wait is not None and wait[0] == "no eligible worker":
@@ -1928,7 +1938,7 @@ class Coordinator:
                 self.p1_tried[(target.wid, name)] = time.monotonic()
                 extra = {"protocol": target.proto, "why": "no eligible protocol 2 worker"}
         if target is not None:
-            self.end_deferral(name, "placed")
+            self.end_deferral(name, "import_sent")  # its answer is a new step of the recovery
             self.adopt_from_checkpoint(name, target.wid, d.tag, refused_by=sorted(refused), **extra)
             self.recoveries_total += 1
             return
@@ -1974,7 +1984,7 @@ class Coordinator:
         refused = self.refusers(name, "default")
         dflt = self.place_target(name, refused)
         if dflt is not None:
-            self.end_deferral(name, "placed")
+            self.end_deferral(name, "import_sent")
             self.default_restore(name, dflt, why=why)
             return
         since = time.monotonic() if since is None else since
@@ -2350,6 +2360,8 @@ class Coordinator:
                 self.pending_adopt.pop(name, None)
                 if w is not None and w.alive:
                     self.event(ev="adopt_timeout", name=name, worker=wid)
+                    if self.owner.get(name) == wid and self.holds(w, name):
+                        self.end_recovery(name)  # it landed; only the reply was lost
 
     # ----- restart safety
     def state_doc(self) -> dict[str, Any]:

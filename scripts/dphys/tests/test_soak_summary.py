@@ -247,16 +247,38 @@ class SoakSummaryTest(unittest.TestCase):
             {"ev": "recovery_deferred", "t": T0 + 100, "name": "NM_PLAY_BALL_RED", "source": "checkpoint",
              "why": "no eligible worker", "waiting": []},
             {"ev": "deferral_end", "t": T0 + 160, "name": "NM_PLAY_BALL_RED", "source": "checkpoint",
-             "outcome": "placed", "waited_s": 60.0},
-            {"ev": "recovery_deferred", "t": T0 + 200, "name": "AARNN_NETWORK_NAO_0", "source": "default",
+             "outcome": "import_sent", "waited_s": 60.0},
+            {"ev": "recovery_deferred", "t": T0 + 200, "name": "AARNN_SLOT_09", "source": "default",
              "why": "workers still starting", "waiting": ["w1"]},
-            {"ev": "unhosted", "t": T0 + 210, "name": "AARNN_NETWORK_NAO_0"},
+            {"ev": "unhosted", "t": T0 + 210, "name": "AARNN_SLOT_09"},
         ]
         rc, s = self.run_cli(events, perturb)
         self.assertEqual(s["unhosted_events"], 1)
-        self.assertEqual(s["recoveries_deferred"], {"events": 2, "ended": 1, "outcomes": {"placed": 1},
+        self.assertEqual(s["recoveries_deferred"], {"events": 2, "ended": 1, "outcomes": {"import_sent": 1},
                                                     "max_wait_s": 60.0,
-                                                    "still_waiting": ["AARNN_NETWORK_NAO_0"]})
+                                                    "still_waiting": ["AARNN_SLOT_09"]})
+
+    def test_a_deferral_without_deferral_end_ends_with_the_body_settled(self) -> None:
+        # Round-6 review (F6): logs from coordinators before deferral_end, or
+        # from one that crashed, have recovery_deferred and no end.
+        def deferred(t: float, name: str) -> dict:
+            return {"ev": "recovery_deferred", "t": t, "name": name, "why": "workers still starting"}
+
+        settles = [
+            {"ev": "import_retry", "t": T0 + 110, "name": "A", "dst": "w1"},
+            {"ev": "body_found", "t": T0 + 120, "name": "B", "worker": "w2"},
+            {"ev": "checkpoint_dropped", "t": T0 + 130, "name": "C"},
+            {"ev": "default_restore", "t": T0 + 140, "name": "D", "dst": "w0"},
+            {"ev": "migrate_done", "t": T0 + 150, "name": "E", "src": "w0", "dst": "w1"},
+            {"ev": "resume_claim", "t": T0 + 160, "worker": "w1", "claimed": ["F"], "refused": []},
+            {"ev": "body_found", "t": T0 + 50, "name": "G", "worker": "w2"},  # before its deferral
+        ]
+        old = [deferred(T0 + 100, n) for n in "ABCDEFG"]
+        self.assertEqual(ss.deferral_summary(old, [], settles)["still_waiting"], ["G"])
+        events, perturb = soak()
+        rc, s = self.run_cli(events + old + settles, perturb)
+        self.assertEqual(s["recoveries_deferred"]["still_waiting"], ["G"])
+        self.assertEqual(s["recoveries_deferred"]["ended"], 0)
 
     def test_a_lost_body_fails(self) -> None:
         events, perturb = soak()

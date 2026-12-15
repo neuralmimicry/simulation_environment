@@ -2955,22 +2955,26 @@ class RetryPolicyTest(QuietTest):
             self.assertEqual(self.evs("import_retry")[-1]["dst"], expect, src)
             self.assertNotIn("last_resort", self.evs("import_retry")[-1])
         # Round-4 review: when no worker qualifies, the source takes the
-        # body back as a last resort (drained, a disabled host, a coarse
-        # step): the checkpoint is its live state, never dropped for that.
+        # body back as a last resort with a coarse step: the checkpoint is
+        # its live state. Round 6: never drained or on a disabled host.
         for wid in ("w4", "w5"):
             c.workers[wid].drained = True
-        for src in ("w1", "w2", "w3"):
+        for src, last_resort in (("w1", False), ("w2", False), ("w3", True)):
             c.owner[FLY_N] = src
             c.checkpoints[FLY_N] = (5000.0 + int(src[1:]), self.FLY)
             c.refused.clear()
             c.migrating[FLY_N] = {"src": src, "dst": "w0", "T": None, "phase": "import",
                                   "wall0": time.monotonic(), "reason": "balance"}
+            dropped = len(self.evs("checkpoint_dropped"))
             c.on_adopted(c.workers["w0"], import_refused(FLY_N, tag=None))
-            last = self.evs("import_retry")[-1]
-            self.assertEqual((last["dst"], last.get("last_resort")), (src, "the handoff's source"), src)
-            self.assertEqual(adopts(self.writers[src])[-1]["wbt"], self.FLY)
-            self.assertIn(FLY_N, c.checkpoints)
-        self.assertFalse(self.evs("checkpoint_dropped"))
+            if last_resort:
+                last = self.evs("import_retry")[-1]
+                self.assertEqual((last["dst"], last.get("last_resort")), (src, "the handoff's source"))
+                self.assertEqual(adopts(self.writers[src])[-1]["wbt"], self.FLY)
+                self.assertIn(FLY_N, c.checkpoints)
+            else:
+                self.assertEqual(adopts(self.writers[src]), [], src)
+                self.assertEqual(len(self.evs("checkpoint_dropped")), dropped + 1, src)
 
 
 class RefusalMemoryTest(QuietTest):
@@ -3338,29 +3342,41 @@ class DefaultDeferralTest(QuietTest):
 
 
 class DrainedSourceTest(QuietTest):
-    """Probe D (and test_old_drain.py): a body moved off a drained worker
-    whose destination refuses it goes back to that worker with its state,
-    as before 12966b8, rather than losing the checkpoint."""
+    """Probe D (and test_old_drain.py): a body moved off a worker whose
+    destination refuses it goes back to that worker with its state, even if
+    the worker's physics step is too coarse for it, rather than losing the
+    checkpoint. Round 6: host policy holds for the last resort, so a
+    drained source does not take it back."""
 
-    def test_the_drained_source_takes_the_body_back(self) -> None:
+    def handoff_refused(self, **source: object) -> tuple[co.Coordinator, FakeWriter, list[dict], str]:
         c = make("--handoff", "async", "--startup-grace-s", "0")
         place(c, SPREAD)
         w0 = add_worker(c, "w0", "qc03", "arm64", 2.2)
         add_worker(c, "w1", "qc04", "arm64", 2.2)
+        for k, v in source.items():
+            setattr(c.workers["w0"], k, v)
         c.owner[FLY_N] = "w0"
         c.workers["w0"].last_ents = {FLY_N}
-        c.workers["w0"].drained = True
         seen = record_events(c)
         c.start_migration(FLY_N, "w0", "w1", "balance")
         live = 'DrosophilaBancRobot { translation -4 6 0.1 name "AARNN_SLOT_09" }'
         c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "wbt": live, "t_ms": 1000.0})
         c.workers["w0"].last_ents = set()  # its next report: the body has left
         c.on_adopted(c.workers["w1"], import_refused(FLY_N, tag=c.migrating[FLY_N]["T"]))
+        return c, w0, seen, live
+
+    def test_a_coarse_step_source_takes_the_body_back(self) -> None:
+        c, w0, seen, live = self.handoff_refused(basic_ms=16)  # the fly needs 8 ms
         evs = [(e["ev"], e.get("dst")) for e in seen
                if e["ev"] in ("import_retry", "checkpoint_dropped", "default_restore")]
         self.assertEqual(evs, [("import_retry", "w0")])
         self.assertEqual(c.checkpoints[FLY_N][1], live)
         self.assertEqual(adopts(w0)[-1]["wbt"], live)
+
+    def test_a_drained_source_is_no_last_resort(self) -> None:
+        c, w0, seen, live = self.handoff_refused(drained=True)
+        self.assertEqual(adopts(w0), [])
+        self.assertEqual([e["refused_by"] for e in seen if e["ev"] == "checkpoint_dropped"], [["w1"]])
 
 
 class ShortMemoryLadderTest(QuietTest):
@@ -3591,7 +3607,8 @@ class Round4NitTest(QuietTest):
 
 class Round5RecoveryTest(QuietTest):
     def test_the_source_stays_the_last_resort_for_the_whole_recovery(self) -> None:
-        # R1: w0 drained holds the fly; w1 and w2 lack its PROTO.
+        # R1: w0 (a coarse physics step since round 6, which kept host policy
+        # for the last resort) holds the fly; w1 and w2 lack its PROTO.
         c = make("--handoff", "async", "--startup-grace-s", "0")
         place(c, SPREAD)
         w0 = add_worker(c, "w0", "qc03", "arm64", 2.2)
@@ -3599,7 +3616,7 @@ class Round5RecoveryTest(QuietTest):
         add_worker(c, "w2", "qc05", "arm64", 2.2)
         c.owner[FLY_N] = "w0"
         c.workers["w0"].last_ents = {FLY_N}
-        c.workers["w0"].drained = True
+        c.workers["w0"].basic_ms = 16  # the fly needs 8 ms
         seen = record_events(c)
         c.start_migration(FLY_N, "w0", "w1", "balance")
         live = 'DrosophilaBancRobot { translation -4 6 0.1 name "AARNN_SLOT_09" }'
@@ -3698,7 +3715,7 @@ class Round5RecoveryTest(QuietTest):
         c.p1_tried[("w0", FLY_N)] -= c.args.refusal_memory_s + 1
         c.retry_deferred()
         self.assertEqual(adopts(w0)[-1]["name"], FLY_N)
-        self.assertEqual([e["outcome"] for e in seen if e["ev"] == "deferral_end"], ["placed"])
+        self.assertEqual([e["outcome"] for e in seen if e["ev"] == "deferral_end"], ["import_sent"])
 
     def test_a_checkpoint_waits_for_the_only_capable_worker_to_restart(self) -> None:
         # R4: only w2 has the PROTO; w0 and w1 refused it earlier.
@@ -3772,6 +3789,60 @@ class Round5NitTest(QuietTest):
         self.assertFalse([m for m in w1.sent if m["type"] in ("swap_in", "adopt")])
         self.assertNotIn(FLY_N, c.migrating)
         self.assertEqual([m.get("source") for m in adopts(w0)], ["default"])
+
+
+class Round6Test(QuietTest):
+    """Round-6 review (B1, r6/tests/test_r6_probes.py StaleRecoverySrc): a
+    recovery left open by a lost adopted reply kept its handoff source, and
+    a later recovery sent the body to that source on a disabled host."""
+
+    def world(self, src_host: str = "qc03") -> tuple[co.Coordinator, FakeWriter, list[dict]]:
+        c = make("--handoff", "async", "--startup-grace-s", "0")
+        place(c, SPREAD)
+        w0 = add_worker(c, "w0", src_host, "arm64", 2.2)  # the handoff's source
+        add_worker(c, "w1", "qc04", "arm64", 2.2)  # the destination, refuses
+        add_worker(c, "w2", "qc05", "arm64", 2.2)
+        c.owner[FLY_N] = "w0"
+        c.workers["w0"].last_ents = {FLY_N}
+        seen = record_events(c)
+        c.start_migration(FLY_N, "w0", "w1", "orphan")
+        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "wbt": BANC_FLY, "t_ms": 1000.0})
+        c.workers["w0"].last_ents = set()
+        c.on_adopted(c.workers["w1"], import_refused(FLY_N, tag=c.migrating[FLY_N]["T"]))
+        self.assertEqual(c.pending_adopt[FLY_N][0], "w2")
+        self.assertEqual(c.recovery_src, {FLY_N: "w0"})
+        return c, w0, seen
+
+    def test_a_lost_adopted_reply_still_ends_the_recovery(self) -> None:
+        for path in ("report", "timeout"):
+            with self.subTest(path=path):
+                c, w0, seen = self.world(src_host="sm01")  # Gail's host: disabled
+                c.pending_adopt[FLY_N] = ("w2", time.monotonic() - c.args.adopt_timeout_s - 1)
+                if path == "timeout":
+                    c.workers["w2"].last_ents = {FLY_N}  # it reported the body before the timeout
+                    c.expire_adopts(time.monotonic())
+                else:
+                    c.expire_adopts(time.monotonic())
+                    c.workers["w2"].last_ents = {FLY_N}
+                    c.reconcile(c.workers["w2"], {FLY_N})  # its owner reports holding it
+                self.assertEqual(c.owner[FLY_N], "w2")
+                self.assertEqual((c.recovery_src, c.ladder), ({}, {}))
+                # Much later w1 and w2 die: the old source never gets the body.
+                c.checkpoints[FLY_N] = (60000.0, BANC_FLY)
+                for wid in ("w1", "w2"):
+                    c.workers[wid].alive = False
+                    c.workers[wid].fenced = True
+                    c.workers[wid].seen -= c.deferral_limit_s() + 1
+                c.reap()
+                self.assertEqual(adopts(w0), [])
+
+    def test_the_last_resort_never_breaks_host_policy(self) -> None:
+        # The planner moves the fly off Gail's host; w1 and then w2 refuse it.
+        c, w0, seen = self.world(src_host="sm01")
+        c.on_adopted(c.workers["w2"], import_refused(FLY_N, tag="import_retry"))
+        self.assertEqual(adopts(w0), [])
+        self.assertFalse([e for e in seen if e.get("last_resort")])
+        self.assertEqual([e["refused_by"] for e in seen if e["ev"] == "checkpoint_dropped"], [["w1", "w2"]])
 
 
 if __name__ == "__main__":
