@@ -64,8 +64,8 @@ next one (``recovery_deferred``); the checkpoint is retried where recovery
 placement would put it, among the workers the balancer may use (host policy,
 memory, not drained, a fine enough physics step, protocol 2) that have not
 refused it, the handoff's source first if it qualifies (``import_retry``),
-else on the handoff's source as a last resort (``last_resort``; even with a
-coarse physics step, never drained or on a disabled host), since the
+else on the handoff's source as a last resort (``last_resort``; even
+drained or with a coarse physics step, never on a disabled host), since the
 checkpoint is the body's live state (the source is kept for the whole
 recovery, which ends when the body is hosted again); while eligible
 workers are still starting (a fenced dead one counts, its Webots
@@ -76,8 +76,9 @@ body per ``--refusal-memory-s``); once eligible workers exist and every one
 has refused it, it is dropped (``checkpoint_dropped``); then the body is
 placed from the world file's copy the same way, waiting the same way
 (``adopt`` with source ``default``, event ``default_restore``); otherwise it
-is unhosted (``body_unrecoverable``): host policy is never broken. Recoveries
-of a dead worker's bodies and of unhosted bodies follow the same rules. A refusal is
+is unhosted (``body_unrecoverable``): a disabled host is never used, and a
+drain is waived only for the source's last resort. Recoveries of a dead
+worker's bodies and of unhosted bodies follow the same rules. A refusal is
 remembered per worker and body for ``--refusal-memory-s`` (at least
 ``REFUSAL_MEMORY_MIN_S``): the planner (for the body's whole island),
 handoffs and prebuilds leave that worker alone for that body until then (or
@@ -1825,7 +1826,7 @@ class Coordinator:
         4. a refused checkpoint is retried where recovery placement would put
            it, among the workers that have not refused it (the handoff's
            source first if it qualifies), else on the handoff's source as a
-           last resort, even with a coarse step (never drained or on a
+           last resort, even drained or with a coarse step (never on a
            disabled host): the checkpoint is the body's live state
            (retry_checkpoint);
         5. else, while eligible workers are still starting or none is
@@ -1910,9 +1911,11 @@ class Coordinator:
         """Import a body's checkpoint where recovery placement puts it, among
         the workers that have not refused it (the handoff's source first if
         it qualifies). Else, as a last resort, on the handoff's source even
-        if its physics step is too coarse for the body: it ran the body
-        until the handoff, and the checkpoint is the body's live state. Host
-        policy still holds for it: never a drained worker or a disabled host.
+        if it is drained or its physics step is too coarse for the body: it
+        ran the body until the handoff, and the checkpoint is the body's live
+        state (a drain is a soft request, and moves the body on later; the
+        refusal memory keeps it off the refuser). Never on a disabled host:
+        that is hard policy.
         The source is kept for the whole recovery (recovery_src), however
         many workers refuse first. Else it waits
         (deferred) while eligible workers are still starting; with no
@@ -1928,7 +1931,7 @@ class Coordinator:
         extra: dict[str, Any] = {}
         if target is None and src_wid is not None:
             s = self.workers.get(src_wid)
-            if (s is not None and s.alive and s.reported and not s.drained and s.proto >= PROTOCOL
+            if (s is not None and s.alive and s.reported and s.proto >= PROTOCOL
                     and self.balancer.policy(s.host).enabled and s.wid not in refused):
                 target, extra = s, {"last_resort": "the handoff's source"}
         wait = self.waiting(name, refused, d.since) if target is None else None

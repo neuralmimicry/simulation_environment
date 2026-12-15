@@ -2955,11 +2955,11 @@ class RetryPolicyTest(QuietTest):
             self.assertEqual(self.evs("import_retry")[-1]["dst"], expect, src)
             self.assertNotIn("last_resort", self.evs("import_retry")[-1])
         # Round-4 review: when no worker qualifies, the source takes the
-        # body back as a last resort with a coarse step: the checkpoint is
-        # its live state. Round 6: never drained or on a disabled host.
+        # body back as a last resort, drained or with a coarse step: the
+        # checkpoint is its live state. Round 6: never on a disabled host.
         for wid in ("w4", "w5"):
             c.workers[wid].drained = True
-        for src, last_resort in (("w1", False), ("w2", False), ("w3", True)):
+        for src, last_resort in (("w1", False), ("w2", True), ("w3", True)):
             c.owner[FLY_N] = src
             c.checkpoints[FLY_N] = (5000.0 + int(src[1:]), self.FLY)
             c.refused.clear()
@@ -3344,9 +3344,10 @@ class DefaultDeferralTest(QuietTest):
 class DrainedSourceTest(QuietTest):
     """Probe D (and test_old_drain.py): a body moved off a worker whose
     destination refuses it goes back to that worker with its state, even if
-    the worker's physics step is too coarse for it, rather than losing the
-    checkpoint. Round 6: host policy holds for the last resort, so a
-    drained source does not take it back."""
+    the worker is drained or its physics step is too coarse for it, rather
+    than losing the checkpoint. Decided in round 6 (design call 7): a drain
+    is a soft request and is waived for the last resort; a disabled host
+    never is (Round6Test)."""
 
     def handoff_refused(self, **source: object) -> tuple[co.Coordinator, FakeWriter, list[dict], str]:
         c = make("--handoff", "async", "--startup-grace-s", "0")
@@ -3373,10 +3374,38 @@ class DrainedSourceTest(QuietTest):
         self.assertEqual(c.checkpoints[FLY_N][1], live)
         self.assertEqual(adopts(w0)[-1]["wbt"], live)
 
-    def test_a_drained_source_is_no_last_resort(self) -> None:
+    def test_a_drained_source_takes_the_body_back(self) -> None:
         c, w0, seen, live = self.handoff_refused(drained=True)
-        self.assertEqual(adopts(w0), [])
-        self.assertEqual([e["refused_by"] for e in seen if e["ev"] == "checkpoint_dropped"], [["w1"]])
+        evs = [(e["ev"], e.get("dst"), e.get("last_resort")) for e in seen
+               if e["ev"] in ("import_retry", "checkpoint_dropped", "default_restore")]
+        self.assertEqual(evs, [("import_retry", "w0", "the handoff's source")])
+        self.assertEqual(c.checkpoints[FLY_N][1], live)
+        self.assertEqual(adopts(w0)[-1]["wbt"], live)
+        # It lands: the recovery is over, w1's refusal is still remembered.
+        c.on_adopted(c.workers["w0"], {"type": "adopted", "name": FLY_N, "mode": "import", "t_ms": 1100.0,
+                                       "tag": adopts(w0)[-1]["tag"]})
+        c.workers["w0"].last_ents = {FLY_N}
+        self.assertEqual(c.owner[FLY_N], "w0")
+        self.assertEqual(c.recovery_src, {})
+        self.assertEqual(c.refusers(FLY_N), {"w1"})
+        # The drain wants it off w0, but never straight back to the refuser.
+        before = len(seen)
+        now = time.monotonic()
+        for k in range(5):
+            c.balance_round(now + k)
+            c.start_next_handoff(now + k)
+        self.assertNotEqual(c.unit_targets.get(FLY_N, (None,))[0], "w1")
+        self.assertNotIn(FLY_N, c.migrating)
+        self.assertFalse([e for e in seen[before:] if e["ev"] == "migrate_start" and e["name"] == FLY_N])
+        # The refusal memory is what holds it: once it has passed, the drain
+        # tries w1 again (its Webots may import the body by then).
+        for r in c.refused.values():
+            r.at -= c.args.refusal_memory_s + 1
+        for k in range(5, 10):
+            c.balance_round(now + k)
+            if c.start_next_handoff(now + k) == FLY_N:
+                break
+        self.assertEqual(c.migrating[FLY_N]["dst"], "w1")
 
 
 class ShortMemoryLadderTest(QuietTest):

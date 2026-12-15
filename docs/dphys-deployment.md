@@ -662,11 +662,13 @@ coordinator goes down this list:
    that speak protocol 2 and have not refused it. The handoff's source is
    first choice when it qualifies.
 5. Else the handoff's source takes the body back as a last resort, even
-   with a physics step too coarse for it (`import_retry` with
+   drained or with a physics step too coarse for it (`import_retry` with
    `last_resort`): it ran the body until the handoff, and the checkpoint is
-   the body's live state. The planner moves it on once a worker qualifies.
-   Host policy still holds: a drained source, or one on a disabled host,
-   is no last resort, and the checkpoint goes on down the list. The source
+   the body's live state. The planner moves it on once a worker qualifies;
+   a drain is a soft request, and the refusal memory keeps the next move
+   off the worker that refused it. A source on a disabled host is never a
+   last resort (hard policy, such as Gail's host), and the checkpoint goes
+   on down the list. The source
    stays the last resort for the whole recovery, however many workers
    refuse before it, until the body is hosted again (by any path, its
    owner's report included, even when an adopt reply was lost).
@@ -694,8 +696,9 @@ coordinator goes down this list:
    among the same workers, less those that refused the default. It waits
    the same way (`recovery_deferred` with `source` `default`).
 8. Otherwise the body is unhosted (`body_unrecoverable` when workers refused
-   the default, else `unhosted`): host policy is never broken to place a
-   body, and it is never owned by a worker that cannot see it.
+   the default, else `unhosted`): a disabled host is never used to place a
+   body (a drain is waived only for the source's last resort, step 5), and
+   a body is never owned by a worker that cannot see it.
 - Every step is logged. Retries, defaults and every recovery (a dead
   worker's bodies, unhosted bodies) go to protocol 2 workers (below),
   protocol 1 only as in step 6, never to a worker that refused the body,
