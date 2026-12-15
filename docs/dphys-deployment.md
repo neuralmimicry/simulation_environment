@@ -89,7 +89,9 @@ In short:
     real time whatever it holds. In the 14 December soak that read as slow
     and drove both sm01 workers' corrections to the 0.5 floor, so they held
     nothing. Steps at or under `basic_ms × realtime_floor` (1.02) can now
-    raise the correction but never lower it.
+    raise the correction but never lower it. This applies to real-time
+    workers only: in fast mode a step has no real-time sleep in it, so a
+    short step is its own cost and is measured like any other.
   - A worker that holds nothing measures nothing. Its correction relaxes
     toward 1 with a half-life of `idle_relax_s` (1800 s), so an old penalty
     cannot keep a host empty for good.
@@ -535,7 +537,9 @@ as long as the world had already run: the world froze. Now:
   of the window base until its first report and, having not reported, out
   of placement. At that report it is offset again by whatever it fell
   behind while it started (stage `first report`), and joins the window.
-  Islands then reach it by ordinary handoffs, whose times line up.
+  Until that report its gate allows a single step, so it never steps
+  against a gate that the new offset makes stale. Islands then reach it by
+  ordinary handoffs, whose times line up.
 - Within `--align-ms` the offset stays 0 and the world waits for the
   worker, as before. The usual case is a fresh world start, where the
   workers' clocks start within seconds of each other.
@@ -568,11 +572,22 @@ coordinator paces the world:
 - Catch-up is bounded: when the window base falls more than
   `--pace-debt-ms` (default `--max-lag-ms`, 500 ms) behind the line, the
   line moves back to it. A 2 s stall makes up 0.5 s at full speed and
-  gives up 1.5 s; `pace_slide` events (`stage` `start` and `end`, with
-  `slid_ms`) log what was given up.
+  gives up 1.5 s. Slides are grouped into episodes: one `pace_slide` event
+  with `stage` `start`, and one with `stage` `end` (with `slid_ms`, the sim
+  time given up, and `s`, its length). An episode ends when the world is
+  back within half the bound, or after 1 s with no slide. A world that runs
+  below real time slides on almost every push; it now logs one episode, not
+  hundreds of events. `slides` in `/status` counts episodes.
+- The cap moves with the wall clock alone, so the coordinator refreshes it
+  on its 20 ms control-loop tick. A gate pushed on a worker's message keeps
+  the cap last sent. Before, every message re-sent every worker's cap, and
+  the gate traffic grew with the square of the worker count (81 gates per
+  worker per second at 6 paced workers in a simulation, 50 now, at any
+  count).
 - Workers name their Webots mode in their hello. `--pace auto` (the
-  default) paces the world whenever a live worker is not in real-time
-  mode; `--pace wall` always. A fast worker is never run without the cap,
+  default) paces the world whenever a live worker runs in fast mode (a
+  paused, stepping or unknown mode does not turn pacing on); `--pace wall`
+  always. `--pace-debt-ms` must be above 0. A fast worker is never run without the cap,
   and a worker in fast mode that no coordinator caps (none yet, the link
   lost without a lease, a gate released after a silence) holds itself to
   real time with the same bound (`NM_DPHYS_MAX_DEBT_MS`, 500).
@@ -615,20 +630,49 @@ checkpoints were set aside), and the coordinator starts from the config. On
 15 December a state from the previous world was restored after a redeploy:
 its checkpoints named PROTOs the new world no longer declared importable,
 and every import failed. The first start after this change archives the
-existing version 1 state, once, by design.
+existing version 1 state, once, by design. Only the bodies' part is set
+aside (owner map, checkpoints, poses, regions, corrections): the world
+clock (`world_t_ms`) and the workers' clock offsets (`clocks`) are restored
+from any readable state file, version 1 included. Without them, a worker
+that kept running across the restart with a clock ahead of the world got
+offset 0 and waited at its gate for the whole difference (an hour in the
+review's probe).
 
 **Failed imports and lost nodes.** An import Webots refuses creates
-nothing. The worker checks that the scene really grew (before, a refused
-import took the root's previous last node as the body, whose handle went
-invalid later and flooded the log with NaN poses), and answers `adopted`
-with an error:
-- the coordinator drops the checkpoint that failed (`import_failed`,
-  `checkpoint_dropped`: it would fail on every worker of this world) and
-  places the body again from the copy in that worker's own world file
-  (`adopt` with source `default`, event `default_restore`);
-- if a live worker reports holding the body, that copy keeps it instead
-  (`body_found`); if the default fails too, the body is unhosted
-  (`body_unrecoverable`), never owned by a worker that cannot see it;
+nothing. The worker checks that the scene really has a new node: the
+root's last child after the import must have a higher node id than the
+last child before it (Webots numbers nodes in creation order; a child count
+could be fooled by another supervisor removing a node at the same time).
+Before, a refused import took the root's previous last node as the body,
+whose handle went invalid later and flooded the log with NaN poses. The
+worker answers `adopted` with an error (`import_failed`), and the
+coordinator goes down this list:
+1. A live worker that reports holding the body keeps it (`body_found`).
+   The handoff's source does not count: it exported or parked the body, and
+   its last report may predate that.
+2. A swap whose fallback import was refused goes back to its source, which
+   still has the body parked (`swap_in` with tag `abort_restore`,
+   `migrate_abort` with `why` `fallback import refused`).
+3. While the coordinator stops (lease hold), the checkpoint is kept and the
+   body is left unhosted for the next coordinator (`recovery_deferred`).
+4. The checkpoint is retried on a live worker that has not refused it, the
+   handoff's source first (`import_retry`, with `refused_by`). Only once
+   every worker has refused it is it dropped (`checkpoint_dropped`, with
+   `refused_by`). A refusal from a worker already declared dead is handled
+   the same way, on the live workers.
+5. The body is placed again from the copy in a worker's own world file
+   (`adopt` with source `default`, event `default_restore`): the refusing
+   worker if it is live, else another.
+6. If the default fails too, the body is unhosted (`body_unrecoverable`),
+   never owned by a worker that cannot see it.
+- Every step is logged. Retries and defaults go to protocol 2 workers only
+  (below).
+- A checkpoint that is not finite (NaN or infinity outside quoted strings:
+  a body whose physics blew up) never replaces the last good one
+  (`checkpoint_nonfinite`, logged once until a good one comes). An import
+  handoff then sends the last good checkpoint. A swap state whose root pose
+  is not finite is not applied: the destination imports the last good
+  checkpoint instead (`state_nonfinite`).
 - a refused prebuild leaves no replica and is not retried with the same
   checkpoint, nor within 60 s (`prebuild_failed`);
 - a worker drops an owned body whose node handle has gone invalid and
@@ -646,6 +690,20 @@ with an error:
 - `soak_summary.py` fails a soak with any import refused for real
   (`no_failed_imports`; a refusal of an import cancelled meanwhile is
   `stale` and does not count) and lists the stale states archived.
+
+**Protocol and deploy order.** Refused-import replies (`adopted` and
+`prebuilt` with an error), `lost` reports and adopts from the world default
+are worker protocol 2. Workers name their protocol in their hello
+(`"proto": 2`, none before), and the coordinator announces its own in every
+lease. A coordinator older than this change answered an import error by
+resending the same refused checkpoint for ever, and took a refused
+`prebuilt` for a replica. A protocol 2 worker therefore sends import errors
+only to a coordinator that announced protocol 2: an older one gets no
+answer, its adopt times out and its prebuild slot expires after 60 s. This
+coordinator sends retries and world-default adopts only to protocol 2
+workers. Even so, **deploy the coordinator first, or together with the
+workers**, never workers first: mixed versions work, but the new recovery
+needs both sides.
 
 **Parked replicas.** A replica parked in its garage still runs physics: a
 props-only worker spent 43 % of its CPU on an awake NAO replica (15 December
