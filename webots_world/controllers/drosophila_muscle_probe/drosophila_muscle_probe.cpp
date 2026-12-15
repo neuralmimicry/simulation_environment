@@ -32,10 +32,20 @@
 //   unlit white shapes) so the eyes see nothing but the light stimulus.
 //   senses=1 in mode=cost runs the sense organs (all channels) every step as well; pd=1 in
 //   mode=cost holds the pose by PD torque (muscles silent) as drosophila_hold_neutral mode=pd.
-// controllerArgs: mode=probe|cost|contact|senses  set=csv|proboscis  warm_s=5  on_s=3  off_s=6
-//   level=1
+// controllerArgs: mode=probe|cost|contact|senses  set=csv|proboscis|labels  warm_s=5  on_s=3
+//   off_s=6  level=1
 //   set=proboscis  probe mode over the proboscis MN classes (labels MN:<class>:<L|R>, one
 //                  MN each) instead of the mn_joint_map.csv leg MNs
+//   set=labels     probe mode over a connectome network's own MN labels (M7, decoder
+//                  drosophila_mn_muscles_v1): labels_file=<channel labels JSON> (its
+//                  connectome_labels.output_nodes) and groups=<i+j+k>,<l>,... of output
+//                  indices; each group (a muscle's MN pool, say) is stimulated together.
+//                  Each MNPROBE_JSON line lists the group's labels, the joints its
+//                  muscles act on ("allowed"; the decoder's own map), the largest muscle
+//                  torque on those joints and on every other one, and the peak activation
+//                  of a wing or proboscis MN, so the analysis can check that nothing else
+//                  is driven or moves. In mode=cost, set=labels runs the whole network's
+//                  muscle layer (the decoder) instead of the 21 CSV MNs.
 //   only=<slot>  probe one MN (slot = CSV row; -1 = the silent slot)
 //   trace=1      print joint angles while warming and the stimulated leg while ON
 //   ramp=0.2     cost mode: common slow excitation ramp (ramp=0 level=0: silent body)
@@ -51,6 +61,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -59,6 +70,8 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 using namespace nm_webots::fly;
 
@@ -78,6 +91,46 @@ std::map<std::string, std::string> parse_args(int argc, char **argv) {
 double arg(const std::map<std::string, std::string> &args, const char *key, double fallback) {
   const auto it = args.find(key);
   return it == args.end() ? fallback : std::stod(it->second);
+}
+
+// "1+2+3,7,9+10" -> {{1,2,3},{7},{9,10}}
+std::vector<std::vector<int>> parse_groups(const std::string &text) {
+  std::vector<std::vector<int>> out;
+  std::stringstream groups(text);
+  std::string group;
+  while (std::getline(groups, group, ',')) {
+    std::vector<int> members;
+    std::stringstream items(group);
+    std::string item;
+    while (std::getline(items, item, '+'))
+      if (!item.empty())
+        members.push_back(std::stoi(item));
+    if (!members.empty())
+      out.push_back(members);
+  }
+  return out;
+}
+
+// The joints (kDofs indices) an MN's muscles act on, from the decoder's map: its leg
+// muscles' spans, its tarsal muscle, its proboscis class's joints and its wing's motors.
+std::set<int> allowed_dofs(const FlyMotorMap &map, const FlyBioBody &body, int o) {
+  const auto &spec = map.outputs[static_cast<std::size_t>(o)];
+  std::set<int> out;
+  for (int m : spec.muscles)
+    for (int d = 0; d < kMuscles[m].dof_count; ++d)
+      out.insert(dof_index(leg_dof(spec.leg, kMuscles[m].dofs[d].dof)));
+  if (spec.direct_dof >= 0)
+    out.insert(spec.direct_dof);
+  for (const auto &unit : body.proboscis().units())
+    if (unit.output == o)
+      for (const auto &term : unit.terms)
+        out.insert(term.dof);
+  if (spec.effector == Effector::wing) {
+    const std::string w = spec.side == "right" ? "rw_" : "lw_";
+    for (const char *j : {"stroke", "deviation", "pitch"})
+      out.insert(dof_index(w + j));
+  }
+  return out;
 }
 
 struct Anatomy {
@@ -591,6 +644,14 @@ int main(int argc, char **argv) {
           for (int n = 0; n < e.mns_per_side; ++n)
             for (const char *side : {"L", "R"})
               labels.push_back(std::string("MN:") + cls + ":" + side);
+  } else if (set == "labels") {
+    std::ifstream in(args.count("labels_file") ? args.at("labels_file") : "");
+    if (!in) {
+      std::cerr << "probe: set=labels needs a readable labels_file=" << std::endl;
+      return 1;
+    }
+    const auto doc = nlohmann::json::parse(in);
+    labels = doc.at("connectome_labels").at("output_nodes").get<std::vector<std::string>>();
   } else if (set == "proboscis") {
     for (const auto &e : kProboscisEffects)
       for (const char *side : {"L", "R"})
@@ -803,11 +864,34 @@ int main(int argc, char **argv) {
       std::cout << std::endl;
     }
   }
-  // only=<slot> probes one MN (debugging); trace=1 also prints its leg during the ON window
+  // only=<slot> probes one MN (debugging); trace=1 also prints its leg during the ON window.
+  // A slot is one MN, or one group of MNs stimulated together under set=labels.
+  std::vector<std::vector<int>> groups;
+  if (set == "labels") {
+    groups = parse_groups(args.count("groups") ? args.at("groups") : "");
+    for (const auto &members : groups)
+      for (int o : members)
+        if (o < 0 || o >= static_cast<int>(map.outputs.size())) {
+          std::cerr << "probe: output index " << o << " is outside the network" << std::endl;
+          return 1;
+        }
+  } else {
+    for (int o = 0; o < static_cast<int>(map.outputs.size()); ++o)
+      groups.push_back({o});
+  }
   const int only = static_cast<int>(arg(args, "only", -2.0));
-  for (int slot = -1; slot < static_cast<int>(map.outputs.size()); ++slot) {
+  for (int slot = -1; slot < static_cast<int>(groups.size()); ++slot) {
     if (only >= -1 && slot != only)
       continue;
+    const std::vector<int> members = slot >= 0 ? groups[static_cast<std::size_t>(slot)]
+                                               : std::vector<int>{};
+    const int first = members.empty() ? -1 : members.front();
+    // the joints the group's muscles act on, from the decoder's own map
+    std::set<int> allowed;
+    for (int o : members) {
+      const auto own = allowed_dofs(map, body, o);
+      allowed.insert(own.begin(), own.end());
+    }
     // baseline: last 0.5 s before stimulation
     std::vector<double> base(static_cast<std::size_t>(n_all), 0.0), peak(base), end(base),
         after(base);
@@ -826,15 +910,34 @@ int main(int argc, char **argv) {
       b /= std::max(1, nb);
     for (auto &[leg, a] : anatomy)
       shape0[leg] = leg_shape(self, a);
-    if (slot >= 0)
-      excitation[static_cast<std::size_t>(slot)] = level;
+    for (int o : members)
+      excitation[static_cast<std::size_t>(o)] = level;
+    // the first MN's own muscle activation at its peak in the ON window (wing steering
+    // muscles move no joint while the power muscles are silent)
+    double activation_peak = 0.0;
+    // the largest muscle torque the decoder puts on any other joint (must stay 0) and on
+    // the allowed ones
+    double torque_outside = 0.0, torque_inside = 0.0;
     s = 0.0;
     while (s < on_s && robot.step(timestep) != -1) {
       s += dt;
       body.step(excitation);
       read_all(q);
-      if (trace && slot >= 0 && map.outputs[static_cast<std::size_t>(slot)].leg != Leg::count) {
-        const std::string lp = kLegPrefix[static_cast<int>(map.outputs[static_cast<std::size_t>(slot)].leg)];
+      if (first >= 0) {
+        const auto &spec = map.outputs[static_cast<std::size_t>(first)];
+        const double a =
+            spec.effector == Effector::wing
+                ? body.wings().activation(spec.side == "right", spec.flight_class)
+                : body.proboscis().activation(static_cast<std::size_t>(first));
+        activation_peak = std::max(activation_peak, a);
+      }
+      for (int i = 0; i < kDofCount; ++i) {
+        const double tau = std::fabs(body.torque()[static_cast<std::size_t>(i)]);
+        double &peak_tau = allowed.count(i) ? torque_inside : torque_outside;
+        peak_tau = std::max(peak_tau, tau);
+      }
+      if (trace && first >= 0 && map.outputs[static_cast<std::size_t>(first)].leg != Leg::count) {
+        const std::string lp = kLegPrefix[static_cast<int>(map.outputs[static_cast<std::size_t>(first)].leg)];
         std::cout << "TRACE_ON " << s;
         for (const char *j : {"_thc_yaw", "_thc_pitch", "_thc_roll", "_ctr_pitch", "_ctr_roll", "_fti"}) {
           const int i = dof_index(lp + j);
@@ -860,10 +963,10 @@ int main(int argc, char **argv) {
       shape1[leg] = leg_shape(self, a);
     double peak_force = 0.0;
     for (std::size_t u = 0; u < body.legs().units(); ++u)
-      if (body.legs().unit(u).output == slot)
+      if (std::find(members.begin(), members.end(), body.legs().unit(u).output) != members.end())
         peak_force = std::max(peak_force, body.legs().unit(u).reading.force_uN);
-    if (slot >= 0)
-      excitation[static_cast<std::size_t>(slot)] = 0.0;
+    for (int o : members)
+      excitation[static_cast<std::size_t>(o)] = 0.0;
     s = 0.0;
     while (s < off_s && robot.step(timestep) != -1) {
       s += dt;
@@ -882,9 +985,9 @@ int main(int argc, char **argv) {
     js.precision(6);
     js << "MNPROBE_JSON {\"slot\":" << slot;
     if (slot >= 0) {
-      const auto &spec = map.outputs[static_cast<std::size_t>(slot)];
-      const std::string idx = set == "proboscis" ? labels[static_cast<std::size_t>(slot)]
-                                                 : std::string(kMnCsv[slot].idx);
+      const auto &spec = map.outputs[static_cast<std::size_t>(first)];
+      const std::string idx = set == "csv" ? std::string(kMnCsv[first].idx)
+                                           : labels[static_cast<std::size_t>(first)];
       js << ",\"idx\":\"" << idx << "\",\"cell_type\":\"" << spec.cell_type
          << "\",\"side\":\"" << spec.side << "\",\"effector\":" << static_cast<int>(spec.effector)
          << ",\"leg\":\"" << (spec.leg != Leg::count ? kLegPrefix[static_cast<int>(spec.leg)] : "")
@@ -903,6 +1006,25 @@ int main(int argc, char **argv) {
         const auto env = body.wings().envelope(right);
         js << ",\"wing_powered\":" << (env.powered ? "true" : "false")
            << ",\"activation\":" << body.wings().activation(right, spec.flight_class);
+      }
+      js << ",\"activation_peak\":" << activation_peak;
+      if (set == "labels") {
+        js << ",\"muscle_torque_max\":{\"allowed\":" << torque_inside
+           << ",\"elsewhere\":" << torque_outside << "}";
+        js << ",\"members\":[";
+        for (std::size_t k = 0; k < members.size(); ++k) {
+          const auto &m = map.outputs[static_cast<std::size_t>(members[k])];
+          js << (k ? "," : "") << "{\"label\":\"" << labels[static_cast<std::size_t>(members[k])]
+             << "\",\"effector\":" << static_cast<int>(m.effector) << ",\"inert\":\"" << m.inert
+             << "\",\"target\":\"" << m.peripheral_target << "\"}";
+        }
+        js << "],\"allowed\":[";
+        bool comma = false;
+        for (int i : allowed) {
+          js << (comma ? "," : "") << "\"" << kDofs[i].motor << "\"";
+          comma = true;
+        }
+        js << "]";
       }
     }
     js << ",\"joints\":{";

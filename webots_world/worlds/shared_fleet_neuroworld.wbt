@@ -4,8 +4,8 @@ EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/project
 EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/objects/backgrounds/protos/TexturedBackgroundLight.proto"
 EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/objects/floors/protos/RectangleArena.proto"
 EXTERNPROTO "../protos/CelegansRobot.proto"
-EXTERNPROTO "../protos/DrosophilaBancRobot.proto"
-EXTERNPROTO "../protos/DrosophilaFafbRobot.proto"
+EXTERNPROTO "../protos/DrosophilaMelanogaster.proto"
+EXTERNPROTO "../protos/DrosophilaMelanogasterMale.proto"
 EXTERNPROTO "../protos/HexapodRobot.proto"
 EXTERNPROTO "../protos/ZebrafishRobot.proto"
 EXTERNPROTO "../protos/NmHabitatOrchard.proto"
@@ -522,7 +522,24 @@ NaoPlus {
   cameraWidth 80
   cameraHeight 60
 }
-DrosophilaBancRobot { translation -5.100000 0 0.028 rotation 1 0 0 1.5708 name "AARNN_SLOT_06" controller "nm_api_robot_controller" }
-DrosophilaFafbRobot { translation -4.600000 -0.400000 0.028 rotation 1 0 0 1.5708 name "AARNN_SLOT_09" controller "nm_api_robot_controller" }
+# The two connectome flies in the orchard (M7): slot 06 is the female body
+# (DrosophilaMelanogaster, driven by the BANC network) and slot 09 the male
+# (DrosophilaMelanogasterMale, the male CNS network). Both stand on the orchard
+# substrate at their PROTOs' standing heights, between the fruit; the male
+# starts 0.64 m (80 mm real) from the female and faces her. The legacy
+# DrosophilaBancRobot and DrosophilaFafbRobot PROTOs stay in webots_world/protos
+# for a rollback.
+DrosophilaMelanogaster {
+  translation -5.1 0 0.0094389
+  rotation 0 0 1 0
+  name "AARNN_SLOT_06"
+  controller "nm_api_robot_controller"
+}
+DrosophilaMelanogasterMale {
+  translation -4.6 -0.4 0.0083082
+  rotation 0 0 1 2.46685
+  name "AARNN_SLOT_09"
+  controller "nm_api_robot_controller"
+}
 ZebrafishRobot { translation 5.100000 0 0.140 rotation 0 0 1 0 name "AARNN_SLOT_07" controller "nm_api_robot_controller" }
 CelegansRobot { translation 4.600000 -3.200000 0.032 rotation 0 0 1 0 name "AARNN_SLOT_08" controller "nm_api_robot_controller" }

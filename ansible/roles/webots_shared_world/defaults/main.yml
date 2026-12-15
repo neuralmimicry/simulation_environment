@@ -101,7 +101,9 @@ simulation_environment_webots_output_hold_ms: 1500
 # "nao_proto_labels_v1"/"nao_proto_joints_v1" with channel_labels (a file in
 # webots_world/configs) and an optional camera_interval_ms (0 = 64 ms).
 # inference_interval_ms (optional) overrides the fleet-wide sampling interval
-# for one robot.
+# for one robot. A DrosophilaMelanogaster body takes drosophila_senses_v1 /
+# drosophila_mn_muscles_v1 with channel_labels (its network's connectome
+# labels); fly_eyes (optional, default true) false keeps its eye cameras off.
 simulation_environment_webots_network_bindings:
   AARNN_NETWORK_CELEGANS_01: {}
   AARNN_NETWORK_CELEGANS_02: {}

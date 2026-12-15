@@ -4,7 +4,8 @@
 // Licensed under the MIT License. See LICENSE in the project root.
 #pragma once
 
-// Leg muscles of the DrosophilaMelanogaster body: one Hill-type muscle per leg MN.
+// Leg muscles of the DrosophilaMelanogaster body: one Hill-type motor-unit pool per leg MN
+// (its share of the muscle it innervates).
 //
 //   excitation u (MN drive, 0..1)
 //     -> activation a: first order, rise and decay constants by motor-unit class,
@@ -25,6 +26,19 @@
 // Legs other than the left front reuse the left-front muscle geometry, with angles taken
 // relative to each leg's neutral pose (the musculoskeletal model has no T2/T3 muscles; an
 // estimate recorded in the ExecPlan).
+//
+// Sex (D58): the male's legs are the female model Froude-scaled (D30): tendon lengths and
+// moment arms x the length ratio r, peak forces x r^3, so the normalised length and
+// velocity are the female's and every torque is x r^4; the clamps are the male motors'.
+//
+// Population code (D58): an M4 network has several MNs per muscle. Each MN's motor units
+// give its share of the muscle's peak force (FlyMotorMap: equal shares, FETi 9 : SETi 1),
+// each with its own activation, so the muscle's force is the sum over the MNs recruited and
+// reaches F0 only when every MN of the pool is fully active.
+//
+// Tarsal muscles (long tendon, tarsus depressor and levator) have no musculoskeletal unit:
+// each MN gives its share (1 / pool) of the muscle's full drive (direct_muscle_unit) on its
+// one DOF, times its activation; no length or velocity term.
 //
 // Activation constants (real fly, before the sqrt(S) stretch):
 //   fast and intermediate units: tau_act = 8.5 ms / ln 2 = 12.3 ms (half-maximal force
@@ -135,24 +149,41 @@ class FlyLegMuscles {
     MuscleReading reading;
   };
 
+  // A tarsal muscle MN: torque per_unit x activation on one DOF.
+  struct Direct {
+    int output = -1;
+    int dof = -1;
+    double per_unit = 0.0;  // model N m at full activation (signed)
+  };
+
   FlyLegMuscles() = default;
 
-  explicit FlyLegMuscles(const FlyMotorMap &map) { configure(map); }
+  explicit FlyLegMuscles(const FlyMotorMap &map, bool male = false) { configure(map, male); }
 
-  void configure(const FlyMotorMap &map) {
+  void configure(const FlyMotorMap &map, bool male = false) {
+    body_ = &motor_body(male);
     units_.clear();
+    direct_.clear();
     kinetics_.clear();
     for (std::size_t o = 0; o < map.outputs.size(); ++o) {
       const auto &spec = map.outputs[o];
       kinetics_.push_back(activation_kinetics(spec.kinetics));
       if (spec.effector != Effector::leg_muscle)
         continue;
-      for (int m : spec.muscles) {
+      if (spec.direct_dof >= 0) {
+        const double unit = direct_muscle_unit(spec.direct_dof, spec.direct_sign, male);
+        direct_.push_back({static_cast<int>(o), spec.direct_dof,
+                           (spec.direct_sign > 0.0 ? 1.0 : -1.0) * unit /
+                               std::max(1, spec.pool)});
+        continue;
+      }
+      for (std::size_t k = 0; k < spec.muscles.size(); ++k) {
+        const int m = spec.muscles[k];
         Unit unit;
         unit.output = static_cast<int>(o);
         unit.muscle = m;
         unit.leg = spec.leg;
-        unit.share = spec.force_share;
+        unit.share = k < spec.shares.size() ? spec.shares[k] : spec.force_share;
         const auto &geometry = kMuscles[m];
         for (int d = 0; d < geometry.dof_count && d < 3; ++d) {
           const std::string motor = leg_dof(spec.leg, geometry.dofs[d].dof);
@@ -174,6 +205,8 @@ class FlyLegMuscles {
 
   std::size_t units() const { return units_.size(); }
   const Unit &unit(std::size_t i) const { return units_.at(i); }
+  const std::vector<Direct> &direct() const { return direct_; }
+  bool male() const { return body_ == &kMotorBodies[1]; }
   double activation(std::size_t output) const {
     return output < activation_.size() ? activation_[output] : 0.0;
   }
@@ -208,16 +241,19 @@ class FlyLegMuscles {
       const double l0 = g.optimal_length_mm;
       unit.reading.length_norm = g.range[0] + (length - g.lengthrange_mm[0]) / l0;
       unit.reading.velocity_norm = rate / std::max(1e-12, l0 * g.vmax_L0_per_s);
-      unit.reading.force_uN = unit.share * g.peak_force_uN * a *
+      // Froude-similar sexes: L~ and V~ are the female model's; force x r^3, arm x r
+      unit.reading.force_uN = unit.share * g.peak_force_uN * body_->muscle_force_ratio * a *
                               force_length(unit.reading.length_norm, g.lmin, g.lmax) *
                               force_velocity(unit.reading.velocity_norm, g.fvmax);
       for (int d = 0; d < unit.dof_count; ++d)
-        torque[unit.dof[d]] += unit.mirror[d] * unit.reading.force_uN * arm[d] * 1e-9 *
-                               torque_scale();
+        torque[unit.dof[d]] += unit.mirror[d] * unit.reading.force_uN * arm[d] *
+                               body_->muscle_length_ratio * 1e-9 * torque_scale();
     }
+    for (const auto &d : direct_)
+      torque[d.dof] += d.per_unit * activation_[static_cast<std::size_t>(d.output)];
     bool any = false;
     for (int i = 0; i < kDofCount; ++i) {
-      const double limit = kDofs[i].max_torque_model;
+      const double limit = body_->dofs[i].max_torque_model;
       if (std::fabs(torque[i]) > limit) {
         torque[i] = std::clamp(torque[i], -limit, limit);
         any = true;
@@ -228,7 +264,9 @@ class FlyLegMuscles {
   }
 
  private:
+  const MotorBody *body_ = &kMotorBodies[0];
   std::vector<Unit> units_;
+  std::vector<Direct> direct_;
   std::vector<ActivationKinetics> kinetics_;
   std::vector<double> activation_;
   std::size_t clamped_ = 0;

@@ -73,6 +73,9 @@ struct Binding {
   // the network) and the camera sampling period (0 = 64 ms).
   std::string channel_labels;
   int camera_interval_ms = 0;
+  // DrosophilaMelanogaster bodies: false keeps the eye cameras off for this robot
+  // (as NM_FLY_EYES=0 does for every fly of the world); reversible per slot.
+  bool fly_eyes = true;
 };
 
 struct Frame {
@@ -735,7 +738,8 @@ Binding load_binding(const json &config, const std::string &robot_name) {
           entry.value("motor_decoder", std::string(kAutoContract)),
           entry.value("inference_interval_ms", 0),
           entry.value("channel_labels", std::string{}),
-          entry.value("camera_interval_ms", 0)};
+          entry.value("camera_interval_ms", 0),
+          entry.value("fly_eyes", true)};
 }
 
 bool label_contract(const Binding &binding) {
@@ -766,13 +770,13 @@ nm_webots::NaoLabelSet load_channel_labels(const Binding &binding) {
 // Raw per-joint mapping on a NAO would drive every joint to mid-range when the
 // network is silent, which folds the biped, so it is rejected outright. The
 // DrosophilaMelanogaster body takes its outputs only as identified motor neurons
-// (drosophila_mn_muscles_v1, fly_body.hpp). Its senses are either its sense organs,
-// one labelled afferent class per channel (drosophila_senses_v1, fly_senses.hpp, M3),
-// or, until a binding names that contract, the legacy device channels.
+// (drosophila_mn_muscles_v1, fly_body.hpp). Its senses are its sense organs, one
+// labelled afferent class per channel (drosophila_senses_v1, fly_senses.hpp, M3; the
+// default since M7), or, when a binding names "devices", the legacy device channels.
 void resolve_contracts(Binding &binding, bool nao_body, bool fly_bio = false) {
   if (fly_bio) {
     if (binding.sensory_encoder.empty() || binding.sensory_encoder == kAutoContract)
-      binding.sensory_encoder = kDeviceContract;
+      binding.sensory_encoder = nm_webots::fly::kFlySenseContract;
     if (binding.motor_decoder.empty() || binding.motor_decoder == kAutoContract)
       binding.motor_decoder = nm_webots::fly::kFlyBioMotorContract;
     if ((binding.sensory_encoder != kDeviceContract &&
@@ -928,6 +932,14 @@ int main() {
         throw std::runtime_error(std::string(nm_webots::fly::kFlyBioMotorContract) +
                                  " needs channel_labels (the network's output labels): " + path);
       const json labels_doc = json::parse(contents);
+      // a label file that names its motor contract must name this binding's
+      const json &meta = labels_doc.contains("connectome_labels")
+                             ? labels_doc["connectome_labels"] : labels_doc;
+      if (meta.is_object() && meta.contains("motor_contract") &&
+          meta["motor_contract"] != binding.motor_decoder)
+        throw std::runtime_error("channel labels " + path + " are for motor contract " +
+                                 meta["motor_contract"].dump() + ", the binding names " +
+                                 binding.motor_decoder);
       actuator_names = nm_webots::fly::parse_fly_output_labels(labels_doc);
       for (std::size_t i = 0; i < actuator_names.size(); ++i)
         actuator_indices.push_back(static_cast<int>(i));
@@ -943,6 +955,24 @@ int main() {
         fly_senses.configure(sensor_names, male);
         for (std::size_t i = 0; i < sensor_names.size(); ++i)
           sensor_indices.push_back(static_cast<int>(i));
+        // Every label is fed in label order, so the binding's patterns select nothing here:
+        // they check that the label file is the network the slot names (a label outside
+        // them means a different network or contract).
+        const auto outside = [](const std::vector<std::string> &labels, const std::regex &re) {
+          std::size_t n = 0;
+          std::string first;
+          for (const auto &label : labels)
+            if (!std::regex_match(label, re) && n++ == 0)
+              first = label;
+          return std::make_pair(n, first);
+        };
+        const auto [bad_s, first_s] = outside(sensor_names, binding.sensor_pattern);
+        const auto [bad_o, first_o] = outside(actuator_names, binding.actuator_pattern);
+        if (bad_s || bad_o)
+          throw std::runtime_error("channel labels " + path + " fall outside the binding's " +
+                                   "sensor_regex/actuator_regex: " + std::to_string(bad_s) +
+                                   " sensory (first " + first_s + "), " +
+                                   std::to_string(bad_o) + " outputs (first " + first_o + ")");
         std::cout << "[nm_api_robot] fly sense organs robot=" << robot_name
                   << " contract=" << nm_webots::fly::kFlySenseContract
                   << " body=" << (male ? "male" : "female")
@@ -965,10 +995,20 @@ int main() {
       fly_spikes.resize(map.outputs.size());
       std::cout << "[nm_api_robot] fly motor map robot=" << robot_name
                 << " contract=" << nm_webots::fly::kFlyBioMotorContract
+                << " body=" << (fly_bio->male() ? "male" : "female")
                 << " outputs=" << map.outputs.size() << " leg_mns=" << map.leg
                 << " wing_mns=" << map.wing << " proboscis_mns=" << map.proboscis
                 << " no_muscle=" << map.none << " leg_muscle_units=" << fly_bio->legs().units()
+                << " tarsal_mns=" << fly_bio->legs().direct().size()
                 << " wing_channels=" << fly_bio->wings().channels() << std::endl;
+      // MNs that stay inert, once per reason (unresolved side, untabled direction, ...)
+      for (const auto &[reason, outputs] : map.inert) {
+        std::cout << "[nm_api_robot] fly inert MNs robot=" << robot_name << " reason=" << reason
+                  << " count=" << outputs.size() << " labels=";
+        for (std::size_t k = 0; k < outputs.size() && k < 6; ++k)
+          std::cout << (k ? "," : "") << map.outputs[outputs[k]].label;
+        std::cout << (outputs.size() > 6 ? ",..." : "") << std::endl;
+      }
     } else if (nao && label_contract(binding)) {
       // The network's own labelled channels, every one in label order.
       channel_labels = load_channel_labels(binding);
@@ -1012,12 +1052,15 @@ int main() {
                                                       : config.value("inference_interval_ms", 1000))
                 << "\n";
       if (fly_bio && binding.sensory_encoder == nm_webots::fly::kFlySenseContract) {
-        fly_senses_io = std::make_unique<nm_webots::fly::FlySensesIo>(
-            robot, timestep, nm_webots::fly::senses_io_config_from_env());
+        auto sense_config = nm_webots::fly::senses_io_config_from_env();
+        sense_config.eyes = sense_config.eyes && binding.fly_eyes;  // either switch turns off
+        fly_senses_io = std::make_unique<nm_webots::fly::FlySensesIo>(robot, timestep,
+                                                                      sense_config);
         std::cout << "[nm_api_robot] fly sense io robot=" << robot_name
                   << " surfaces=" << fly_senses_io->surfaces()
                   << " odour_sources=" << fly_senses_io->odour_sources()
                   << " eyes=" << (fly_senses_io->eyes_on() ? "on" : "off")
+                  << (binding.fly_eyes ? "" : " (binding fly_eyes=false)")
                   << " missing=" << nm_webots::NaoLabelIo::join(fly_senses_io->missing())
                   << std::endl;
       }

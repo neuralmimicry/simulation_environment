@@ -12,7 +12,11 @@ Inputs (all copied from aarnn_rust and checked by check_aarnn_webots_parity.py):
   webots_world/protos/DrosophilaMelanogaster.proto, DrosophilaMelanogasterMale.proto
       each sex's abdomen collider (the terminalia zone of the sense organs)
   webots_world/controllers/nm_api_robot_controller/fly_data/mn_joint_map.csv
-      the BANC v888 identity of the motor neurons among the network outputs
+      the BANC v888 identity of the motor neurons among the M2 network outputs
+  webots_world/controllers/nm_api_robot_controller/fly_data/mn_outputs_banc.csv,
+  mn_outputs_malecns.csv
+      every motor neuron output of the M4 networks (BANC v888 female, male CNS v1.0):
+      label, side, effector, peripheral target, DOFs, musculoskeletal units and class
   webots_world/controllers/nm_api_robot_controller/fly_data/sensory_channels.csv
       the sensory channel table of the drosophila_senses_v1 contract (milestone M3)
 
@@ -35,6 +39,12 @@ SPEC_MALE = ROOT / "webots_world/protos/meshes/drosophila_melanogaster/body_spec
 PROTOS = (ROOT / "webots_world/protos/DrosophilaMelanogaster.proto",
           ROOT / "webots_world/protos/DrosophilaMelanogasterMale.proto")
 CSV = ROOT / "webots_world/controllers/nm_api_robot_controller/fly_data/mn_joint_map.csv"
+MN_OUTPUTS = (("banc", ROOT / "webots_world/controllers/nm_api_robot_controller/fly_data/"
+               "mn_outputs_banc.csv"),
+              ("malecns", ROOT / "webots_world/controllers/nm_api_robot_controller/fly_data/"
+               "mn_outputs_malecns.csv"))
+MN_OUTPUT_FIELDS = ("label", "cell_type", "side", "effector", "peripheral_target", "dofs",
+                    "model_units", "class", "action", "confidence")
 OUT = ROOT / "webots_world/controllers/nm_api_robot_controller/fly_body_tables.hpp"
 SENSE_CSV = ROOT / "webots_world/controllers/nm_api_robot_controller/fly_data/sensory_channels.csv"
 SENSE_OUT = ROOT / "webots_world/controllers/nm_api_robot_controller/fly_sense_tables.hpp"
@@ -87,8 +97,113 @@ def abdomen_capsule(proto: Path):
     return c, u, half
 
 
+def dof_passive(spec: dict) -> list:
+    return [d for d in spec["dofs"] if d.get("motor")]
+
+
+def motor_body_lines(spec: dict, spec_male: dict) -> list:
+    """Per-sex constants of the muscle layer (D30, D58). The male spec carries no muscle
+    table of its own: it names the female model as its reference and the length ratio, and
+    the male is Froude-similar to it (lengths and moment arms x ratio, forces x ratio^3)."""
+    ref = spec_male["muscles"]
+    if ref.get("female") != spec["muscles"]:
+        raise SystemExit("body_spec_male.json: the muscle reference is not body_spec.json's")
+    ratio = float(ref["length_ratio_to_reference"])
+    if [d["motor"] for d in dof_passive(spec)] != [d["motor"] for d in dof_passive(spec_male)]:
+        raise SystemExit("body_spec_male.json: DOFs differ from body_spec.json")
+    if [d["motor"] for d in spec["proboscis"]["dofs"]] != \
+            [d["motor"] for d in spec_male["proboscis"]["dofs"]]:
+        raise SystemExit("body_spec_male.json: proboscis DOFs differ from body_spec.json")
+    lines = [
+        "// Passive joint elements (model units: N m/rad, N m s/rad) and the motor rating (N m),",
+        "// kDofs order, per sex (body_spec.json, body_spec_male.json).",
+        "struct DofPassive {",
+        "  double stiffness_model;",
+        "  double damping_model;",
+        "  double max_torque_model;",
+        "};",
+    ]
+    for name, sp in (("kDofPassiveFemale", spec), ("kDofPassiveMale", spec_male)):
+        dofs = dof_passive(sp)
+        lines.append(f"inline const DofPassive {name}[{len(dofs)}] = {{")
+        for d in dofs:
+            lines.append(f"    {{{num(d['stiffness_model'])}, {num(d['damping_model'])}, "
+                         f"{num(d['max_torque_model'])}}},")
+        lines += ["};"]
+    for name, sp in (("kProboscisUnitFemale", spec), ("kProboscisUnitMale", spec_male)):
+        lines.append(f"inline const double {name}[kProboscisDofCount] = "
+                     f"{arr(d['muscle_torque_unit_model'] for d in sp['proboscis']['dofs'])};")
+    lines.append("inline const double kWingStripRealMmMale[kWingStrips][2] = {")
+    if len(spec_male["wing"]["strips_real_mm"]) != len(spec["wing"]["strips_real_mm"]):
+        raise SystemExit("body_spec_male.json: wing strip count differs from body_spec.json")
+    for r, c in spec_male["wing"]["strips_real_mm"]:
+        lines.append(f"    {{{num(r)}, {num(c)}}},")
+    lines += [
+        "};",
+        "",
+        "// Per-sex constants of the muscle layer (0 female, 1 male). The male's musculoskeletal",
+        "// legs are the female model Froude-scaled at muscle_length_ratio (D30): tendon lengths",
+        "// and moment arms x ratio, peak forces x ratio^3 (muscle_force_ratio).",
+        "struct MotorBody {",
+        "  const char *sex;",
+        "  double mass_real_g;",
+        "  double com_real_mm[3];",
+        "  double length_ratio;         // body length / the female's",
+        "  double muscle_length_ratio;  // musculoskeletal lengths and moment arms / the female's",
+        "  double muscle_force_ratio;   // muscle peak forces / the female's",
+        "  const DofPassive *dofs;      // kDofs order",
+        "  const double *proboscis_unit_model;  // kProboscisDofs order",
+        "  double wing_length_real_mm;",
+        "  double wing_area_real_mm2;",
+        "  double wing_hinge_left_real_mm[3];",
+        "  double wing_hinge_right_real_mm[3];",
+        "  const double (*wing_strips_real_mm)[2];",
+        "};",
+        "inline const MotorBody kMotorBodies[2] = {",
+    ]
+    for sp, dofs, prob, strips, lr, fr in (
+            (spec, "kDofPassiveFemale", "kProboscisUnitFemale", "kWingStripRealMm", 1.0, 1.0),
+            (spec_male, "kDofPassiveMale", "kProboscisUnitMale", "kWingStripRealMmMale", ratio,
+             ratio ** 3)):
+        w = sp["wing"]
+        lines.append(
+            f"    {{{q(sp['sex'])}, {num(sp['total_mass_real_g'])}, {arr(sp['com_real_mm'])}, "
+            f"{num(sp.get('length_ratio_to_female', 1.0))}, {num(lr)}, {num(fr)}, {dofs}, {prob}, "
+            f"{num(w['length_real_mm'])}, {num(w['area_real_mm2'])}, "
+            f"{arr(w['hinge_left_real_mm'])}, {arr(w['hinge_right_real_mm'])}, {strips}}},")
+    lines += ["};", ""]
+    return lines
+
+
+def mn_output_lines() -> tuple:
+    """The M4 networks' motor neuron outputs, both datasets, in table order."""
+    lines = [
+        "// Motor neuron outputs of the M4 networks (fly_data/mn_outputs_*.csv, verbatim fields):",
+        "// labels MN:<type>[:<class>]:<L|R|U>:<id>, unique across both datasets.",
+        "struct MnOutputRow {",
+        "  const char *dataset;",
+    ]
+    lines += [f"  const char *{'cls' if f == 'class' else f};" for f in MN_OUTPUT_FIELDS]
+    body, seen, counts = [], set(), {}
+    for dataset, path in MN_OUTPUTS:
+        rows = list(csv.DictReader(path.open(newline="")))
+        counts[dataset] = len(rows)
+        for i, row in enumerate(rows):
+            if int(row["output_index"]) != i:
+                raise SystemExit(f"{path.name}: output_index {row['output_index']} at row {i}")
+            if row["label"] in seen:
+                raise SystemExit(f"{path.name}: label {row['label']} repeats")
+            seen.add(row["label"])
+            body.append("    {" + ", ".join([q(dataset)] + [q(row[f]) for f in MN_OUTPUT_FIELDS])
+                        + "},")
+    lines += ["};", f"inline constexpr int kMnOutputRows = {len(body)};",
+              "inline const MnOutputRow kMnOutputs[kMnOutputRows] = {"] + body + ["};", ""]
+    return lines, counts
+
+
 def main() -> None:
     spec = json.loads(SPEC.read_text())
+    spec_male = json.loads(SPEC_MALE.read_text())
     rows = list(csv.DictReader(CSV.open(newline="")))
     lines = [
         "// SPDX-FileCopyrightText: masterkiga",
@@ -96,9 +211,10 @@ def main() -> None:
         "//",
         "// Licensed under the MIT License. See LICENSE in the project root.",
         "//",
-        "// GENERATED by scripts/gen_fly_body_tables.py from body_spec.json (tools/drosophila-body,",
-        "// musculoskeletal front leg of Ozdil et al. 2026 in flygym, Apache-2.0) and",
-        "// fly_data/mn_joint_map.csv (BANC v888, Bates et al. 2026, CC BY 4.0). Do not edit.",
+        "// GENERATED by scripts/gen_fly_body_tables.py from body_spec.json and body_spec_male.json",
+        "// (tools/drosophila-body, musculoskeletal front leg of Ozdil et al. 2026 in flygym,",
+        "// Apache-2.0), fly_data/mn_joint_map.csv and fly_data/mn_outputs_*.csv (BANC v888, Bates",
+        "// et al. 2026, and the male CNS v1.0, CC BY 4.0). Do not edit.",
         "#pragma once",
         "",
         "namespace nm_webots::fly {",
@@ -223,6 +339,9 @@ def main() -> None:
         "",
     ]
 
+    lines += motor_body_lines(spec, spec_male)
+    mn_lines, mn_counts = mn_output_lines()
+    lines += mn_lines
     lines += [
         "// mn_joint_map.csv rows, verbatim (identity and documented action).",
         "struct MnCsvRow {",
@@ -236,7 +355,8 @@ def main() -> None:
     OUT.write_text("\n".join(lines))
     print(f"wrote {OUT.relative_to(ROOT)}: {len(dofs)} DOFs, {len(muscles)} muscles, "
           f"{len(strips)} wing strips, {len(prob['dofs'])} proboscis DOFs, "
-          f"{len(touch)} touch sensors, {len(rows)} MN rows")
+          f"{len(touch)} touch sensors, {len(rows)} MN rows, "
+          f"MN outputs {', '.join(f'{k} {v}' for k, v in mn_counts.items())}")
 
 
 def write_sense_tables(spec: dict, spec_male: dict) -> None:
@@ -260,6 +380,8 @@ def write_sense_tables(spec: dict, spec_male: dict) -> None:
         "// Apache-2.0). Do not edit.",
         "#pragma once",
         "",
+        "#include \"fly_body_tables.hpp\"  // DofPassive, kDofPassiveFemale, kDofPassiveMale",
+        "",
         "namespace nm_webots::fly {",
         "",
         "// Sensory channel groups, one per sensory_channels.csv row. label_pattern expands",
@@ -275,22 +397,9 @@ def write_sense_tables(spec: dict, spec_male: dict) -> None:
         lines.append("    {" + ", ".join(q(v) if f != "n_channels" else str(int(r[f]))
                                           for f, v in zip(SENSE_FIELDS, vals)) + "},")
     lines += ["};", ""]
-    lines += [
-        "// Passive joint elements (model units: N m/rad, N m s/rad) and the joint's torque scale",
-        "// (N m), kDofs order, per sex: the strain of the campaniform sensilla is the joint moment",
-        "// these and the muscles leave unbalanced, as a fraction of the torque scale.",
-        "struct DofPassive {",
-        "  double stiffness_model;",
-        "  double damping_model;",
-        "  double max_torque_model;",
-        "};",
-    ]
-    for name, dofs in (("kDofPassiveFemale", passive), ("kDofPassiveMale", passive_male)):
-        lines.append(f"inline const DofPassive {name}[{len(dofs)}] = {{")
-        for d in dofs:
-            lines.append(f"    {{{num(d['stiffness_model'])}, {num(d['damping_model'])}, "
-                         f"{num(d['max_torque_model'])}}},")
-        lines += ["};"]
+    # The strain of the campaniform sensilla is the joint moment the passive joint elements
+    # (kDofPassiveFemale/Male in fly_body_tables.hpp) and the muscles leave unbalanced, as a
+    # fraction of the joint's torque scale.
     bodies = []
     for sp, proto, dofs_name in ((spec, PROTOS[0], "kDofPassiveFemale"),
                                  (spec_male, PROTOS[1], "kDofPassiveMale")):

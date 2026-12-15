@@ -7,17 +7,29 @@
 // Motor contract drosophila_mn_muscles_v1 of the DrosophilaMelanogaster body (milestone M2
 // of aarnn_rust docs/execplans/biomimetic-drosophila.md).
 //
-// Every network output is identified by its connectome root id (the 18-digit BANC id in
-// its label, e.g. dros_o_005_720575941493231536), never by output index or a hash. A motor
-// neuron (MN) found in fly_data/mn_joint_map.csv drives the muscle that MN innervates in
-// the fly:
+// Every network output is identified by its label, never by output index or a hash. The M4
+// networks label each motor neuron (MN) MN:<type>[:<class>]:<L|R|U>:<id> (BANC v888 root
+// ids for the female, short male CNS v1.0 ids for the male), and fly_data/mn_outputs_*.csv
+// (compiled into kMnOutputs; one table for both sexes, labels are unique across them) give
+// each MN's side, muscle, DOFs and musculoskeletal units (M7, D58). The M2 network's labels
+// (dros_o_005_720575941493231536) are matched by root id against fly_data/mn_joint_map.csv.
+// A resolved MN drives the muscle it innervates in the fly:
 //   - leg MNs: a Hill-type muscle of the musculoskeletal front-leg model (Ozdil et al.
 //     2026; fly_body_tables.hpp) on that MN's own leg, with the moment arms in the leg's
 //     own joint coordinates (fly_muscles.hpp);
 //   - wing MNs: the stroke envelope of that side's wing (fly_wings.hpp);
 //   - proboscis MNs: the proboscis joints (fly_proboscis.hpp, M1c).
 // Descending neurons (DNs) and every other output drive no muscle: in the fly they act
-// through the ventral nerve cord, which the network gains in M4.
+// through the ventral nerve cord, which the network gains in M4. An MN of unresolved side
+// (U), and one whose muscle has no joint action table yet (neck, abdomen, femur reductor,
+// unknown leg muscles), stays inert; FlyMotorMap lists them by reason so the controller
+// logs them once.
+//
+// Population coding (D58): all MNs of one muscle on one leg share that muscle's peak force,
+// equally except the fast/slow tibia extensor pair (FETi 9 : SETi 1, Azevedo et al. 2020),
+// so the force rises with the number of MNs recruited and their rates and never exceeds
+// the muscle's own peak force (fly_muscles.hpp). Proboscis classes divide one side's drive
+// by the MNs of that class on that side in the network.
 //
 // Side mirroring is part of the table: an MN's action is the left-front musculoskeletal
 // muscle moved to the MN's leg, and each DOF carries a mirror sign derived from the body's
@@ -270,6 +282,13 @@ inline bool bio_body_selected(const std::string &mode, bool signature_motors,
          proto_type == std::string(kFlyBioProtoName) + "Male";
 }
 
+// The male PROTO's type name is the female's plus "Male".
+inline bool fly_body_is_male(const std::string &proto_type) {
+  return proto_type.size() >= 4 && proto_type.compare(proto_type.size() - 4, 4, "Male") == 0;
+}
+// Per-sex constants of the muscle layer (fly_body_tables.hpp, from body_spec*.json).
+inline const MotorBody &motor_body(bool male) { return kMotorBodies[male ? 1 : 0]; }
+
 // NM_FLY_AERO: "0", "off" or "false" turns the aerodynamic force off (tethered limb probes).
 inline bool aero_switch_on(const std::string &value) {
   return !(value == "0" || value == "off" || value == "false");
@@ -308,15 +327,144 @@ struct MnSpec {
   std::vector<int> muscles;  // kMuscles indices
   MnKinetics kinetics = MnKinetics::intermediate;
   double force_share = 0.0;  // share of the muscle's peak force this MN's motor units give
+  std::vector<double> shares;  // per entry of `muscles` (M4 networks: from the MN pool)
+  // A leg muscle without a musculoskeletal unit (tarsal muscles): its DOF and direction.
+  int direct_dof = -1;
+  double direct_sign = 0.0;
   std::string action;
   // Wing and proboscis MNs.
   int flight_class = -1;
   int proboscis_class = -1;
+  // MNs sharing this MN's muscle on its leg, or its proboscis class on its side (0: unknown).
+  int pool = 0;
+  // Why an MN drives nothing (empty for a resolved MN and for non-MN outputs).
+  std::string inert;
   // Provenance.
-  int csv_row = -1;
+  int csv_row = -1;    // mn_joint_map.csv row (M2 network)
+  int table_row = -1;  // kMnOutputs row (M4 networks)
+  std::string dataset;
+  std::string peripheral_target;
   std::string confidence;
   std::string flags;
 };
+
+// ---------------------------------------------------------------------------------------
+// M4 MN labels: MN:<type>[:<class>]:<L|R|U>:<id> (schema aarnn-fly-bio-labels-v1).
+struct MnLabel {
+  bool ok = false;
+  std::string type;
+  std::string cls;   // flight or proboscis class token, when the label carries one
+  std::string side;  // left, right or unresolved
+  std::string id;    // connectome id (18-digit BANC root id or short male CNS id)
+};
+
+inline MnLabel parse_mn_label(const std::string &label) {
+  MnLabel out;
+  if (label.rfind("MN:", 0) != 0)
+    return out;
+  std::vector<std::string> f;
+  std::size_t start = 3;
+  for (;;) {
+    const std::size_t colon = label.find(':', start);
+    f.push_back(label.substr(start, colon == std::string::npos ? std::string::npos
+                                                                : colon - start));
+    if (colon == std::string::npos)
+      break;
+    start = colon + 1;
+  }
+  if (f.size() != 3 && f.size() != 4)
+    return out;
+  const std::string &side = f[f.size() - 2];
+  const std::string &id = f.back();
+  if (f[0].empty() || (f.size() == 4 && f[1].empty()) || id.empty() ||
+      !std::all_of(id.begin(), id.end(), [](char c) { return c >= '0' && c <= '9'; }))
+    return out;
+  if (side == "L")
+    out.side = "left";
+  else if (side == "R")
+    out.side = "right";
+  else if (side == "U")
+    out.side = "unresolved";
+  else
+    return out;
+  out.type = f[0];
+  out.cls = f.size() == 4 ? f[1] : "";
+  out.id = id;
+  out.ok = true;
+  return out;
+}
+
+// The kMnOutputs row with exactly this label, or -1.
+inline int mn_output_row(const std::string &label) {
+  static const std::map<std::string, int> index = [] {
+    std::map<std::string, int> m;
+    for (int i = 0; i < kMnOutputRows; ++i)
+      m.emplace(kMnOutputs[i].label, i);
+    return m;
+  }();
+  const auto it = index.find(label);
+  return it == index.end() ? -1 : it->second;
+}
+
+inline std::vector<std::string> words(const char *text) {
+  std::vector<std::string> out;
+  std::string w;
+  for (const char *p = text;; ++p) {
+    if (*p == ' ' || *p == '\0') {
+      if (!w.empty())
+        out.push_back(w);
+      w.clear();
+      if (*p == '\0')
+        break;
+    } else {
+      w.push_back(*p);
+    }
+  }
+  return out;
+}
+
+// The leg of a body motor name (lf_fti -> Leg::lf), or Leg::count.
+inline Leg leg_of_motor(const std::string &motor) {
+  for (int l = 0; l < 6; ++l)
+    if (motor.rfind(std::string(kLegPrefix[l]) + "_", 0) == 0)
+      return static_cast<Leg>(l);
+  return Leg::count;
+}
+
+// Leg muscles without a musculoskeletal unit (mn_outputs model_units empty): the whole
+// muscle's action on its one DOF, in the left-front convention (+1/-1; 0 = not tabled, the
+// MN stays inert). TiTa + is flexion (claw and tarsus down, D56).
+struct LegDirectMuscle {
+  const char *peripheral_target;
+  double sign;
+  const char *action;
+  const char *source;
+};
+
+inline constexpr std::array<LegDirectMuscle, 4> kLegDirectMuscles{{
+    {"long_tendon_muscle", 1.0, "TiTa flexion (claw flexion, tarsal depression)",
+     "Soler et al. 2004 Development 131:6041; Azevedo et al. 2024 (ltm MNs)"},
+    {"tarsus_depressor_muscle", 1.0, "TiTa flexion (tarsal depression)",
+     "Soler et al. 2004; Azevedo et al. 2024"},
+    {"tarsus_levator_muscle", -1.0, "TiTa extension (tarsal levation)",
+     "Soler et al. 2004; Azevedo et al. 2024"},
+    {"femur_reductor_muscle", 0.0, "femur reduction (CTr roll): direction not tabled",
+     "Snodgrass 1935: reduction = posterior deflection of the femur; sign on this body "
+     "unmeasured (D58 follow-up)"},
+}};
+
+// One side's full drive of a leg muscle without a musculoskeletal unit (model N m): the
+// D27 rule of the proboscis, where a bilateral pair (2 x kProboscisSideDrive) holds the far
+// end of the range against the joint spring; a leg muscle has no partner, so the whole
+// muscle gets the pair's drive. Positive; the caller applies the direction.
+inline double direct_muscle_unit(int dof, double sign, bool male) {
+  if (dof < 0 || dof >= kDofCount || sign == 0.0)
+    return 0.0;
+  const DofSpec &d = kDofs[dof];
+  const double excursion = sign > 0.0 ? d.max_rad - d.neutral_rad : d.neutral_rad - d.min_rad;
+  return 2.0 * kProboscisSideDrive * motor_body(male).dofs[dof].stiffness_model *
+         std::max(0.0, excursion);
+}
 
 inline std::string root_id_of(const std::string &label) {
   std::string best;
@@ -382,6 +530,22 @@ inline int proboscis_class_of(const std::string &cell_type) {
   return -1;
 }
 
+// A class named in mn_outputs_*.csv (its "class" column): the class name itself (MNx, DLM)
+// or one of its aliases.
+inline int flight_class_named(const std::string &cls) {
+  for (std::size_t i = 0; i < kFlightMuscles.size(); ++i)
+    if (cls == kFlightMuscles[i].name)
+      return static_cast<int>(i);
+  return cls.empty() ? -1 : flight_class_of(cls);
+}
+
+inline int proboscis_class_named(const std::string &cls) {
+  for (std::size_t i = 0; i < kProboscisMuscles.size(); ++i)
+    if (cls == kProboscisMuscles[i].name)
+      return static_cast<int>(i);
+  return cls.empty() ? -1 : proboscis_class_of(cls);
+}
+
 // Resolve one mn_joint_map.csv row (the table's own fields, never its output index).
 inline MnSpec resolve_csv_row(int row) {
   const MnCsvRow &r = kMnCsv[row];
@@ -442,10 +606,112 @@ inline MnSpec resolve_csv_row(int row) {
   return spec;
 }
 
-// Resolve a network output label. MNs are matched by root id against mn_joint_map.csv;
-// labels that carry a flight or proboscis MN type (M4 imports) select that class; anything
-// else (DNs, interneurons) drives no muscle.
+// Resolve one kMnOutputs row (an M4 network's MN) from the table's own fields.
+inline MnSpec resolve_mn_output(int row) {
+  const MnOutputRow &r = kMnOutputs[row];
+  MnSpec spec;
+  spec.label = r.label;
+  spec.root_id = parse_mn_label(r.label).id;
+  spec.cell_type = r.cell_type;
+  spec.side = r.side;
+  spec.table_row = row;
+  spec.dataset = r.dataset;
+  spec.peripheral_target = r.peripheral_target;
+  spec.confidence = r.confidence;
+  spec.action = r.action;
+  const std::string effector = r.effector;
+  const std::string target = r.peripheral_target;
+  if (spec.side != "left" && spec.side != "right") {
+    spec.inert = "unresolved_side";
+    return spec;
+  }
+  if (effector == "leg_muscle") {
+    const auto dofs = words(r.dofs);
+    if (dofs.empty()) {
+      spec.inert = "leg_muscle_unidentified";
+      return spec;
+    }
+    spec.leg = leg_of_motor(dofs[0]);
+    if (spec.leg == Leg::count || leg_is_right(spec.leg) != (spec.side == "right")) {
+      spec.inert = "leg_side_mismatch";
+      spec.leg = Leg::count;
+      return spec;
+    }
+    for (const auto &unit : words(r.model_units)) {
+      const int m = muscle_index(unit.c_str());
+      if (m < 0) {
+        spec.inert = "unknown_model_unit";
+        spec.muscles.clear();
+        return spec;
+      }
+      spec.muscles.push_back(m);
+    }
+    // FETi/SETi: the fast and slow motor units of the tibia extensor (fly_muscles.hpp)
+    if (contains(spec.cell_type, "FETi"))
+      spec.kinetics = MnKinetics::fast;
+    else if (contains(spec.cell_type, "SETi"))
+      spec.kinetics = MnKinetics::slow;
+    if (!spec.muscles.empty()) {
+      spec.effector = Effector::leg_muscle;
+      return spec;
+    }
+    for (const auto &d : kLegDirectMuscles) {
+      if (target != d.peripheral_target)
+        continue;
+      const int dof = dofs.size() == 1 ? dof_index(dofs[0]) : -1;
+      if (d.sign == 0.0 || dof < 0)
+        break;
+      spec.direct_dof = dof;
+      spec.direct_sign = d.sign * mirror_sign(dofs[0]);
+      spec.action = d.action;
+      spec.effector = Effector::leg_muscle;
+      return spec;
+    }
+    spec.inert = "leg_direction_untabled";
+    return spec;
+  }
+  if (effector == "wing") {
+    spec.flight_class = flight_class_named(r.cls);
+    if (spec.flight_class < 0) {
+      spec.inert = "wing_class_unknown";
+      return spec;
+    }
+    spec.effector = Effector::wing;
+    spec.action = kFlightMuscles[spec.flight_class].name;
+    return spec;
+  }
+  if (effector == "proboscis") {
+    spec.proboscis_class = proboscis_class_named(r.cls);
+    if (spec.proboscis_class < 0) {
+      spec.inert = "proboscis_class_unknown";
+      return spec;
+    }
+    const auto &cls = kProboscisMuscles[spec.proboscis_class];
+    spec.effector = Effector::proboscis;
+    spec.action = cls.action;
+    if (std::strncmp(cls.conflict, "CONFLICT", 8) == 0)
+      spec.flags += "PROBOSCIS_SOURCE_CONFLICT;";
+    // the class (the cell type) is followed when the annotated muscle names another one
+    std::string m = r.cls;
+    std::transform(m.begin(), m.end(), m.begin(), ::tolower);
+    if (m.size() > 2 && m != "mnx" && !target.empty() &&
+        target.find("_m" + m.substr(2)) == std::string::npos)
+      spec.flags += "TARGET_CLASS_CONFLICT;";
+    return spec;
+  }
+  // neck and abdomen MNs: no joint action per muscle is tabled yet
+  spec.inert = effector + "_direction_untabled";
+  return spec;
+}
+
+// Resolve a network output label. M4 MN labels are looked up in kMnOutputs; M2 labels are
+// matched by root id against mn_joint_map.csv; labels that carry a flight or proboscis MN
+// type (probes) select that class; anything else (DNs, interneurons) drives no muscle, and
+// an MN label found nowhere is inert ("unmapped").
 inline MnSpec resolve_label(const std::string &label) {
+  const int table_row = mn_output_row(label);
+  if (table_row >= 0)
+    return resolve_mn_output(table_row);
   const std::string root = root_id_of(label);
   if (!root.empty())
     for (int row = 0; row < kMnCsvRows; ++row)
@@ -495,6 +761,8 @@ inline MnSpec resolve_label(const std::string &label) {
       return spec;
     }
   }
+  if (parse_mn_label(label).ok)
+    spec.inert = "unmapped";
   return spec;
 }
 
@@ -502,19 +770,74 @@ inline MnSpec resolve_label(const std::string &label) {
 struct FlyMotorMap {
   std::vector<MnSpec> outputs;
   std::size_t leg = 0, wing = 0, proboscis = 0, none = 0;
+  // Inert MNs by reason (output indices), for one log line per reason.
+  std::map<std::string, std::vector<std::size_t>> inert;
 
   static FlyMotorMap from_labels(const std::vector<std::string> &labels) {
     FlyMotorMap map;
     for (const auto &label : labels) {
       map.outputs.push_back(resolve_label(label));
-      switch (map.outputs.back().effector) {
+      const MnSpec &spec = map.outputs.back();
+      switch (spec.effector) {
         case Effector::leg_muscle: ++map.leg; break;
         case Effector::wing: ++map.wing; break;
         case Effector::proboscis: ++map.proboscis; break;
         case Effector::none: ++map.none; break;
       }
+      if (!spec.inert.empty())
+        map.inert[spec.inert].push_back(map.outputs.size() - 1);
     }
+    map.share_pools();
     return map;
+  }
+
+ private:
+  // Population code of the M4 networks (D58). Each musculoskeletal unit on each leg is one
+  // muscle: its MNs share its peak force in proportion to their motor-unit weight (9 for the
+  // fast FETi, 1 otherwise), so the shares of a pool sum to 1. A leg muscle without a unit
+  // and a proboscis class divide their drive by the MNs of the pool. M2 rows keep their
+  // tabled shares.
+  void share_pools() {
+    std::map<std::pair<int, int>, std::vector<std::size_t>> unit_pool;
+    std::map<std::pair<int, std::string>, int> direct_pool;
+    std::map<std::pair<int, bool>, int> proboscis_pool;
+    for (std::size_t o = 0; o < outputs.size(); ++o) {
+      MnSpec &spec = outputs[o];
+      if (spec.table_row < 0) {
+        spec.shares.assign(spec.muscles.size(), spec.force_share);
+        continue;
+      }
+      if (spec.effector == Effector::leg_muscle && spec.direct_dof < 0)
+        for (int m : spec.muscles)
+          unit_pool[{static_cast<int>(spec.leg), m}].push_back(o);
+      else if (spec.effector == Effector::leg_muscle)
+        ++direct_pool[{static_cast<int>(spec.leg), spec.peripheral_target}];
+      else if (spec.effector == Effector::proboscis)
+        ++proboscis_pool[{spec.proboscis_class, spec.side == "right"}];
+    }
+    const auto weight = [](const MnSpec &s) { return s.kinetics == MnKinetics::fast ? 9.0 : 1.0; };
+    for (const auto &[key, members] : unit_pool) {
+      double total = 0.0;
+      for (std::size_t o : members)
+        total += weight(outputs[o]);
+      for (std::size_t o : members) {
+        MnSpec &spec = outputs[o];
+        spec.shares.resize(spec.muscles.size(), 0.0);
+        for (std::size_t k = 0; k < spec.muscles.size(); ++k)
+          if (spec.muscles[k] == key.second)
+            spec.shares[k] = weight(spec) / total;
+        spec.pool = static_cast<int>(members.size());
+        spec.force_share = spec.shares.empty() ? 0.0 : spec.shares[0];
+      }
+    }
+    for (auto &spec : outputs) {
+      if (spec.table_row < 0)
+        continue;
+      if (spec.effector == Effector::leg_muscle && spec.direct_dof >= 0)
+        spec.pool = direct_pool[{static_cast<int>(spec.leg), spec.peripheral_target}];
+      else if (spec.effector == Effector::proboscis)
+        spec.pool = proboscis_pool[{spec.proboscis_class, spec.side == "right"}];
+    }
   }
 };
 
