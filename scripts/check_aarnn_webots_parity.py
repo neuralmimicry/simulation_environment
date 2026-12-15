@@ -52,6 +52,8 @@ COPIED_TREES = (
 COPIED_PAIRS = (
     ("docs/research/drosophila-io-map-2026-12-14/mn_joint_map.csv",
      "webots_world/controllers/nm_api_robot_controller/fly_data/mn_joint_map.csv"),
+    ("docs/research/drosophila-io-map-2026-12-14/sensory_channels.csv",
+     "webots_world/controllers/nm_api_robot_controller/fly_data/sensory_channels.csv"),
 )
 
 

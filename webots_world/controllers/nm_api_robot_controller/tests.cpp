@@ -8,6 +8,7 @@
 #include "fly_label_contract.hpp"
 #include "fly_muscles.hpp"
 #include "fly_proboscis.hpp"
+#include "fly_senses.hpp"
 #include "fly_wings.hpp"
 #include "inference_retry_policy.hpp"
 #include "nao_audio_path.hpp"
@@ -1556,6 +1557,367 @@ void test_fly_proboscis() {
     FLY_CHECK(std::abs(tau[static_cast<std::size_t>(i)]) <= flyt::kDofs[i].max_torque_model);
 }
 
+// ---------------------------------------------------------------------------------------
+// Sense organs (M3): the drosophila_senses_v1 table is the CSV; every label resolves to an
+// organ; each stimulus moves only its own channels.
+namespace {
+
+// Runs `steps` basic steps of 8 ms (model) and returns the spike counts added.
+std::vector<std::uint64_t> sense_run(flyt::FlySenses &senses, const flyt::FlySenseInput &in,
+                                     int steps) {
+  const auto before = senses.counts();
+  for (int s = 0; s < steps; ++s)
+    senses.update(in);
+  auto after = senses.counts();
+  for (std::size_t i = 0; i < after.size(); ++i)
+    after[i] -= before[i];
+  return after;
+}
+
+// Labels whose spike counts differ between two windows of equal length.
+std::set<std::string> sense_changed(const flyt::FlySenses &senses,
+                                    const std::vector<std::uint64_t> &base,
+                                    const std::vector<std::uint64_t> &test) {
+  std::set<std::string> out;
+  for (std::size_t i = 0; i < base.size(); ++i) {
+    const double b = static_cast<double>(base[i]), t = static_cast<double>(test[i]);
+    if (std::abs(t - b) > std::max(3.0, 0.25 * b))
+      out.insert(senses.channels()[i].label);
+  }
+  return out;
+}
+
+bool all_start_with(const std::set<std::string> &labels, std::initializer_list<const char *> prefixes) {
+  for (const auto &l : labels) {
+    bool ok = false;
+    for (const char *p : prefixes)
+      ok = ok || l.rfind(p, 0) == 0;
+    if (!ok) {
+      std::cerr << "unexpected channel " << l << "\n";
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+void test_fly_sense_tables_match_csv() {
+  const auto csv = read_csv("fly_data/sensory_channels.csv");
+  FLY_CHECK(csv.size() == static_cast<std::size_t>(flyt::kSenseGroupCount) + 1);
+  const auto &head = csv[0];
+  auto col = [&](const char *name) {
+    const auto it = std::find(head.begin(), head.end(), name);
+    assert(it != head.end());
+    return static_cast<std::size_t>(it - head.begin());
+  };
+  std::set<std::string> labels;
+  const std::regex rule("^dros_s_[a-z][a-z0-9_]*$");
+  int total = 0;
+  for (int g = 0; g < flyt::kSenseGroupCount; ++g) {
+    const auto &row = csv[static_cast<std::size_t>(g) + 1];
+    const auto &sg = flyt::kSenseGroups[g];
+    FLY_CHECK(row[col("group")] == sg.group);
+    FLY_CHECK(row[col("label_pattern")] == sg.label_pattern);
+    FLY_CHECK(std::stoi(row[col("n_channels")]) == sg.n_channels);
+    FLY_CHECK(row[col("sex")] == sg.sex);
+    FLY_CHECK(row[col("banc_value")] == sg.banc_value);
+    const auto expanded = flyt::expand_pattern(sg.label_pattern);
+    FLY_CHECK(static_cast<int>(expanded.size()) == sg.n_channels);
+    for (const auto &l : expanded) {
+      FLY_CHECK(std::regex_match(l, rule));
+      FLY_CHECK(labels.insert(l).second);
+    }
+    total += sg.n_channels;
+  }
+  FLY_CHECK(total == flyt::kSenseChannelCount);
+  FLY_CHECK(flyt::all_sense_labels(true).size() == static_cast<std::size_t>(total));
+  FLY_CHECK(flyt::expand_pattern("x_{000..002}_y") ==
+            (std::vector<std::string>{"x_000_y", "x_001_y", "x_002_y"}));
+  // the eye and tarsal tables are body_spec.json
+  std::ifstream in("../../protos/meshes/drosophila_melanogaster/body_spec.json");
+  const auto spec = nlohmann::json::parse(in);
+  const auto &om = spec["eyes"]["ommatidia"];
+  FLY_CHECK(om.size() == static_cast<std::size_t>(flyt::kOmmatidiumCount));
+  for (int i = 0; i < flyt::kOmmatidiumCount; i += 60)
+    for (int c = 0; c < 3; ++c)
+      FLY_CHECK(near(om[static_cast<std::size_t>(i)]["dir_cam"][static_cast<std::size_t>(c)].get<double>(),
+                     flyt::kOmmatidia[i].dir[c], 1e-12));
+  int tarsal = 0;
+  for (const auto &d : spec["dofs"])
+    if (d["motor"].is_null()) {
+      FLY_CHECK(d["sensor"].get<std::string>() == flyt::kTarsalJoints[tarsal].sensor);
+      ++tarsal;
+    }
+  FLY_CHECK(tarsal == flyt::kTarsalJointCount);
+}
+
+void test_fly_senses_resolve() {
+  flyt::FlySenses female;
+  female.configure(flyt::all_sense_labels(false), false);
+  FLY_CHECK(female.unknown().empty() && female.absent().empty());
+  FLY_CHECK(female.mapped() == static_cast<std::size_t>(flyt::kSenseChannelCount) - 4);
+  for (const auto &ch : female.channels())
+    FLY_CHECK(ch.organ != flyt::Organ::none && ch.organ != flyt::Organ::absent);
+  // male-only organs on a female body stay silent; foreign labels too
+  auto labels = flyt::all_sense_labels(true);
+  labels.push_back("dros_s_none_x");
+  labels.push_back("celegans_s_000");
+  female.configure(labels, false);
+  FLY_CHECK(female.absent().size() == 4 && female.unknown().size() == 2);
+  flyt::FlySenses male;
+  male.configure(flyt::all_sense_labels(true), true);
+  FLY_CHECK(male.mapped() == static_cast<std::size_t>(flyt::kSenseChannelCount));
+  // counts per modality (CSV): vision 4326, proprioception 224, taste 136 + 14
+  const auto counts = male.modality_counts();
+  FLY_CHECK(counts.at("vision") == 4326);
+  FLY_CHECK(counts.at("proprioception") == 224);
+  FLY_CHECK(counts.at("taste") == 136 && counts.at("taste (ingested)") == 14);
+  // bilateral mirror: every left channel has a right twin of the same organ and tuning
+  std::map<std::string, const flyt::SenseChannel *> by_label;
+  for (const auto &ch : male.channels())
+    by_label[ch.label] = &ch;
+  const std::regex leg("_l([fmh])_"), site("^(dros_s_[a-z]+)_l");
+  int mirrored = 0;
+  for (const auto &ch : male.channels()) {
+    if (ch.side != 0)
+      continue;
+    std::string twin = std::regex_replace(ch.label, leg, "_r$1_");
+    if (twin == ch.label)
+      twin = std::regex_replace(ch.label, site, "$1_r", std::regex_constants::format_first_only);
+    if (twin == ch.label)
+      continue;
+    // "_l_" side tokens (hal, wingb, teg, eye) and glued ones ("lant") both handled above
+    if (!by_label.count(twin)) {
+      twin = std::regex_replace(ch.label, std::regex("^(dros_s_[a-z]+)_l"), "$1_r");
+    }
+    const auto it = by_label.find(twin);
+    FLY_CHECK(it != by_label.end());
+    const auto &r = *it->second;
+    FLY_CHECK(r.organ == ch.organ && r.side == 1 && r.k == ch.k && near(r.lo, ch.lo) &&
+              r.dof == (ch.dof < 0 ? -1 : r.dof) && r.receptor == ch.receptor);
+    ++mirrored;
+  }
+  FLY_CHECK(mirrored > 2300);
+}
+
+void test_fly_senses_selectivity() {
+  flyt::FlySenses senses;
+  senses.configure(flyt::all_sense_labels(true), true);
+  const auto q0 = neutral_q();
+  std::vector<double> q = q0, qdot(flyt::kDofCount, 0.0), tau(flyt::kDofCount, 0.0);
+  flyt::FlySenseInput in;
+  in.q = q.data();
+  in.qdot = qdot.data();
+  in.torque = tau.data();
+  const int steps = 250;  // 2 s model
+  sense_run(senses, in, 400);
+  const auto base = sense_run(senses, in, steps);
+  // resting body: no proprioceptor, touch or taste channel fires beyond spontaneous rates
+  // (eyes dark, still air, no odour): the only active classes are the ORN/hygro/GRN
+  // spontaneous rates and the gravity-deflected Johnston's organ zones
+  // 1. FTi flexion of the left front leg: only that leg's channels
+  const std::size_t fti = dof("lf_fti");
+  q[fti] = q0[fti] + 0.8;
+  auto test = sense_run(senses, in, steps);
+  auto changed = sense_changed(senses, base, test);
+  FLY_CHECK(changed.count("dros_s_feco_lf_claw_flex_3") || changed.count("dros_s_feco_lf_claw_flex_2"));
+  FLY_CHECK(all_start_with(changed, {"dros_s_feco_lf_", "dros_s_cs_lf_"}));
+  FLY_CHECK(!changed.empty());
+  q = q0;
+  sense_run(senses, in, 400);
+  // movement: a flexion velocity drives the hook and club neurons of that leg only
+  const auto base20 = sense_run(senses, in, 20);
+  qdot[fti] = 2.0 * 2.83;  // real rad/s
+  test = sense_run(senses, in, 20);
+  changed = sense_changed(senses, base20, test);
+  FLY_CHECK(changed.count("dros_s_feco_lf_hook_flex_0") && !changed.count("dros_s_feco_lf_hook_ext_0"));
+  FLY_CHECK(all_start_with(changed, {"dros_s_feco_lf_", "dros_s_cs_lf_", "dros_s_grn_", "dros_s_orn_",
+                                     "dros_s_hrn_", "dros_s_jo_"}));
+  qdot[fti] = 0.0;
+  sense_run(senses, in, 400);
+  // 2. load on the left middle leg: the muscles hold the femur against the ground
+  const std::size_t ctr = dof("lm_ctr_pitch");
+  tau[ctr] = 0.05 * flyt::kDofs[ctr].max_torque_model;
+  test = sense_run(senses, in, steps);
+  changed = sense_changed(senses, base, test);
+  FLY_CHECK(changed.count("dros_s_cs_lm_trd_0") && !changed.count("dros_s_cs_lm_trv_0"));
+  FLY_CHECK(all_start_with(changed, {"dros_s_cs_lm_"}));
+  tau[ctr] = 0.0;
+  sense_run(senses, in, 400);
+  // 3. a foot on the ground: contact and tarsal bending of that leg only
+  in.leg_contact[2][flyt::kTarsusDistal] = true;  // lh
+  in.tata[2] = 0.08;
+  test = sense_run(senses, in, steps);
+  changed = sense_changed(senses, base, test);
+  FLY_CHECK(changed.count("dros_s_brs_lh_ta_1") && changed.count("dros_s_cs_lh_ta_0"));
+  FLY_CHECK(all_start_with(changed, {"dros_s_brs_lh_ta", "dros_s_tbt_lh_ta", "dros_s_cs_lh_ta"}));
+  // 4. sucrose under that foot: the sugar GRN classes of that site, nothing else
+  flyt::SubstanceTable sugar = flyt::parse_substances("nm_substances: sucrose=0.1 water=1");
+  FLY_CHECK(sugar.any && near(sugar.c[flyt::kSucrose], 0.1));
+  in.leg_contact[2][flyt::kTarsusDistal] = false;
+  in.tata[2] = 0.0;
+  sense_run(senses, in, 400);
+  in.leg_contact[2][flyt::kTarsusDistal] = true;
+  in.tata[2] = 0.08;
+  const auto dry = sense_run(senses, in, steps);
+  in.leg_contact[2][flyt::kTarsusDistal] = false;
+  in.tata[2] = 0.0;
+  sense_run(senses, in, 400);
+  in.leg_contact[2][flyt::kTarsusDistal] = true;
+  in.tata[2] = 0.08;
+  in.leg_substance[2][1] = &sugar;
+  test = sense_run(senses, in, steps);
+  changed = sense_changed(senses, dry, test);
+  FLY_CHECK(changed.count("dros_s_grn_lh_ta25_sugar_gr5a_0") &&
+            changed.count("dros_s_grn_lh_ta25_sugar_gr64f_1"));
+  FLY_CHECK(all_start_with(changed, {"dros_s_grn_lh_ta25_sugar_"}));
+  // caffeine: the bitter class only
+  flyt::SubstanceTable bitter = flyt::parse_substances("nm_substances: caffeine=0.01 water=1");
+  in.leg_substance[2][1] = nullptr;
+  in.leg_contact[2][flyt::kTarsusDistal] = false;
+  in.tata[2] = 0.0;
+  sense_run(senses, in, 400);
+  in.leg_contact[2][flyt::kTarsusDistal] = true;
+  in.tata[2] = 0.08;
+  in.leg_substance[2][1] = &bitter;
+  test = sense_run(senses, in, steps);
+  changed = sense_changed(senses, dry, test);
+  FLY_CHECK(changed.count("dros_s_grn_lh_ta25_bitter_gr33a_0"));
+  FLY_CHECK(all_start_with(changed, {"dros_s_grn_lh_ta25_bitter_"}));
+  in.leg_substance[2][1] = nullptr;
+  in.leg_contact[2][flyt::kTarsusDistal] = false;
+  in.tata[2] = 0.0;
+  sense_run(senses, in, 400);
+  // 5. labellum on sugar water, lobes closed: labellar sugar and water cells of that lobe;
+  // the taste pegs need the lobes open; nothing is ingested without the pump
+  in.lobe_contact[0] = true;
+  const auto lab_dry = sense_run(senses, in, steps);
+  in.lobe_contact[0] = false;
+  sense_run(senses, in, 400);
+  in.lobe_contact[0] = true;
+  in.lobe_substance[0] = &sugar;
+  test = sense_run(senses, in, steps);
+  changed = sense_changed(senses, lab_dry, test);
+  FLY_CHECK(changed.count("dros_s_grn_llab_l_sugar") && changed.count("dros_s_grn_llab_s_water"));
+  FLY_CHECK(!changed.count("dros_s_grn_llab_peg_sugar") && !changed.count("dros_s_grn_rlab_l_sugar"));
+  FLY_CHECK(all_start_with(changed, {"dros_s_grn_llab_"}));
+  // lobes open + pump: pegs, oral touch, pharyngeal flow and pharyngeal sugar cells
+  const std::size_t open = dof("labellum_l_open");
+  q[open] = 0.6;
+  in.pump = 1.0;
+  test = sense_run(senses, in, steps);
+  changed = sense_changed(senses, lab_dry, test);
+  FLY_CHECK(changed.count("dros_s_grn_llab_peg_sugar") && changed.count("dros_s_tpt_llab") &&
+            changed.count("dros_s_phm_llso") && changed.count("dros_s_grn_lphx_lso_sugar"));
+  FLY_CHECK(!changed.count("dros_s_grn_lphx_lso_bitter"));
+  q = q0;
+  in.pump = 0.0;
+  in.lobe_contact[0] = false;
+  in.lobe_substance[0] = nullptr;
+  sense_run(senses, in, 400);
+  // 6. halteres: body rotation is felt only while they beat
+  in.omega_body = {0.0, 0.0, 500.0 * flyt::kDegToRad};  // yaw to the left
+  test = sense_run(senses, in, steps);
+  changed = sense_changed(senses, base, test);
+  FLY_CHECK(changed.empty());
+  in.beating = true;
+  in.wing_power = 1.0;
+  in.wing_amplitude = {1.0, 1.0};
+  in.wing_extended = {true, true};
+  const auto flying = [&] {
+    flyt::FlySenseInput still = in;
+    still.omega_body = {0.0, 0.0, 0.0};
+    return still;
+  }();
+  sense_run(senses, flying, 400);
+  const auto beat = sense_run(senses, flying, steps);
+  test = sense_run(senses, in, steps);
+  changed = sense_changed(senses, beat, test);
+  FLY_CHECK(changed.count("dros_s_hal_l_cs_yaw_ipsi_0") && changed.count("dros_s_hal_r_cs_yaw_contra_0"));
+  FLY_CHECK(!changed.count("dros_s_hal_l_cs_yaw_contra_0") && !changed.count("dros_s_hal_l_cs_pitch_up_0"));
+  FLY_CHECK(all_start_with(changed, {"dros_s_hal_l_cs_yaw_ipsi", "dros_s_hal_r_cs_yaw_contra"}));
+  in = flyt::FlySenseInput{};
+  in.q = q.data();
+  in.qdot = qdot.data();
+  in.torque = tau.data();
+  sense_run(senses, in, 400);
+  // 7. Johnston's organ: a head roll moves the static zones of the two antennae oppositely
+  in.gravity_head = {0.0, 1.0, 0.0};
+  sense_run(senses, in, 100);
+  const auto roll = sense_run(senses, in, steps);
+  in.gravity_head = {0.0, -1.0, 0.0};
+  sense_run(senses, in, 100);
+  test = sense_run(senses, in, steps);
+  changed = sense_changed(senses, roll, test);
+  FLY_CHECK(all_start_with(changed, {"dros_s_jo_"}));
+  FLY_CHECK(!changed.empty());
+  in.gravity_head = {0.0, 0.0, -1.0};
+  sense_run(senses, in, 400);
+  // 8. odour at the left antenna: the left Or42b neurons fire more than the right
+  in.antenna_odour[0] = flyt::parse_odours("nm_odours: ethyl_acetate=1e-6");
+  test = sense_run(senses, in, 60);
+  std::uint64_t left = 0, right = 0;
+  for (std::size_t i = 0; i < test.size(); ++i) {
+    const auto &l = senses.channels()[i].label;
+    if (l.rfind("dros_s_orn_lant_or42b", 0) == 0)
+      left += test[i];
+    if (l.rfind("dros_s_orn_rant_or42b", 0) == 0)
+      right += test[i];
+  }
+  FLY_CHECK(left > 2 * right);
+  in.antenna_odour[0] = flyt::OdourTable{};
+  sense_run(senses, in, 800);
+  // 9. vision: light in the left eye only
+  std::vector<float> lit(3 * flyt::kOmmatidiumCount, 0.8f), dark(3 * flyt::kOmmatidiumCount, 0.0f);
+  in.eye_rgb = {dark.data(), dark.data()};
+  in.eye_frame = true;
+  const auto dark_counts = sense_run(senses, in, steps);
+  in.eye_rgb = {lit.data(), dark.data()};
+  test = sense_run(senses, in, steps);
+  changed = sense_changed(senses, dark_counts, test);
+  FLY_CHECK(changed.size() == 3u * flyt::kOmmatidiumCount);
+  FLY_CHECK(all_start_with(changed, {"dros_s_eye_l_"}));
+  // the frame latch: 1 for channels that fired since the previous take
+  std::vector<float> frame;
+  senses.take(frame);
+  FLY_CHECK(frame.size() == senses.size());
+  senses.take(frame);
+  FLY_CHECK(std::all_of(frame.begin(), frame.end(), [](float v) { return v == 0.0f; }));
+  senses.update(in);
+  senses.take(frame);
+  FLY_CHECK(std::any_of(frame.begin(), frame.end(), [](float v) { return v == 1.0f; }));
+}
+
+void test_fly_substance_parsing() {
+  const auto t = flyt::parse_substances("nm_substances: sucrose=0.1 nacl=0.05, chc_7t=1; nm_odours: co2=2 diacetyl=1e-5");
+  FLY_CHECK(t.any && near(t.c[flyt::kSucrose], 0.1) && near(t.c[flyt::kNaCl], 0.05) &&
+            near(t.c[flyt::kChc7T], 1.0) && near(t.c[flyt::kWater], 0.0));
+  const auto o = flyt::parse_odours("nm_substances: sucrose=0.1; nm_odours: co2=2 diacetyl=1e-5");
+  FLY_CHECK(o.any && near(o.c[flyt::kCo2Gas], 2.0) && near(o.c[flyt::kDiacetyl], 1e-5));
+  FLY_CHECK(!flyt::parse_substances("a robot").any);
+  FLY_CHECK(!flyt::parse_substances("nm_substances: bogus=1 sucrose=-1").any);
+  // dose-responses: sugar cells rise with sucrose, are blocked by bitter; water cells fall
+  // with solutes; the pheromone cells split by sex
+  const auto s = [](const char *d) { return flyt::parse_substances(d); };
+  using K = flyt::GrnKind;
+  FLY_CHECK(flyt::grn_activation(K::sugar_gr5a, s("nm_substances: sucrose=0.3")) >
+            flyt::grn_activation(K::sugar_gr5a, s("nm_substances: sucrose=0.01")));
+  FLY_CHECK(flyt::grn_activation(K::sugar_gr5a, s("nm_substances: sucrose=0.1 quinine=0.005")) <
+            0.5 * flyt::grn_activation(K::sugar_gr5a, s("nm_substances: sucrose=0.1")));
+  FLY_CHECK(flyt::grn_activation(K::water, s("nm_substances: water=1")) > 0.9);
+  FLY_CHECK(flyt::grn_activation(K::water, s("nm_substances: water=1 sucrose=1")) < 0.1);
+  FLY_CHECK(flyt::grn_activation(K::water, s("nm_substances: sucrose=1")) == 0.0);
+  FLY_CHECK(flyt::grn_activation(K::high_salt, s("nm_substances: nacl=0.5")) > 0.6);
+  FLY_CHECK(flyt::grn_activation(K::high_salt, s("nm_substances: nacl=0.05")) < 0.05);
+  FLY_CHECK(flyt::grn_activation(K::sugar_gr64f, s("nm_substances: nacl=0.05")) > 0.2);
+  FLY_CHECK(flyt::grn_activation(K::bitter, s("nm_substances: nacl=0.5")) > 0.4);
+  FLY_CHECK(flyt::grn_activation(K::ppk23_male_chc, s("nm_substances: chc_7t=1")) > 0.8 &&
+            flyt::grn_activation(K::ppk23_male_chc, s("nm_substances: chc_711hd=1")) == 0.0);
+  FLY_CHECK(flyt::grn_activation(K::ppk25_female_chc, s("nm_substances: chc_711hd=1")) > 0.8 &&
+            flyt::grn_activation(K::ppk25_female_chc, s("nm_substances: chc_7t=1")) == 0.0);
+}
+
 int main() {
   using nm_webots::InjectionResult;
 
@@ -1671,6 +2033,10 @@ int main() {
   test_fly_leg_muscles();
   test_fly_wings();
   test_fly_proboscis();
-  std::cout << "fly muscle layer: " << g_fly_checks << " checks passed" << std::endl;
+  test_fly_sense_tables_match_csv();
+  test_fly_substance_parsing();
+  test_fly_senses_resolve();
+  test_fly_senses_selectivity();
+  std::cout << "fly muscle layer and senses: " << g_fly_checks << " checks passed" << std::endl;
   std::cout << "nm_api_robot_controller tests passed" << std::endl;
 }

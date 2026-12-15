@@ -11,6 +11,7 @@
 #include "coalesced_frame_metrics.hpp"
 #include "exploration_gate.hpp"
 #include "fly_body_io.hpp"
+#include "fly_senses_io.hpp"
 #include "fly_label_contract.hpp"
 #include "inference_retry_policy.hpp"
 #include "nao_body.hpp"
@@ -765,18 +766,21 @@ nm_webots::NaoLabelSet load_channel_labels(const Binding &binding) {
 // Raw per-joint mapping on a NAO would drive every joint to mid-range when the
 // network is silent, which folds the biped, so it is rejected outright. The
 // DrosophilaMelanogaster body takes its outputs only as identified motor neurons
-// (drosophila_mn_muscles_v1, fly_body.hpp); its senses stay on the device
-// channels until its sense organs are added (ExecPlan milestone M3).
+// (drosophila_mn_muscles_v1, fly_body.hpp). Its senses are either its sense organs,
+// one labelled afferent class per channel (drosophila_senses_v1, fly_senses.hpp, M3),
+// or, until a binding names that contract, the legacy device channels.
 void resolve_contracts(Binding &binding, bool nao_body, bool fly_bio = false) {
   if (fly_bio) {
     if (binding.sensory_encoder.empty() || binding.sensory_encoder == kAutoContract)
       binding.sensory_encoder = kDeviceContract;
     if (binding.motor_decoder.empty() || binding.motor_decoder == kAutoContract)
       binding.motor_decoder = nm_webots::fly::kFlyBioMotorContract;
-    if (binding.sensory_encoder != kDeviceContract ||
+    if ((binding.sensory_encoder != kDeviceContract &&
+         binding.sensory_encoder != nm_webots::fly::kFlySenseContract) ||
         binding.motor_decoder != nm_webots::fly::kFlyBioMotorContract)
       throw std::runtime_error(std::string("a DrosophilaMelanogaster body requires ") +
-                               "sensory_encoder/motor_decoder " + kDeviceContract + "/" +
+                               "sensory_encoder " + kDeviceContract + " or " +
+                               nm_webots::fly::kFlySenseContract + " and motor_decoder " +
                                nm_webots::fly::kFlyBioMotorContract + "; got " +
                                binding.sensory_encoder + "/" + binding.motor_decoder);
     return;
@@ -849,34 +853,14 @@ int main() {
   std::unique_ptr<nm_webots::fly::FlyBioBody> fly_bio;
   nm_webots::fly::FlySpikeDrive fly_spikes;
   std::vector<double> fly_excitation;
+  // Its sense organs (drosophila_senses_v1): created once a binding names the contract.
+  std::unique_ptr<nm_webots::fly::FlySensesIo> fly_senses_io;
+  nm_webots::fly::FlySenses fly_senses;
+  std::vector<float> fly_sense_frame;
   std::vector<std::string> sensor_names;
   std::vector<std::string> actuator_names;
-  if (nm_webots::NaoBody::detect(robot)) {
-    nao = std::make_unique<nm_webots::NaoBody>(robot, timestep, robot_name,
-                                                resolve_nao_motions_dir(config));
-    if (!nao->ready())
-      std::cerr << "[nm_api_robot] NAO body is missing joints or its accelerometer robot="
-                << robot_name << "; it will not be driven\n";
-    const auto &senses = nm_webots::nao_sense_channel_names();
-    const auto &commands = nm_webots::nao_command_channel_names();
-    sensor_names.assign(senses.begin(), senses.end());
-    actuator_names.assign(commands.begin(), commands.end());
-  } else {
-    mapper.discover(robot, timestep);
-    sensor_names = mapper.get_sensor_names();
-    actuator_names = mapper.get_actuator_names();
-    if (nm_webots::fly::detect_bio_body(robot)) {
-      fly_bio = std::make_unique<nm_webots::fly::FlyBioBody>(robot, timestep);
-      if (!fly_bio->ready())
-        std::cerr << "[nm_api_robot] DrosophilaMelanogaster body is missing devices robot="
-                  << robot_name << " missing=" << nm_webots::NaoLabelIo::join(fly_bio->missing())
-                  << "\n";
-      // Until a network is bound every muscle is silent (no controller tone, D15).
-      fly_bio->configure(nm_webots::fly::FlyMotorMap{});
-      std::cout << "[nm_api_robot] DrosophilaMelanogaster body robot=" << robot_name
-                << " muscles=torque_mode aero=" << (fly_bio->aero() ? "on" : "off")
-                << std::endl;
-    }
+  // Device-channel cameras sample at NM_WEBOTS_CAMERA_PERIOD_MS instead of every step.
+  auto sample_cameras = [&] {
     const int camera_period = nm_webots::camera_sample_period_ms(
         timestep, nm_webots::parse_camera_period_ms(std::getenv("NM_WEBOTS_CAMERA_PERIOD_MS")));
     if (camera_period > timestep) {
@@ -892,6 +876,34 @@ int main() {
         std::cout << "[nm_api_robot] camera sampling robot=" << robot_name
                   << " cameras=" << cameras << " period_ms=" << camera_period << std::endl;
     }
+  };
+  if (nm_webots::NaoBody::detect(robot)) {
+    nao = std::make_unique<nm_webots::NaoBody>(robot, timestep, robot_name,
+                                                resolve_nao_motions_dir(config));
+    if (!nao->ready())
+      std::cerr << "[nm_api_robot] NAO body is missing joints or its accelerometer robot="
+                << robot_name << "; it will not be driven\n";
+    const auto &senses = nm_webots::nao_sense_channel_names();
+    const auto &commands = nm_webots::nao_command_channel_names();
+    sensor_names.assign(senses.begin(), senses.end());
+    actuator_names.assign(commands.begin(), commands.end());
+  } else if (nm_webots::fly::detect_bio_body(robot)) {
+    // The DeviceMapper is set up only if the binding keeps the legacy device channels
+    // (below): it would otherwise enable the eye cameras at the physics rate.
+    fly_bio = std::make_unique<nm_webots::fly::FlyBioBody>(robot, timestep);
+    if (!fly_bio->ready())
+      std::cerr << "[nm_api_robot] DrosophilaMelanogaster body is missing devices robot="
+                << robot_name << " missing=" << nm_webots::NaoLabelIo::join(fly_bio->missing())
+                << "\n";
+    // Until a network is bound every muscle is silent (no controller tone, D15).
+    fly_bio->configure(nm_webots::fly::FlyMotorMap{});
+    std::cout << "[nm_api_robot] DrosophilaMelanogaster body robot=" << robot_name
+              << " muscles=torque_mode aero=" << (fly_bio->aero() ? "on" : "off") << std::endl;
+  } else {
+    mapper.discover(robot, timestep);
+    sensor_names = mapper.get_sensor_names();
+    actuator_names = mapper.get_actuator_names();
+    sample_cameras();
   }
 
   std::unique_ptr<InferenceWorker> worker;
@@ -915,12 +927,39 @@ int main() {
       if (path.empty() || contents.empty())
         throw std::runtime_error(std::string(nm_webots::fly::kFlyBioMotorContract) +
                                  " needs channel_labels (the network's output labels): " + path);
-      actuator_names = nm_webots::fly::parse_fly_output_labels(json::parse(contents));
+      const json labels_doc = json::parse(contents);
+      actuator_names = nm_webots::fly::parse_fly_output_labels(labels_doc);
       for (std::size_t i = 0; i < actuator_names.size(); ++i)
         actuator_indices.push_back(static_cast<int>(i));
-      for (std::size_t i = 0; i < sensor_names.size(); ++i)
-        if (std::regex_match(sensor_names[i], binding.sensor_pattern))
+      if (binding.sensory_encoder == nm_webots::fly::kFlySenseContract) {
+        // The network's sensory labels, every one in label order (fly_senses.hpp).
+        sensor_names = nm_webots::fly::parse_fly_sensory_labels(labels_doc);
+        if (sensor_names.empty())
+          throw std::runtime_error(std::string(nm_webots::fly::kFlySenseContract) +
+                                   " needs the network's sensory labels in " + path);
+        const webots::Node *self = robot.getSelf();
+        const std::string type = self ? self->getTypeName() : "";
+        const bool male = type.size() >= 4 && type.compare(type.size() - 4, 4, "Male") == 0;
+        fly_senses.configure(sensor_names, male);
+        for (std::size_t i = 0; i < sensor_names.size(); ++i)
           sensor_indices.push_back(static_cast<int>(i));
+        std::cout << "[nm_api_robot] fly sense organs robot=" << robot_name
+                  << " contract=" << nm_webots::fly::kFlySenseContract
+                  << " body=" << (male ? "male" : "female")
+                  << " sensory=" << sensor_names.size() << " mapped=" << fly_senses.mapped()
+                  << " absent_on_body=" << fly_senses.absent().size()
+                  << " unknown=" << nm_webots::NaoLabelIo::join(fly_senses.unknown());
+        for (const auto &[modality, n] : fly_senses.modality_counts())
+          std::cout << " " << modality << "=" << n;
+        std::cout << std::endl;
+      } else {
+        mapper.discover(robot, timestep);  // the eye cameras become device channels too
+        sample_cameras();
+        sensor_names = mapper.get_sensor_names();
+        for (std::size_t i = 0; i < sensor_names.size(); ++i)
+          if (std::regex_match(sensor_names[i], binding.sensor_pattern))
+            sensor_indices.push_back(static_cast<int>(i));
+      }
       const auto map = nm_webots::fly::FlyMotorMap::from_labels(actuator_names);
       fly_bio->configure(map);
       fly_spikes.resize(map.outputs.size());
@@ -972,6 +1011,16 @@ int main() {
                 << (binding.inference_interval_ms > 0 ? binding.inference_interval_ms
                                                       : config.value("inference_interval_ms", 1000))
                 << "\n";
+      if (fly_bio && binding.sensory_encoder == nm_webots::fly::kFlySenseContract) {
+        fly_senses_io = std::make_unique<nm_webots::fly::FlySensesIo>(
+            robot, timestep, nm_webots::fly::senses_io_config_from_env());
+        std::cout << "[nm_api_robot] fly sense io robot=" << robot_name
+                  << " surfaces=" << fly_senses_io->surfaces()
+                  << " odour_sources=" << fly_senses_io->odour_sources()
+                  << " eyes=" << (fly_senses_io->eyes_on() ? "on" : "off")
+                  << " missing=" << nm_webots::NaoLabelIo::join(fly_senses_io->missing())
+                  << std::endl;
+      }
       if (nao && label_contract(binding)) {
         label_io = std::make_unique<nm_webots::NaoLabelIo>(
             robot, timestep, channel_labels, binding.camera_interval_ms, robot_name);
@@ -1112,11 +1161,20 @@ int main() {
     if (fly_bio) {
       const double sim_ms = robot.getTime() * 1000.0;
       if (worker) {
-        mapper.fill_sensors(all_sensors);
         const auto now = std::chrono::steady_clock::now();
-        if (now >= next_inference) {
-          submit_frame(all_sensors);
-          next_inference = now + interval;
+        if (fly_senses_io) {
+          // afferents that fired since the previous frame (fly_senses.hpp)
+          if (now >= next_inference) {
+            fly_senses.take(fly_sense_frame);
+            submit_frame(fly_sense_frame);
+            next_inference = now + interval;
+          }
+        } else {
+          mapper.fill_sensors(all_sensors);
+          if (now >= next_inference) {
+            submit_frame(all_sensors);
+            next_inference = now + interval;
+          }
         }
         std::vector<std::uint32_t> outputs;
         if (worker->take_outputs(outputs))
@@ -1125,6 +1183,8 @@ int main() {
       }
       fly_spikes.excitation(sim_ms, fly_excitation);
       fly_bio->step(fly_excitation);
+      if (fly_senses_io)
+        fly_senses_io->step(*fly_bio, fly_senses);
       continue;
     }
     if (nao) {
