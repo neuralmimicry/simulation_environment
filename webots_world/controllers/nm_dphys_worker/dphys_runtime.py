@@ -311,3 +311,110 @@ class RealTimeGuard:
             self.anchor_sim_ms, self.anchor_wall = sim_ms + ahead, now
             line = sim_ms + ahead
         return max(0.0, (sim_ms + step_ms - line) / 1000.0)
+
+
+SELF_PACE_MIN_S = 1e-4  # waits shorter than this are not worth a poll
+
+
+def self_pace(guard: RealTimeGuard, sim_ms: float, step_ms: float, clock, paced, wait) -> float:
+    """Fast mode with no coordinator capping the world: block until a step of
+    ``step_ms`` from ``sim_ms`` no longer runs ahead of the wall clock.
+
+    ``paced()`` says whether a coordinator's wall cap (or a lease hold)
+    bounds the worker instead: then the guard is reset and nothing waits. It
+    is asked again after every wait, as a cap may arrive meanwhile.
+    ``wait(s)`` blocks for up to s seconds (polling the link); ``clock()`` is
+    the monotonic clock. Returns the seconds waited."""
+    if paced():
+        guard.reset()
+        return 0.0
+    waited = 0.0
+    while True:
+        need = guard.wait_s(sim_ms, step_ms, clock())
+        if need <= SELF_PACE_MIN_S:
+            # Done, to within float rounding: a wait that short would only
+            # spin.
+            return waited
+        t0 = clock()
+        wait(min(need, 0.05))
+        waited += clock() - t0
+        if paced():
+            guard.reset()
+            return waited
+
+
+# The coordinator protocol a worker speaks (see PROTOCOL in coordinator.py).
+PROTOCOL = 2
+
+
+@dataclass
+class Gate:
+    """The clock gate a worker holds, from the coordinator's messages.
+
+    gate_ms: a step may start only while sim time < gate_ms (inf: no gate).
+    cap_ms: the wall cap within it, when the coordinator paces the world
+    (fast mode): a step that starts below it ends at or before real time.
+    paced: the gate in force carries such a cap. proto: the protocol the
+    coordinator announced in its leases; an older one gets no import-error
+    replies (it would resend the refused import for ever)."""
+
+    gate_ms: float = math.inf
+    cap_ms: float = math.inf
+    paced: bool = False
+    proto: int = 1
+
+    def new_link(self) -> None:
+        """A new connection: nothing is known of this coordinator yet."""
+        self.paced = False
+        self.proto = 1
+
+    def on_gate(self, msg: dict) -> None:
+        self.gate_ms = float(msg["t_ms"])
+        cap = msg.get("cap_ms")
+        self.paced = cap is not None
+        self.cap_ms = float(cap) if cap is not None else math.inf
+
+    def on_lease(self, msg: dict) -> None:
+        try:
+            self.proto = int(msg.get("proto") or 1)
+        except (TypeError, ValueError):
+            self.proto = 1
+
+    def release(self) -> None:
+        """A silent coordinator (no fencing): the worker runs free."""
+        self.gate_ms = math.inf
+
+    def blocks(self, sim_ms: float) -> bool:
+        return sim_ms >= self.gate_ms
+
+    def scene_step_ok(self, sim_ms: float) -> bool:
+        """A scene change may take its one step past the clock gate, never
+        past the wall cap."""
+        return sim_ms < self.cap_ms
+
+    def coordinator_paces(self, connected: bool) -> bool:
+        return connected and self.paced and self.gate_ms != math.inf
+
+    def reports_errors(self) -> bool:
+        """The coordinator handles adopted/prebuilt replies with an error."""
+        return self.proto >= PROTOCOL
+
+
+def import_last(children, wbt: str):
+    """Import a node at the end of an MF field (Webots' root children): the
+    new node, or None if Webots refused the import, which then adds nothing.
+
+    The new node is told by its id, not by the child count: Webots numbers
+    nodes in creation order, so a node this import created has a higher id
+    than the field's last child had before it. A count could be fooled by
+    another supervisor in the same Webots removing a node meanwhile, and
+    getMFNode(-1) would then answer an older node."""
+    before = children.getMFNode(-1) if children.getCount() > 0 else None
+    last_id = before.getId() if before is not None else -1
+    children.importMFNodeFromString(-1, wbt)
+    if children.getCount() <= 0:
+        return None
+    node = children.getMFNode(-1)
+    if node is None or node.getId() <= last_id:
+        return None
+    return node

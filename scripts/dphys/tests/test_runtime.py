@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 import socket
 import sys
 import tempfile
@@ -220,3 +221,182 @@ class RealTimeGuardTest(unittest.TestCase):
             now += wait
             sim += 32.0
             self.assertLessEqual(sim, start_sim + (now - start_wall) * 1000.0 + 1e-6)
+
+
+class GateTest(unittest.TestCase):
+    """The worker's clock gate (dphys_runtime.Gate), as its main loop uses it."""
+
+    def test_a_new_link_knows_nothing_of_its_coordinator(self) -> None:
+        g = rt.Gate()
+        self.assertFalse(g.blocks(1e9))
+        self.assertFalse(g.coordinator_paces(True))
+        self.assertFalse(g.reports_errors())
+        g.on_lease({"type": "lease", "proto": 2})
+        g.on_gate({"type": "gate", "t_ms": 64.0, "cap_ms": 40.0})
+        self.assertTrue(g.reports_errors())
+        self.assertTrue(g.coordinator_paces(True))
+        g.new_link()
+        self.assertFalse(g.reports_errors())
+        self.assertFalse(g.coordinator_paces(True))
+
+    def test_an_older_coordinator_gets_no_error_replies(self) -> None:
+        g = rt.Gate()
+        g.on_lease({"type": "lease", "fence": True, "dead_s": 6.0})  # no "proto"
+        self.assertFalse(g.reports_errors())
+        g.on_lease({"type": "lease", "proto": "junk"})
+        self.assertFalse(g.reports_errors())
+
+    def test_gate_and_cap(self) -> None:
+        g = rt.Gate()
+        g.on_gate({"type": "gate", "t_ms": 64.0, "cap_ms": 40.0})
+        self.assertTrue(g.blocks(64.0))
+        self.assertFalse(g.blocks(63.9))
+        self.assertTrue(g.coordinator_paces(True))
+        self.assertFalse(g.coordinator_paces(False))  # link lost: it paces itself
+        g.on_gate({"type": "gate", "t_ms": 96.0})  # not paced any more
+        self.assertFalse(g.coordinator_paces(True))
+        self.assertEqual(g.cap_ms, math.inf)
+
+    def test_a_scene_change_may_break_the_window_gate_never_the_wall_cap(self) -> None:
+        g = rt.Gate()
+        # Window gate binding (cap ahead): the one step past it is allowed.
+        g.on_gate({"type": "gate", "t_ms": 64.0, "cap_ms": 100.0})
+        self.assertTrue(g.blocks(64.0))
+        self.assertTrue(g.scene_step_ok(64.0))
+        # Wall cap binding: waiting for the clock stops nothing, so no break.
+        g.on_gate({"type": "gate", "t_ms": 60.0, "cap_ms": 60.0})
+        self.assertTrue(g.blocks(60.0))
+        self.assertFalse(g.scene_step_ok(60.0))
+        # A real-time world (no cap): the break is allowed, as before.
+        g.on_gate({"type": "gate", "t_ms": 64.0})
+        self.assertTrue(g.scene_step_ok(64.0))
+
+    def test_release_after_a_silence(self) -> None:
+        g = rt.Gate()
+        g.on_gate({"type": "gate", "t_ms": 64.0, "cap_ms": 40.0})
+        g.release()
+        self.assertFalse(g.blocks(1e9))
+        self.assertFalse(g.coordinator_paces(True))  # a released gate is no cap: pace_alone
+
+
+class FakeClock:
+    def __init__(self, t: float = 100.0) -> None:
+        self.t = t
+        self.waits: list[float] = []
+
+    def __call__(self) -> float:
+        return self.t
+
+    def wait(self, s: float) -> None:
+        self.waits.append(s)
+        self.t += s
+
+
+class SelfPaceTest(unittest.TestCase):
+    """pace_alone: a fast worker with no coordinator cap never runs ahead."""
+
+    def test_waits_for_the_wall_clock_in_short_polls(self) -> None:
+        clk, g = FakeClock(), rt.RealTimeGuard(500.0)
+        waited = rt.self_pace(g, 0.0, 32.0, clk, lambda: False, clk.wait)
+        self.assertAlmostEqual(waited, 0.032)
+        self.assertTrue(all(w <= 0.05 for w in clk.waits))
+        # Behind the line (a slow step): no wait.
+        clk.t += 0.1
+        self.assertEqual(rt.self_pace(g, 32.0, 32.0, clk, lambda: False, clk.wait), 0.0)
+
+    def test_a_coordinator_cap_takes_over(self) -> None:
+        clk, g = FakeClock(), rt.RealTimeGuard(500.0)
+        rt.self_pace(g, 0.0, 32.0, clk, lambda: False, clk.wait)
+        self.assertIsNotNone(g.anchor_sim_ms)
+        self.assertEqual(rt.self_pace(g, 32.0, 32.0, clk, lambda: True, clk.wait), 0.0)
+        self.assertIsNone(g.anchor_sim_ms)  # reset: re-anchored when the cap goes
+
+    def test_a_cap_arriving_mid_wait_ends_the_wait(self) -> None:
+        clk, g = FakeClock(), rt.RealTimeGuard(500.0)
+        g.wait_s(0.0, 32.0, clk())  # anchored at sim 0 now
+        polls = iter([False, True])
+        waited = rt.self_pace(g, 1000.0, 32.0, clk, lambda: next(polls), clk.wait)
+        self.assertAlmostEqual(waited, 0.05)  # one poll, then the cap
+        self.assertIsNone(g.anchor_sim_ms)
+
+    def test_never_ahead(self) -> None:
+        import random
+        rnd = random.Random(5)
+        clk, g = FakeClock(), rt.RealTimeGuard(500.0)
+        sim, start_wall = 0.0, None
+        for _ in range(3000):
+            rt.self_pace(g, sim, 32.0, clk, lambda: False, clk.wait)
+            if start_wall is None:
+                start_wall = clk.t - 0.032
+            clk.t += rnd.choice([0.0, 0.002, 0.01, 0.4])  # step costs, stalls
+            sim += 32.0
+            self.assertLessEqual(sim, (clk.t - start_wall) * 1000.0 + 32.0 + 1e-6)
+
+
+class FakeNode:
+    def __init__(self, nid: int) -> None:
+        self.nid = nid
+
+    def getId(self) -> int:  # noqa: N802 (the Webots API)
+        return self.nid
+
+
+class FakeChildren:
+    """A Webots MF node field: ids increase in creation order; an import
+    may be refused (nothing added), and another supervisor may remove a
+    node at the same time."""
+
+    def __init__(self, n: int) -> None:
+        self.next_id = 1
+        self.nodes = [self.make() for _ in range(n)]
+        self.refuse = False
+        self.remove_during_import: int | None = None
+
+    def make(self) -> FakeNode:
+        node = FakeNode(self.next_id)
+        self.next_id += 1
+        return node
+
+    def getCount(self) -> int:  # noqa: N802
+        return len(self.nodes)
+
+    def getMFNode(self, i: int) -> FakeNode | None:  # noqa: N802
+        return self.nodes[i] if self.nodes else None
+
+    def importMFNodeFromString(self, i: int, wbt: str) -> None:  # noqa: N802
+        if self.remove_during_import is not None:
+            del self.nodes[self.remove_during_import]
+        if not self.refuse:
+            self.nodes.append(self.make())
+
+
+class ImportLastTest(unittest.TestCase):
+    def test_an_import_answers_the_new_node(self) -> None:
+        f = FakeChildren(3)
+        node = rt.import_last(f, "Robot {}")
+        self.assertIs(node, f.nodes[-1])
+        self.assertEqual(node.getId(), 4)
+
+    def test_a_refused_import_answers_none_not_the_last_node(self) -> None:
+        f = FakeChildren(3)
+        f.refuse = True
+        self.assertIsNone(rt.import_last(f, "Unknown {}"))
+
+    def test_a_concurrent_removal_does_not_fool_it(self) -> None:
+        # The import worked while another node went: the count is unchanged.
+        f = FakeChildren(3)
+        f.remove_during_import = 0
+        node = rt.import_last(f, "Robot {}")
+        self.assertIsNotNone(node)
+        self.assertEqual(node.getId(), 4)
+        # Refused while the last node went: the new last node is older.
+        f = FakeChildren(3)
+        f.refuse, f.remove_during_import = True, -1
+        self.assertIsNone(rt.import_last(f, "Unknown {}"))
+
+    def test_an_empty_root(self) -> None:
+        f = FakeChildren(0)
+        self.assertEqual(rt.import_last(f, "Robot {}").getId(), 1)
+        f = FakeChildren(0)
+        f.refuse = True
+        self.assertIsNone(rt.import_last(f, "Unknown {}"))

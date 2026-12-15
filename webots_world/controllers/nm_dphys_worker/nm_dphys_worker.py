@@ -154,12 +154,9 @@ def import_root(wbt):
     getMFNode(-1) would answer the root's previous last node (scenery, a
     ghost, this agent's own robot): in the 15 December soak every restore
     of a renamed fly PROTO failed that way, and the worker took the wrong
-    node for the fly, then polled it after it was gone."""
-    before = root_children.getCount()
-    root_children.importMFNodeFromString(-1, wbt)
-    if root_children.getCount() <= before:
-        return None
-    return root_children.getMFNode(-1)
+    node for the fly, then polled it after it was gone. The new node is told
+    by its id (dphys_runtime.import_last)."""
+    return dphys_runtime.import_last(root_children, wbt)
 
 
 # Lease (fencing). The coordinator declares a worker dead after dead_s of
@@ -248,7 +245,6 @@ class Link:
         return self.sock is not None
 
     def ensure(self):
-        global coord_paced
         if self.sock or not self.addr or time.monotonic() < self.next_try:
             return
         h, p = self.addr.rsplit(":", 1)
@@ -259,7 +255,7 @@ class Link:
             self.sock = s
             self.generation += 1
             self.last_rx = time.monotonic()
-            coord_paced = False  # until this coordinator sends a wall cap
+            clock_gate.new_link()  # no wall cap, no protocol known until this coordinator says
             # The coordinator fences a dead worker by these: Webots is this
             # agent's parent, and the launcher gives each worker its own
             # process group.
@@ -268,7 +264,7 @@ class Link:
                        "pgid": os.getpgid(0), "slurm_job": os.environ.get("SLURM_JOB_ID"),
                        "arch": ARCH, "cores": CPUS, "mem_mb": MEM_MB, "step_rate": STEP_RATE,
                        "webots": WEBOTS_VERSION, "ghost_removal": GHOST_REMOVAL,
-                       "world_host": world_host, "mode": MODE,
+                       "world_host": world_host, "mode": MODE, "proto": dphys_runtime.PROTOCOL,
                        # A worker that has applied an ownership before is
                        # resuming (its coordinator restarted): it keeps its
                        # bodies rather than restoring them from checkpoints.
@@ -368,11 +364,10 @@ for _name, _node in owned.items():
 ghosts = {}
 parked = set()
 drives = {}
-gate_ms = float("inf")
-# Wall cap (fast mode): a step may start only while sim time < cap_ms, in
-# this worker's clock; inf when the coordinator does not pace the world.
-cap_ms = float("inf")
-coord_paced = False  # the gates in force carry the coordinator's wall cap
+# The coordinator's clock gate, its wall cap (fast mode: a step may start
+# only while sim time < cap_ms, in this worker's clock; inf when the
+# coordinator does not pace the world) and the protocol it announced.
+clock_gate = dphys_runtime.Gate()
 rt_guard = dphys_runtime.RealTimeGuard(float(os.environ.get("NM_DPHYS_MAX_DEBT_MS", "500") or 500))
 watch_contacts = set()
 pending_own = None
@@ -721,7 +716,12 @@ def _run_one_op(deferred):
                 trace(f"prebuild {name} refused")
                 log_limited(f"import:{name}", f"prebuild {name}: Webots refused the import")
                 busy(False, ms=imp)
-                link.send({"type": "prebuilt", "name": name, "error": "import failed", "import_ms": imp})
+                if clock_gate.reports_errors():
+                    link.send({"type": "prebuilt", "name": name, "error": "import failed",
+                               "import_ms": imp})
+                # An older coordinator took any prebuilt for a replica, and
+                # would swap onto one that is not there: it gets no answer,
+                # and its prebuild slot expires.
                 return True
             replicas[name] = {"node": node, "layout": None, "controller": ctrl}
 
@@ -828,8 +828,12 @@ def _run_one_op(deferred):
                 trace(f"import adopt {name} refused")
                 log_limited(f"import:{name}", f"import of {name} ({source}) refused by Webots")
                 link.send({"type": "busy", "on": False, "ms": imp})
-                link.send({"type": "adopted", "name": name, "mode": "import", "source": source,
-                           "error": "import failed", "tag": msg.get("tag")})
+                if clock_gate.reports_errors():
+                    link.send({"type": "adopted", "name": name, "mode": "import", "source": source,
+                               "error": "import failed", "tag": msg.get("tag")})
+                # An older coordinator answered the error by resending the
+                # same import for ever: it gets no answer, and its adopt
+                # times out.
                 return True
             got = entity_name(node)
             if got != name:
@@ -1032,7 +1036,7 @@ def start_hold(msg, ack=True):
 
 
 def handle(msg):
-    global gate_ms, pending_own, cap_ms, coord_paced
+    global pending_own
     kind = msg.get("type")
     if kind == "own":
         pending_own = msg["names"]
@@ -1040,6 +1044,7 @@ def handle(msg):
         for k in ("fence", "dead_s", "busy_dead_s", "margin_s"):
             if k in msg:
                 lease[k] = msg[k]
+        clock_gate.on_lease(msg)
         if hold.on_lease(link.generation):
             log("coordinator is back; lease hold over")
     elif kind == "hold":
@@ -1047,12 +1052,9 @@ def handle(msg):
     elif kind == "fenced":
         fence_self("the coordinator has declared this worker dead")
     elif kind == "gate":
-        gate_ms = float(msg["t_ms"])
         # A paced world's gate carries the wall cap (fast mode); none: the
         # world is not paced, and a fast worker paces itself (pace_alone).
-        cap = msg.get("cap_ms")
-        coord_paced = cap is not None
-        cap_ms = float(cap) if cap is not None else float("inf")
+        clock_gate.on_gate(msg)
     elif kind == "release" and msg.get("mode") == "swap":
         # Hand over by state: keep this copy as a parked replica.
         name = msg["name"]
@@ -1360,7 +1362,7 @@ if selftest:
 
 def coordinator_paces():
     """The gates in force carry a coordinator's wall cap."""
-    return link.connected() and coord_paced and gate_ms != float("inf")
+    return clock_gate.coordinator_paces(link.connected())
 
 
 def pace_alone(sim_ms):
@@ -1368,21 +1370,15 @@ def pace_alone(sim_ms):
     lost without a lease, a gate released after a silence, a coordinator too
     old to pace): never run ahead of real time on its own. During a lease
     hold the last gate bounds the worker instead."""
-    if coordinator_paces() or hold.active(time.monotonic()):
-        rt_guard.reset()
-        return
-    while True:
-        wait = rt_guard.wait_s(sim_ms, agent_step, time.monotonic())
-        if wait <= 0.0:
-            return
+    def wait(s):
         if not link.connected():
-            time.sleep(min(wait, 0.05))
-            continue
-        for msg in link.poll(min(wait, 0.05)):
-            handle(msg)
-        if coordinator_paces():
-            rt_guard.reset()
+            time.sleep(s)
             return
+        for msg in link.poll(s):
+            handle(msg)
+
+    dphys_runtime.self_pace(rt_guard, sim_ms, agent_step, time.monotonic,
+                            lambda: coordinator_paces() or hold.active(time.monotonic()), wait)
 
 
 def entity_report(name, node):
@@ -1472,7 +1468,7 @@ while True:
     # worker past the gate. A silent coordinator releases the gate, except
     # during a lease hold: then the worker waits at its gate, reconnecting,
     # until the restarted coordinator answers (or the hold runs out).
-    while (link.connected() or hold.active(time.monotonic())) and sim * 1000.0 >= gate_ms:
+    while (link.connected() or hold.active(time.monotonic())) and clock_gate.blocks(sim * 1000.0):
         if not link.connected():
             link.ensure()
             if not link.connected():
@@ -1482,7 +1478,7 @@ while True:
             handle(msg)
         if ((after_step or pending_own is not None
                 or any(op[0] in ("adopt", "swap_in", "prebuild") for op in ops))
-                and sim * 1000.0 < cap_ms):
+                and clock_gate.scene_step_ok(sim * 1000.0)):
             # A scene change needs one step to take effect, and a busy worker
             # must take that step to finish: waiting at the gate here would
             # hold it busy until the other workers' gates move, and when they
@@ -1492,7 +1488,7 @@ while True:
             break
         if not lease["fence"] and time.monotonic() - link.last_rx > 2.0:
             log("coordinator silent for 2 s; releasing the clock gate")
-            gate_ms = float("inf")
+            clock_gate.release()
             break
     if FAST:
         pace_alone(sim * 1000.0)
