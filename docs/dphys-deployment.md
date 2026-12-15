@@ -7,13 +7,17 @@ Status: December 2026. Nothing here is deployed, and
 - **Phase 2** is `feat/webots-r2027a-dphys-phase2` (#13). It holds the
   coordinator's lease hold, `merge_checkpoints.py` and the soak tools.
   The swarmhpc role is neuralmimicry/swarmhpc#398.
-- The current fork release is neuralmimicry/webots `nm-r2027a-acoustics-3`
-  (merge commit 61f6ef32, release run 49412860042). It is
+- The current fork release is neuralmimicry/webots `nm-r2027a-acoustics-4`
+  (merge commit 8f3f2cd7, release run 49482511083). It is `nm-r2027a-acoustics-3`
+  plus an ODE fix: the LCP solver's factorization update no longer loses its
+  digits for light bodies with small inertias, so the male connectome fly no
+  longer turns NaN when it lies passive (neuralmimicry/webots#8).
+  `nm-r2027a-acoustics-3` (merge commit 61f6ef32, release run 49412860042) is
   `nm-r2027a-acoustics-2` plus two fixes. The Hinge2Joint second-axis stops
   are now placed again when the joint axes are re-applied. A handoff
   teleports the body, and before this fix the fly's stops stayed at their
   pre-move place. Joint positions no longer jump by 2π above about
-  5.6 rad per step. The images pin its tarballs. The first soak ran on
+  5.6 rad per step. The images pin the acoustics-4 tarballs. The first soak ran on
   `nm-r2027a-acoustics-1`, the second on `nm-r2027a-acoustics-2`.
 - The soak below has not started. Current status: last section.
 
@@ -40,10 +44,10 @@ What users see does not change:
 | sm01 | amd64 | none in production; two workers in the soak | Gail's host; disabled in the balancer by default (`DEFAULT_HOSTS`) |
 
 Rules this design keeps:
-- Every worker runs the same fork build (`r2027a-acoustics-3`), because
+- Every worker runs the same fork build (`r2027a-acoustics-4`), because
   R2027a changed the controller wire format.
 - Nothing is installed on the hosts. Webots runs in rootless podman
-  containers from `localhost/webots-nm-runtime:r2027a-acoustics-3-{amd64,arm64}`.
+  containers from `localhost/webots-nm-runtime:r2027a-acoustics-4-{amd64,arm64}`.
 - No unattended restarts of production services. Restarts are quiet, gated
   on failover, and done one host at a time. NMC drains a host, maintains
   it, lets it rejoin and rebalances, through per-service hooks.
@@ -343,7 +347,7 @@ outside CI.
 - **Local build** (debugging only, never on a qc host):
   `scripts/dphys/images/build_runtime.sh TARBALL` builds natively. It
   checks `TARBALL.sha256`, tags
-  `localhost/webots-nm-runtime:r2027a-acoustics-3-<arch>[-<target>]` and
+  `localhost/webots-nm-runtime:r2027a-acoustics-4-<arch>[-<target>]` and
   runs the smoke test. `worker` also needs `--controllers` and
   `--aarnn-include`. `images/slurm_build.sh` was the phase-1 path on qc04
   and is superseded by CI.
@@ -361,7 +365,16 @@ outside CI.
   | `webots-nm-R2027a-aarch64.tar.xz` | `4218aca5b1d457c52a76e607bb94913a94b263f1be945733ec5e75e01c0bbe13` |
   | `webots-nm-R2027a-x86_64-ubuntu26.04.tar.xz` (native install on sm00, swarmhpc#397) | `478f6c4a1e4215a225f1c4bdfe6af56cf87b076acb8799197008876f918b2f7b` |
 
-- **Release tarballs, current.** neuralmimicry/webots `nm-r2027a-acoustics-3`
+- **Release tarballs, current.** neuralmimicry/webots `nm-r2027a-acoustics-4`
+  (merge commit 8f3f2cd7, release run 49482511083).
+
+  | Asset | sha256 |
+  |---|---|
+  | `webots-nm-R2027a-x86_64.tar.xz` (Ubuntu 24.04, the image base) | `f6349ad6c89efc097d83726944cedfe79efb876665175ab9415fe50e3e738df1` |
+  | `webots-nm-R2027a-aarch64.tar.xz` | `c0a10ff3fe236e093ce735053b68f28174bd35423f2262647ebf01792a157663` |
+  | `webots-nm-R2027a-x86_64-ubuntu26.04.tar.xz` (native install on sm00) | `23fa309992fdc7b14e0ca23cd5d75b8df763e151cdb4f5827b2c0c1ce5706953` |
+
+- **Release tarballs, previous.** neuralmimicry/webots `nm-r2027a-acoustics-3`
   (merge commit 61f6ef32, release run 49412860042).
 
   | Asset | sha256 |

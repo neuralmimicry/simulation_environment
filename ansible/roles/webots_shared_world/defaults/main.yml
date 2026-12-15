@@ -22,7 +22,7 @@ simulation_environment_webots_package_name: webots
 # world content must both be; the role refuses a mismatch.
 simulation_environment_webots_install_method: apt
 simulation_environment_webots_version: R2027a
-simulation_environment_webots_release_tag: nm-r2027a-acoustics-3
+simulation_environment_webots_release_tag: nm-r2027a-acoustics-4
 simulation_environment_webots_tarball_asset: webots-nm-R2027a-x86_64-ubuntu26.04.tar.xz
 simulation_environment_webots_tarball_url: "https://github.com/neuralmimicry/webots/releases/download/{{ simulation_environment_webots_release_tag }}/{{ simulation_environment_webots_tarball_asset }}"
 # Empty until the release is published; the tarball method refuses to run

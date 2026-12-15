@@ -125,10 +125,13 @@ the render time; set it to `true` (or drop it) to turn them back on.
 label file (contracts, counts, the network's sex and that both regexes match
 every label).
 
-Keep slot 09 in `simulation_environment_webots_held_back_slots` for now. The
-male body goes NaN within seconds when it lies passive on its abdomen and
-proboscis, and the female does not; the cause is in the physics engine, not the
-decoder (aarnn_rust ExecPlan, M7 results).
+Slot 09, like slot 06, stays in `simulation_environment_webots_held_back_slots`
+until the owner releases it (pace). The male body needs a Webots fork release
+with neuralmimicry/webots#8, pinned in the same change as this note: on earlier
+engines it goes NaN within seconds when it lies passive on its abdomen and
+proboscis. The cause was ODE's LCP factorization update losing every digit for
+his light bodies, not the body or the decoder (aarnn_rust ExecPlan, M7 results,
+D60).
 
 Neither a missing network nor a missing grant stalls the world; each robot
 talks to AARNN from its own worker thread.
