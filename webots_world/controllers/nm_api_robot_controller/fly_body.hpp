@@ -707,7 +707,7 @@ inline MnSpec resolve_mn_output(int row) {
 // Resolve a network output label. M4 MN labels are looked up in kMnOutputs; M2 labels are
 // matched by root id against mn_joint_map.csv; labels that carry a flight or proboscis MN
 // type (probes) select that class; anything else (DNs, interneurons) drives no muscle, and
-// an MN label found nowhere is inert ("unmapped").
+// an MN label found nowhere, well-formed or not, is inert ("unmapped").
 inline MnSpec resolve_label(const std::string &label) {
   const int table_row = mn_output_row(label);
   if (table_row >= 0)
@@ -761,7 +761,9 @@ inline MnSpec resolve_label(const std::string &label) {
       return spec;
     }
   }
-  if (parse_mn_label(label).ok)
+  // Any MN-prefixed label that no table resolves is inert and reported, malformed or not
+  // (a malformed one, such as an extra ':' field, would otherwise drop out unlogged).
+  if (parse_mn_label(label).ok || label.rfind("MN:", 0) == 0)
     spec.inert = "unmapped";
   return spec;
 }

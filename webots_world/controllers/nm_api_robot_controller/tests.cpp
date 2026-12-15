@@ -2407,6 +2407,17 @@ void test_fly_mn_decoder() {
        {{"unresolved_side", 182}, {"neck_direction_untabled", 33},
         {"abdomen_direction_untabled", 76}, {"leg_direction_untabled", 20},
         {"leg_muscle_unidentified", 10}}}};
+  // leg_of_motor and leg_is_right against a literal table, so the per-row leg check below
+  // does not rest on the decoder's own helper alone
+  const std::pair<const char *, flyt::Leg> legs[] = {
+      {"lf_fti", flyt::Leg::lf}, {"lm_fti", flyt::Leg::lm}, {"lh_fti", flyt::Leg::lh},
+      {"rf_fti", flyt::Leg::rf}, {"rm_fti", flyt::Leg::rm}, {"rh_fti", flyt::Leg::rh}};
+  for (const auto &[motor, leg] : legs) {
+    FLY_CHECK(flyt::leg_of_motor(motor) == leg);
+    FLY_CHECK(flyt::leg_is_right(leg) == (motor[0] == 'r'));
+  }
+  FLY_CHECK(flyt::leg_of_motor("rostrum_pitch") == flyt::Leg::count);
+  FLY_CHECK(flyt::leg_of_motor("lfx_fti") == flyt::Leg::count);
   for (int n = 0; n < 2; ++n) {
     const auto labels = m4_output_labels(kM4Nets[n]);
     const auto map = flyt::FlyMotorMap::from_labels(labels);
@@ -2482,6 +2493,8 @@ void test_fly_mn_decoder() {
             flyt::resolve_label(banc[0]).dataset == "banc");
   // an MN label in neither table is inert ("unmapped"); a DN label is not an MN
   FLY_CHECK(flyt::resolve_label("MN:XYZ1:L:123").inert == "unmapped");
+  // a malformed MN label (extra ':' field) is inert and reported too
+  FLY_CHECK(flyt::resolve_label("MN:XYZ1:a:b:L:123").inert == "unmapped");
   FLY_CHECK(flyt::resolve_label("DN:DNa01:L:123").inert.empty());
   // the male's MN2D annotated on muscle m4b follows its class (rostrum), flagged
   bool flagged = false;
