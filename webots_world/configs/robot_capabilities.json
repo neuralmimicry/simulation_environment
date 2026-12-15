@@ -26,10 +26,10 @@
     "AARNN_NETWORK_CELEGANS_02": "celegans",
     "AARNN_NETWORK_HEXAPOD_01": "hexapod",
     "AARNN_NETWORK_SHARED_SNN": "nao",
-    "AARNN_SLOT_06": "drosophila_banc",
+    "AARNN_SLOT_06": "drosophila_melanogaster_female",
     "AARNN_SLOT_07": "zebrafish",
     "AARNN_SLOT_08": "celegans",
-    "AARNN_SLOT_09": "drosophila_fafb",
+    "AARNN_SLOT_09": "drosophila_melanogaster_male",
     "AARNN_NETWORK_NAO_0": "nao"
   },
   "profiles": {
@@ -43,6 +43,16 @@
       "overflies_regions": ["land", "water"]
     },
     "drosophila_fafb": {
+      "mobility": "flight",
+      "accessible_regions": ["land", "air"],
+      "overflies_regions": ["land", "water"]
+    },
+    "drosophila_melanogaster_female": {
+      "mobility": "flight",
+      "accessible_regions": ["land", "air"],
+      "overflies_regions": ["land", "water"]
+    },
+    "drosophila_melanogaster_male": {
       "mobility": "flight",
       "accessible_regions": ["land", "air"],
       "overflies_regions": ["land", "water"]

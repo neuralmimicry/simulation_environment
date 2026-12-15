@@ -11,9 +11,11 @@
 //     -> activation a: first order, intermediate motor-unit kinetics (fly_muscles.hpp),
 //        stretched by sqrt(S) for the Froude-scaled body (D3)
 //     -> torque on each DOF the class moves: unit / MNs per side x gain x a, where `unit`
-//        is one side's full drive (body_spec.json "proboscis": 0.55 x stiffness x the
+//        is one side's full drive (body_spec*.json "proboscis": 0.55 x stiffness x the
 //        largest excursion from neutral, so a bilateral pair holds the far end of the range;
-//        decision D27). Torques add per DOF and are clamped to the motor's maxTorque.
+//        decision D27; the male's from his own spec, D58). Torques add per DOF and are
+//        clamped to the motor's maxTorque. MNs per side: the network's own count of that
+//        class on that side (M4 networks, D58), else the BANC count below.
 //
 // There is no musculoskeletal model of the proboscis, so no force-length or force-velocity
 // term and no moment-arm geometry: the gains below encode the joint actions measured by
@@ -84,10 +86,10 @@ inline int proboscis_effect_of(int proboscis_class) {
 }
 
 // One side's full drive on a proboscis DOF (model N m), or 0 for a non-proboscis DOF.
-inline double proboscis_unit(const std::string &motor) {
+inline double proboscis_unit(const std::string &motor, bool male = false) {
   for (int i = 0; i < kProboscisDofCount; ++i)
     if (motor == kProboscisDofs[i].motor)
-      return kProboscisDofs[i].muscle_torque_unit_model;
+      return motor_body(male).proboscis_unit_model[i];
   return 0.0;
 }
 
@@ -105,9 +107,12 @@ class FlyProboscisMuscles {
   };
 
   FlyProboscisMuscles() = default;
-  explicit FlyProboscisMuscles(const FlyMotorMap &map) { configure(map); }
+  explicit FlyProboscisMuscles(const FlyMotorMap &map, bool male = false) {
+    configure(map, male);
+  }
 
-  void configure(const FlyMotorMap &map) {
+  void configure(const FlyMotorMap &map, bool male = false) {
+    male_ = male;
     units_.clear();
     activation_.assign(map.outputs.size(), 0.0);
     for (std::size_t o = 0; o < map.outputs.size(); ++o) {
@@ -121,7 +126,7 @@ class FlyProboscisMuscles {
       const int e = proboscis_effect_of(spec.proboscis_class);
       if (e >= 0) {
         const auto &effect = kProboscisEffects[e];
-        const double n = std::max(1, effect.mns_per_side);
+        const double n = std::max(1, spec.pool > 0 ? spec.pool : effect.mns_per_side);
         for (const auto &action : effect.actions) {
           if (!action.motor)
             continue;
@@ -160,7 +165,7 @@ class FlyProboscisMuscles {
     for (int i = 0; i < kDofCount; ++i) {
       if (!touched[i])
         continue;
-      const double limit = kDofs[i].max_torque_model;
+      const double limit = motor_body(male_).dofs[i].max_torque_model;
       if (std::abs(torque[i]) > limit) {
         torque[i] = std::clamp(torque[i], -limit, limit);
         ++clamped_;
@@ -169,13 +174,14 @@ class FlyProboscisMuscles {
   }
 
  private:
-  static void add_term(Unit &unit, const std::string &motor, double gain) {
+  void add_term(Unit &unit, const std::string &motor, double gain) const {
     const int dof = dof_index(motor);
-    const double per_unit = proboscis_unit(motor) * gain;
+    const double per_unit = proboscis_unit(motor, male_) * gain;
     if (dof >= 0 && per_unit != 0.0)
       unit.terms.push_back({dof, per_unit});
   }
 
+  bool male_ = false;
   std::vector<Unit> units_;
   std::vector<double> activation_;
   std::size_t clamped_ = 0;

@@ -2262,6 +2262,529 @@ void test_fly_senses_dynamics() {
   FLY_CHECK(changed.empty());
 }
 
+// ---------------------------------------------------------------------------------------
+// M7: the M4 networks' motor decoder (drosophila_mn_muscles_v1 through mn_outputs_*.csv),
+// its population code and the per-sex muscle layer (D58).
+struct M4Net {
+  const char *dataset;
+  const char *csv;
+  const char *labels;
+  bool male;
+};
+const M4Net kM4Nets[2] = {
+    {"banc", "fly_data/mn_outputs_banc.csv",
+     "../../configs/drosophila_banc_bio_channel_labels.json", false},
+    {"malecns", "fly_data/mn_outputs_malecns.csv",
+     "../../configs/drosophila_malecns_bio_channel_labels.json", true}};
+
+std::vector<std::string> m4_output_labels(const M4Net &net) {
+  std::ifstream in(net.labels);
+  FLY_CHECK(in.good());
+  const auto doc = nlohmann::json::parse(in);
+  FLY_CHECK(doc["connectome_labels"]["motor_contract"].get<std::string>() ==
+            flyt::kFlyBioMotorContract);
+  return flyt::parse_fly_output_labels(doc);
+}
+
+std::vector<std::string> split_words(const std::string &text) {
+  std::vector<std::string> out;
+  std::istringstream in(text);
+  for (std::string w; in >> w;)
+    out.push_back(w);
+  return out;
+}
+
+void test_fly_mn_outputs_match_sources() {
+  // the compiled table is both CSVs, row for row, in each network's output order
+  int row = 0;
+  for (const auto &net : kM4Nets) {
+    const auto csv = read_csv(net.csv);
+    const auto &head = csv[0];
+    auto col = [&](const char *name) {
+      const auto it = std::find(head.begin(), head.end(), name);
+      assert(it != head.end());
+      return static_cast<std::size_t>(it - head.begin());
+    };
+    const auto labels = m4_output_labels(net);
+    FLY_CHECK(labels.size() + 1 == csv.size());
+    for (std::size_t i = 1; i < csv.size(); ++i, ++row) {
+      const auto &r = flyt::kMnOutputs[row];
+      const auto &c = csv[i];
+      FLY_CHECK(std::string(r.dataset) == net.dataset);
+      FLY_CHECK(c[col("output_index")] == std::to_string(i - 1));
+      FLY_CHECK(c[col("label")] == r.label && c[col("cell_type")] == r.cell_type &&
+                c[col("side")] == r.side && c[col("effector")] == r.effector &&
+                c[col("peripheral_target")] == r.peripheral_target &&
+                c[col("dofs")] == r.dofs && c[col("model_units")] == r.model_units &&
+                c[col("class")] == r.cls && c[col("action")] == r.action &&
+                c[col("confidence")] == r.confidence);
+      FLY_CHECK(labels[i - 1] == r.label);
+      FLY_CHECK(flyt::mn_output_row(r.label) == row);
+    }
+  }
+  FLY_CHECK(row == flyt::kMnOutputRows);
+  FLY_CHECK(flyt::mn_output_row("MN:nothing:L:1") == -1);
+  // the per-sex motor constants are the body specs'
+  for (int sex = 0; sex < 2; ++sex) {
+    std::ifstream in(sex ? "../../protos/meshes/drosophila_melanogaster/body_spec_male.json"
+                         : "../../protos/meshes/drosophila_melanogaster/body_spec.json");
+    FLY_CHECK(in.good());
+    const auto spec = nlohmann::json::parse(in);
+    const auto &b = flyt::motor_body(sex == 1);
+    FLY_CHECK(spec["sex"].get<std::string>() == b.sex);
+    FLY_CHECK(near(spec["total_mass_real_g"].get<double>(), b.mass_real_g, 1e-15));
+    for (int k = 0; k < 3; ++k) {
+      FLY_CHECK(near(spec["com_real_mm"][k].get<double>(), b.com_real_mm[k], 1e-12));
+      FLY_CHECK(near(spec["wing"]["hinge_left_real_mm"][k].get<double>(),
+                     b.wing_hinge_left_real_mm[k], 1e-12));
+      FLY_CHECK(near(spec["wing"]["hinge_right_real_mm"][k].get<double>(),
+                     b.wing_hinge_right_real_mm[k], 1e-12));
+    }
+    FLY_CHECK(near(spec["wing"]["length_real_mm"].get<double>(), b.wing_length_real_mm, 1e-12));
+    const auto &strips = spec["wing"]["strips_real_mm"];
+    FLY_CHECK(strips.size() == static_cast<std::size_t>(flyt::kWingStrips));
+    for (int i = 0; i < flyt::kWingStrips; ++i)
+      FLY_CHECK(near(strips[i][0].get<double>(), b.wing_strips_real_mm[i][0], 1e-12) &&
+                near(strips[i][1].get<double>(), b.wing_strips_real_mm[i][1], 1e-12));
+    int d = 0;
+    for (const auto &j : spec["dofs"]) {
+      if (!j.contains("motor") || !j["motor"].is_string())
+        continue;  // passive tarsal joints
+      FLY_CHECK(j["motor"].get<std::string>() == flyt::kDofs[d].motor);
+      FLY_CHECK(near(j["max_torque_model"].get<double>(), b.dofs[d].max_torque_model, 1e-15));
+      FLY_CHECK(near(j["stiffness_model"].get<double>(), b.dofs[d].stiffness_model, 1e-15));
+      ++d;
+    }
+    FLY_CHECK(d == flyt::kDofCount);
+    const auto &pd = spec["proboscis"]["dofs"];
+    for (int i = 0; i < flyt::kProboscisDofCount; ++i)
+      FLY_CHECK(near(pd[i]["muscle_torque_unit_model"].get<double>(), b.proboscis_unit_model[i],
+                     1e-15));
+    // D30: the male's legs are the female model at the length ratio (forces x r^3)
+    const double r = sex ? spec["muscles"]["length_ratio_to_reference"].get<double>() : 1.0;
+    FLY_CHECK(near(b.muscle_length_ratio, r, 1e-15));
+    FLY_CHECK(near(b.muscle_force_ratio, r * r * r, 1e-15));
+    FLY_CHECK(near(b.length_ratio, spec["length_ratio_to_female"].get<double>(), 1e-15));
+  }
+  FLY_CHECK(flyt::motor_body(true).muscle_length_ratio < 1.0);
+}
+
+void test_fly_mn_label_parsing() {
+  auto p = flyt::parse_mn_label("MN:DProN5:R:720575941530511747");
+  FLY_CHECK(p.ok && p.type == "DProN5" && p.cls.empty() && p.side == "right" &&
+            p.id == "720575941530511747");
+  p = flyt::parse_mn_label("MN:MNx02:MNx:L:10047");  // male CNS: class token, short id
+  FLY_CHECK(p.ok && p.type == "MNx02" && p.cls == "MNx" && p.side == "left" && p.id == "10047");
+  p = flyt::parse_mn_label("MN:Ti-extensor-MN:R:800158");
+  FLY_CHECK(p.ok && p.type == "Ti-extensor-MN" && p.side == "right" && p.id == "800158");
+  p = flyt::parse_mn_label("MN:EFFabg10:U:720575941000000001");
+  FLY_CHECK(p.ok && p.side == "unresolved");
+  for (const char *bad : {"", "MN:", "MN:a:L", "MN::L:1", "MN:a::L:1", "MN:a:Q:1", "MN:a:l:1",
+                          "MN:a:L:", "MN:a:L:12x", "MN:a:b:c:L:1", "mn:a:L:1",
+                          "dros_o_005_720575941493231536", "DN:a:L:1"})
+    FLY_CHECK(!flyt::parse_mn_label(bad).ok);
+  // every table label parses, and its side and class agree with the table's
+  for (int r = 0; r < flyt::kMnOutputRows; ++r) {
+    const auto &row = flyt::kMnOutputs[r];
+    const auto parsed = flyt::parse_mn_label(row.label);
+    FLY_CHECK(parsed.ok && parsed.side == row.side);
+    FLY_CHECK(parsed.cls.empty() || parsed.cls == row.cls);
+  }
+}
+
+// Resolution of every output of both networks, by one decoder.
+void test_fly_mn_decoder() {
+  struct Expect {
+    std::size_t leg, wing, proboscis, none, direct;
+    std::map<std::string, std::size_t> inert;
+  };
+  const Expect expect[2] = {
+      {357, 60, 57, 253, 78,
+       {{"unresolved_side", 111}, {"neck_direction_untabled", 49},
+        {"abdomen_direction_untabled", 57}, {"leg_direction_untabled", 34},
+        {"wing_class_unknown", 2}}},
+      {347, 52, 44, 321, 73,
+       {{"unresolved_side", 182}, {"neck_direction_untabled", 33},
+        {"abdomen_direction_untabled", 76}, {"leg_direction_untabled", 20},
+        {"leg_muscle_unidentified", 10}}}};
+  // leg_of_motor and leg_is_right against a literal table, so the per-row leg check below
+  // does not rest on the decoder's own helper alone
+  const std::pair<const char *, flyt::Leg> legs[] = {
+      {"lf_fti", flyt::Leg::lf}, {"lm_fti", flyt::Leg::lm}, {"lh_fti", flyt::Leg::lh},
+      {"rf_fti", flyt::Leg::rf}, {"rm_fti", flyt::Leg::rm}, {"rh_fti", flyt::Leg::rh}};
+  for (const auto &[motor, leg] : legs) {
+    FLY_CHECK(flyt::leg_of_motor(motor) == leg);
+    FLY_CHECK(flyt::leg_is_right(leg) == (motor[0] == 'r'));
+  }
+  FLY_CHECK(flyt::leg_of_motor("rostrum_pitch") == flyt::Leg::count);
+  FLY_CHECK(flyt::leg_of_motor("lfx_fti") == flyt::Leg::count);
+  for (int n = 0; n < 2; ++n) {
+    const auto labels = m4_output_labels(kM4Nets[n]);
+    const auto map = flyt::FlyMotorMap::from_labels(labels);
+    FLY_CHECK(map.outputs.size() == labels.size());
+    FLY_CHECK(map.leg == expect[n].leg && map.wing == expect[n].wing &&
+              map.proboscis == expect[n].proboscis && map.none == expect[n].none);
+    std::size_t inert = 0, direct = 0;
+    for (const auto &[reason, outputs] : map.inert) {
+      FLY_CHECK(expect[n].inert.count(reason) && expect[n].inert.at(reason) == outputs.size());
+      inert += outputs.size();
+    }
+    FLY_CHECK(inert == map.none && map.inert.size() == expect[n].inert.size());
+    for (std::size_t o = 0; o < labels.size(); ++o) {
+      const auto &spec = map.outputs[o];
+      FLY_CHECK(spec.table_row >= 0);
+      const auto &row = flyt::kMnOutputs[spec.table_row];
+      FLY_CHECK(labels[o] == row.label && spec.dataset == kM4Nets[n].dataset);
+      FLY_CHECK(spec.side == row.side && spec.root_id == flyt::parse_mn_label(row.label).id);
+      FLY_CHECK((spec.effector == flyt::Effector::none) == !spec.inert.empty());
+      const std::string side = row.side, effector = row.effector, target = row.peripheral_target;
+      const auto dofs = split_words(row.dofs), units = split_words(row.model_units);
+      if (side == "unresolved") {
+        FLY_CHECK(spec.inert == "unresolved_side");
+        continue;
+      }
+      if (effector == "leg_muscle" && !dofs.empty()) {
+        // the leg is the one the CSV's DOFs name, on the MN's own side
+        FLY_CHECK(spec.leg == flyt::leg_of_motor(dofs[0]) || spec.inert == "leg_direction_untabled");
+        if (spec.effector == flyt::Effector::leg_muscle)
+          FLY_CHECK(flyt::leg_is_right(spec.leg) == (side == "right"));
+        if (!units.empty()) {
+          FLY_CHECK(spec.effector == flyt::Effector::leg_muscle && spec.direct_dof < 0);
+          FLY_CHECK(spec.muscles.size() == units.size());
+          for (std::size_t k = 0; k < units.size(); ++k)
+            FLY_CHECK(flyt::kMuscles[spec.muscles[k]].name == units[k]);
+        } else if (target == "femur_reductor_muscle") {
+          FLY_CHECK(spec.inert == "leg_direction_untabled");
+        } else {
+          FLY_CHECK(spec.effector == flyt::Effector::leg_muscle && spec.muscles.empty());
+          FLY_CHECK(dofs.size() == 1 && spec.direct_dof == flyt::dof_index(dofs[0]));
+          const double sign = target == "tarsus_levator_muscle" ? -1.0 : 1.0;
+          FLY_CHECK(dofs[0].substr(2) == "_tita" && spec.direct_sign == sign);
+          ++direct;
+        }
+        const bool fast = spec.cell_type.find("FETi") != std::string::npos;
+        const bool slow = spec.cell_type.find("SETi") != std::string::npos;
+        FLY_CHECK(spec.kinetics == (fast   ? flyt::MnKinetics::fast
+                                    : slow ? flyt::MnKinetics::slow
+                                           : flyt::MnKinetics::intermediate));
+      } else if (effector == "leg_muscle") {
+        FLY_CHECK(spec.inert == "leg_muscle_unidentified");
+      } else if (effector == "wing") {
+        if (spec.effector == flyt::Effector::wing)
+          FLY_CHECK(spec.flight_class == flyt::flight_class_named(row.cls));
+        else
+          FLY_CHECK(std::string(row.cls).empty() && spec.inert == "wing_class_unknown");
+      } else if (effector == "proboscis") {
+        FLY_CHECK(spec.effector == flyt::Effector::proboscis &&
+                  spec.proboscis_class == flyt::proboscis_class_named(row.cls));
+      } else {
+        FLY_CHECK(spec.inert == effector + "_direction_untabled");
+      }
+    }
+    FLY_CHECK(direct == expect[n].direct);
+  }
+  // one decoder for both sexes: each network's labels are absent from the other's table
+  // rows, and an M4 label wins over the root-id path
+  const auto banc = m4_output_labels(kM4Nets[0]);
+  const auto male = m4_output_labels(kM4Nets[1]);
+  for (const auto &l : banc)
+    FLY_CHECK(std::find(male.begin(), male.end(), l) == male.end());
+  FLY_CHECK(flyt::resolve_label(male[0]).dataset == "malecns" &&
+            flyt::resolve_label(banc[0]).dataset == "banc");
+  // an MN label in neither table is inert ("unmapped"); a DN label is not an MN
+  FLY_CHECK(flyt::resolve_label("MN:XYZ1:L:123").inert == "unmapped");
+  // a malformed MN label (extra ':' field) is inert and reported too
+  FLY_CHECK(flyt::resolve_label("MN:XYZ1:a:b:L:123").inert == "unmapped");
+  FLY_CHECK(flyt::resolve_label("DN:DNa01:L:123").inert.empty());
+  // the male's MN2D annotated on muscle m4b follows its class (rostrum), flagged
+  bool flagged = false;
+  for (const auto &l : male) {
+    const auto s = flyt::resolve_label(l);
+    if (s.peripheral_target == "proboscis_m4b_muscle" && s.cell_type.find("MN2D") == 0) {
+      FLY_CHECK(s.proboscis_class == flyt::proboscis_class_of("MN2D"));
+      FLY_CHECK(s.flags.find("TARGET_CLASS_CONFLICT") != std::string::npos);
+      flagged = true;
+    }
+  }
+  FLY_CHECK(flagged);
+}
+
+// Each MN drives its own muscle only: driven alone, a leg MN moves only the DOFs its
+// muscle spans on its own leg, a wing MN only its class on its side, a proboscis MN only
+// its class's joints, and an inert MN nothing.
+void test_fly_mn_own_muscles_only() {
+  const std::vector<double> q = neutral_q(), qdot(flyt::kDofCount, 0.0);
+  for (const auto &net : kM4Nets) {
+    const auto labels = m4_output_labels(net);
+    const auto map = flyt::FlyMotorMap::from_labels(labels);
+    std::vector<double> excite(labels.size(), 0.0);
+    {
+      flyt::FlyLegMuscles legs(map, net.male);
+      const auto tau = leg_torque(legs, excite, 20);
+      FLY_CHECK(std::all_of(tau.begin(), tau.end(), [](double v) { return v == 0.0; }));
+    }
+    for (std::size_t o = 0; o < labels.size(); ++o) {
+      const auto &spec = map.outputs[o];
+      excite.assign(labels.size(), 0.0);
+      excite[o] = 1.0;
+      flyt::FlyLegMuscles legs(map, net.male);
+      const auto tau = leg_torque(legs, excite, 15);
+      std::set<std::size_t> allowed;
+      if (spec.direct_dof >= 0)
+        allowed.insert(static_cast<std::size_t>(spec.direct_dof));
+      for (int m : spec.muscles)
+        for (int d = 0; d < flyt::kMuscles[m].dof_count; ++d)
+          allowed.insert(dof(flyt::leg_dof(spec.leg, flyt::kMuscles[m].dofs[d].dof)));
+      bool moved = false;
+      for (std::size_t i = 0; i < tau.size(); ++i) {
+        if (!allowed.count(i))
+          FLY_CHECK(tau[i] == 0.0);
+        moved = moved || tau[i] != 0.0;
+      }
+      FLY_CHECK(moved == (spec.effector == flyt::Effector::leg_muscle));
+      for (std::size_t i : allowed)  // the MN's own leg
+        FLY_CHECK(std::string(flyt::kDofs[i].motor).substr(0, 2) ==
+                  flyt::kLegPrefix[static_cast<int>(spec.leg)]);
+      if (spec.direct_dof >= 0)  // tarsal muscles: the tabled direction
+        FLY_CHECK(tau[static_cast<std::size_t>(spec.direct_dof)] * spec.direct_sign > 0.0);
+      // proboscis
+      flyt::FlyProboscisMuscles prob(map, net.male);
+      std::vector<double> ptau(flyt::kDofCount, 0.0);
+      for (int s = 0; s < 15; ++s) {
+        std::fill(ptau.begin(), ptau.end(), 0.0);
+        prob.step(excite, 8.0, ptau.data());
+      }
+      const bool positioning = spec.effector == flyt::Effector::proboscis &&
+                               flyt::proboscis_effect_of(spec.proboscis_class) >= 0 &&
+                               std::string(flyt::kProboscisMuscles[spec.proboscis_class].name) !=
+                                   "MN8";
+      std::size_t touched = 0;
+      for (int i = 0; i < flyt::kDofCount; ++i)
+        if (ptau[static_cast<std::size_t>(i)] != 0.0) {
+          ++touched;
+          FLY_CHECK(flyt::proboscis_unit(flyt::kDofs[i].motor) > 0.0);
+        }
+      FLY_CHECK((touched > 0) == positioning);
+      FLY_CHECK((prob.activation(o) > 0.0) == (spec.effector == flyt::Effector::proboscis));
+      // wings
+      flyt::FlyWingMuscles wings(map);
+      wings.set_sex(net.male);
+      wings.configure(map);
+      for (int s = 0; s < 15; ++s)
+        wings.step(excite, 8.0);
+      const bool wing = spec.effector == flyt::Effector::wing;
+      const bool power = wing && flyt::kFlightMuscles[static_cast<std::size_t>(spec.flight_class)]
+                                         .group == flyt::FlightGroup::power;
+      FLY_CHECK((wings.power() > 0.0) == power);
+      for (int right = 0; right < 2; ++right)
+        for (std::size_t c = 0; c < flyt::kFlightMuscles.size(); ++c) {
+          const bool own = wing && !power && static_cast<int>(c) == spec.flight_class &&
+                           (right == 1) == (spec.side == "right");
+          FLY_CHECK((wings.activation(right == 1, static_cast<int>(c)) > 0.0) == own);
+        }
+    }
+  }
+}
+
+// Population code: the MNs of a muscle share its peak force (D58).
+void test_fly_mn_population_code() {
+  for (int n = 0; n < 2; ++n) {
+    const auto labels = m4_output_labels(kM4Nets[n]);
+    const auto map = flyt::FlyMotorMap::from_labels(labels);
+    std::map<std::pair<int, int>, std::vector<std::size_t>> pools;
+    for (std::size_t o = 0; o < map.outputs.size(); ++o) {
+      const auto &s = map.outputs[o];
+      FLY_CHECK(s.shares.size() == s.muscles.size());
+      for (std::size_t k = 0; k < s.muscles.size(); ++k)
+        pools[{static_cast<int>(s.leg), s.muscles[k]}].push_back(o);
+    }
+    FLY_CHECK(!pools.empty());
+    for (const auto &[key, members] : pools) {
+      double total = 0.0;
+      for (std::size_t o : members) {
+        const auto &s = map.outputs[o];
+        for (std::size_t k = 0; k < s.muscles.size(); ++k)
+          if (s.muscles[k] == key.second)
+            total += s.shares[k];
+        FLY_CHECK(s.pool == static_cast<int>(members.size()));
+      }
+      FLY_CHECK(near(total, 1.0, 1e-12));
+    }
+    // the tibia extensor of every leg: FETi 0.9 / SETi 0.1 (BANC); the male CNS types it
+    // only as "Ti extensor MN", so its two MNs share equally
+    const int ext = flyt::muscle_index("LFTibia_extensor_93932");
+    for (int leg = 0; leg < 6; ++leg) {
+      const auto &members = pools[{leg, ext}];
+      FLY_CHECK(members.size() == 2);
+      for (std::size_t o : members) {
+        const auto &s = map.outputs[o];
+        const double want = n == 1 ? 0.5 : s.kinetics == flyt::MnKinetics::fast ? 0.9 : 0.1;
+        FLY_CHECK(near(s.shares[0], want, 1e-12));
+      }
+    }
+  }
+  // recruitment: one MN of the lf tibia flexor pool gives 1/n of the whole pool's torque,
+  // and the whole pool at full activation stays within the muscle's peak force
+  const auto labels = m4_output_labels(kM4Nets[0]);
+  const auto map = flyt::FlyMotorMap::from_labels(labels);
+  const int flex = flyt::muscle_index("LFTibia_flex_93434");
+  std::vector<std::size_t> pool;
+  for (std::size_t o = 0; o < map.outputs.size(); ++o)
+    if (map.outputs[o].leg == flyt::Leg::lf && map.outputs[o].muscles.size() == 1 &&
+        map.outputs[o].muscles[0] == flex)
+      pool.push_back(o);
+  FLY_CHECK(pool.size() == 17);  // 12 accessory + 5 tibia flexor MNs (BANC v888)
+  std::vector<double> one(labels.size(), 0.0), all(labels.size(), 0.0);
+  one[pool[0]] = 1.0;
+  for (std::size_t o : pool)
+    all[o] = 1.0;
+  const auto t1 = leg_torque(map, one, 400);
+  flyt::FlyLegMuscles legs(map);
+  const auto ta = leg_torque(legs, all, 400);
+  const std::size_t fti = dof("lf_fti");
+  FLY_CHECK(ta[fti] > 0.0 && near(t1[fti], ta[fti] / 17.0, 1e-9 * std::fabs(ta[fti])));
+  double force = 0.0;
+  for (std::size_t u = 0; u < legs.units(); ++u)
+    if (legs.unit(u).muscle == flex && legs.unit(u).leg == flyt::Leg::lf)
+      force += legs.unit(u).reading.force_uN;
+  FLY_CHECK(force > 0.0 && force <= flyt::kMuscles[flex].peak_force_uN * (1.0 + 1e-9));
+  // the lf long tendon muscle (8 MNs) at full drive gives the whole muscle's unit on lf_tita
+  std::vector<double> ltm(labels.size(), 0.0);
+  std::size_t n_ltm = 0;
+  for (std::size_t o = 0; o < map.outputs.size(); ++o)
+    if (map.outputs[o].peripheral_target == "long_tendon_muscle" &&
+        map.outputs[o].leg == flyt::Leg::lf) {
+      ltm[o] = 1.0;
+      ++n_ltm;
+    }
+  FLY_CHECK(n_ltm == 8);
+  const std::size_t tita = dof("lf_tita");
+  const double unit = flyt::direct_muscle_unit(static_cast<int>(tita), 1.0, false);
+  const auto tl = leg_torque(map, ltm, 600);
+  FLY_CHECK(unit > 0.0 && tl[tita] > 0.99 * std::min(unit, flyt::kDofs[tita].max_torque_model));
+  // proboscis: the right MN3 pool has 3 MNs in BANC v888 (m3l x2, m3m), the left 2
+  for (const auto &s : map.outputs)
+    if (s.effector == flyt::Effector::proboscis &&
+        std::string(flyt::kProboscisMuscles[s.proboscis_class].name) == "MN3")
+      FLY_CHECK(s.pool == (s.side == "right" ? 3 : 2));
+  // ... and each whole pool gives its class's full one-side drive, whatever its size: the
+  // BANC right MN3 pool (3 MNs) and left (2), and the male's 3 + 3, all reach -1 x the
+  // haustellum unit
+  for (const auto &net : kM4Nets) {
+    const auto net_map = flyt::FlyMotorMap::from_labels(m4_output_labels(net));
+    const flyt::FlyProboscisMuscles prob(net_map, net.male);
+    const int haus = flyt::dof_index("haustellum_pitch");
+    const double haus_unit = flyt::proboscis_unit("haustellum_pitch", net.male);
+    double sum[2] = {0.0, 0.0};
+    int members[2] = {0, 0};
+    for (const auto &unit : prob.units()) {
+      if (std::string(flyt::kProboscisMuscles[unit.cls].name) != "MN3")
+        continue;
+      ++members[unit.right ? 1 : 0];
+      for (const auto &term : unit.terms)
+        if (term.dof == haus)
+          sum[unit.right ? 1 : 0] += term.per_unit;
+    }
+    FLY_CHECK(haus_unit > 0.0 && members[0] > 0 && members[1] > 0);
+    for (int side = 0; side < 2; ++side)
+      FLY_CHECK(near(sum[side], -haus_unit, 1e-12 * haus_unit));
+  }
+}
+
+// The male body: his own muscle constants, never the female's (D58).
+void test_fly_muscles_per_sex() {
+  const auto labels = m4_output_labels(kM4Nets[0]);
+  const auto map = flyt::FlyMotorMap::from_labels(labels);
+  const double r = flyt::motor_body(true).muscle_length_ratio;
+  // a few leg MNs at half drive: every torque of the male is the female's x r^4 (D30)
+  std::vector<double> excite(labels.size(), 0.0);
+  int picked = 0;
+  for (std::size_t o = 0; o < map.outputs.size() && picked < 12; ++o)
+    if (map.outputs[o].effector == flyt::Effector::leg_muscle && map.outputs[o].direct_dof < 0 &&
+        o % 7 == 0) {
+      excite[o] = 0.5;
+      ++picked;
+    }
+  FLY_CHECK(picked == 12);
+  flyt::FlyLegMuscles female(map, false), male(map, true);
+  FLY_CHECK(!female.male() && male.male());
+  const auto tf = leg_torque(female, excite, 60);
+  const auto tm = leg_torque(male, excite, 60);
+  int nonzero = 0;
+  for (std::size_t i = 0; i < tf.size(); ++i) {
+    FLY_CHECK(near(tm[i], tf[i] * std::pow(r, 4), 1e-9 * std::fabs(tf[i]) + 1e-30));
+    nonzero += tf[i] != 0.0;
+  }
+  FLY_CHECK(nonzero > 4);
+  // tarsal muscles: each sex's joint spring sets the drive
+  const int tita = flyt::dof_index("lf_tita");
+  FLY_CHECK(near(flyt::direct_muscle_unit(tita, 1.0, true) / flyt::direct_muscle_unit(tita, 1.0, false),
+                 flyt::kDofPassiveMale[tita].stiffness_model /
+                     flyt::kDofPassiveFemale[tita].stiffness_model,
+                 1e-12));
+  // a whole leg's muscles at full drive stay within the male motors' rating (the clamps are
+  // the male's, kDofPassiveMale; muscles and ratings both scale as r^4)
+  std::vector<double> full(labels.size(), 0.0);
+  for (std::size_t o = 0; o < map.outputs.size(); ++o)
+    if (map.outputs[o].leg == flyt::Leg::rm)
+      full[o] = 1.0;
+  flyt::FlyLegMuscles hard(map, true);
+  const auto th = leg_torque(hard, full, 300);
+  for (int i = 0; i < flyt::kDofCount; ++i)
+    FLY_CHECK(std::fabs(th[static_cast<std::size_t>(i)]) <=
+              flyt::kDofPassiveMale[i].max_torque_model * (1.0 + 1e-12));
+  // proboscis: the male's own torque units
+  std::vector<double> mn9(labels.size(), 0.0);
+  for (std::size_t o = 0; o < map.outputs.size(); ++o)
+    if (map.outputs[o].effector == flyt::Effector::proboscis &&
+        std::string(flyt::kProboscisMuscles[map.outputs[o].proboscis_class].name) == "MN9")
+      mn9[o] = 1.0;
+  double p[2] = {0.0, 0.0};
+  for (int sex = 0; sex < 2; ++sex) {
+    flyt::FlyProboscisMuscles prob(map, sex == 1);
+    std::vector<double> t(flyt::kDofCount, 0.0);
+    for (int s = 0; s < 200; ++s) {
+      std::fill(t.begin(), t.end(), 0.0);
+      prob.step(mn9, 8.0, t.data());
+    }
+    p[sex] = t[dof("rostrum_pitch")];
+  }
+  FLY_CHECK(p[0] > 0.0 && near(p[1] / p[0], flyt::kProboscisUnitMale[0] / flyt::kProboscisUnitFemale[0],
+                               1e-9));
+  // wings: the male beats faster (Froude-similar, D30) and hovers on his own wing and mass
+  const auto hm = flyt::hover_kinematics(true);
+  FLY_CHECK(near(hm.frequency_hz, flyt::HoverKinematics{}.frequency_hz /
+                                      std::sqrt(flyt::motor_body(true).length_ratio),
+                 1e-12));
+  FLY_CHECK(near(flyt::hover_kinematics(false).frequency_hz, 218.0, 1e-12));
+  for (int sex = 0; sex < 2; ++sex) {
+    const auto &fly = flyt::motor_body(sex == 1);
+    const auto hover = flyt::hover_kinematics(sex == 1);
+    flyt::FlyWingMuscles wm(flyt::FlyMotorMap{}, hover);
+    for (std::size_t c = 0; c < flyt::kFlightMuscles.size(); ++c)
+      for (bool right : {false, true})
+        wm.set_activation(right, static_cast<int>(c), flyt::kFlightMuscles[c].hover_activation);
+    wm.set_power(hover.power_excitation);
+    const double s = flyt::kBodyScale * 1e-3;
+    const flyt::Vec3 com{fly.com_real_mm[0] * s, fly.com_real_mm[1] * s, fly.com_real_mm[2] * s};
+    flyt::Vec3 force{0, 0, 0}, moment{0, 0, 0};
+    for (int side = 0; side < 2; ++side) {
+      const auto f = flyt::wing_force(wm.envelope(side == 1), side == 1, hover, {}, {}, 32, 4, fly);
+      const double *h = side ? fly.wing_hinge_right_real_mm : fly.wing_hinge_left_real_mm;
+      const flyt::Vec3 hinge{h[0] * s, h[1] * s, h[2] * s};
+      force = flyt::v_add(force, f.force);
+      moment = flyt::v_add(moment,
+                           flyt::v_add(f.moment, flyt::v_cross(flyt::v_sub(hinge, com), f.force)));
+    }
+    const double weight = fly.mass_real_g * 1e-3 * std::pow(flyt::kBodyScale, 3) * 9.81;
+    const double tilt = flyt::deg(hover.stroke_plane_deg);
+    const double lift = force[0] * std::sin(tilt) + force[2] * std::cos(tilt);
+    FLY_CHECK(lift / weight > 0.9 && lift / weight < 1.3);
+    const double span = fly.wing_length_real_mm * flyt::kBodyScale * 1e-3;
+    FLY_CHECK(std::fabs(moment[1]) / (weight * span) < 0.01);
+  }
+}
+
 int main() {
   using nm_webots::InjectionResult;
 
@@ -2387,6 +2910,12 @@ int main() {
   test_fly_ingestion_lobe();
   test_fly_sense_input_checks();
   test_fly_senses_dynamics();
+  test_fly_mn_outputs_match_sources();
+  test_fly_mn_label_parsing();
+  test_fly_mn_decoder();
+  test_fly_mn_own_muscles_only();
+  test_fly_mn_population_code();
+  test_fly_muscles_per_sex();
   std::cout << "fly muscle layer and senses: " << g_fly_checks << " checks passed" << std::endl;
   std::cout << "nm_api_robot_controller tests passed" << std::endl;
 }

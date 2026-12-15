@@ -86,19 +86,49 @@ the scene; see the pace notes below.
 | `AARNN_NETWORK_SHARED_SNN` | NAO+, room play area | `neuralmimicry-shared-snn` | 32/16 |
 | `AARNN_NETWORK_NAO_0` | NAO+, room play area | `nao_0` | 403/65 (NAO+ device labels) |
 | `AARNN_NETWORK_CELEGANS_01` | C. elegans, agar | `celegans_0` | 24/96 |
-| `AARNN_SLOT_06` | Drosophila (BANC), orchard | `drosophila_banc_0` | 418/48 |
-| `AARNN_SLOT_09` | Drosophila (FAFB), orchard | `drosophila_fafb_0` | 418/48 |
+| `AARNN_SLOT_06` | Drosophila female (`DrosophilaMelanogaster`), orchard | `drosophila_banc_bio_0` (BANC v888) | 498/727 |
+| `AARNN_SLOT_09` | Drosophila male (`DrosophilaMelanogasterMale`), orchard | `drosophila_malecns_bio_0` (male CNS v1.0) | 502/764 |
 | `AARNN_SLOT_07` | Zebrafish, stream | `zebrafish_0` | 32/32 |
 
 The shared SNN's NAO uses `sensory_encoder: nao_senses_v1` and
 `motor_decoder: nao_descending_v1`; `nao_0` uses its network's own NAO+ device
-labels (`nao_proto_labels_v1`/`nao_proto_joints_v1`); the other bodies use
-their AARNN `DeviceMapper` channels. All six networks run in the one distributed AARNN
+labels (`nao_proto_labels_v1`/`nao_proto_joints_v1`); the two flies are driven
+by their connectome networks' own labels (`drosophila_senses_v1` in,
+`drosophila_mn_muscles_v1` out, below); the other bodies use their AARNN
+`DeviceMapper` channels. All six networks run in the one distributed AARNN
 engine, which places each across the qc/sm workers. The second worm, the
 hexapod and slot 08 stay unbound and are removed from the physics scene.
 `nao_0` and the four fleet bindings sample every 250 ms instead of the fleet-wide 100 ms
 (`inference_interval_ms` per binding), which keeps their added API load to
 about 40 requests/s.
+
+The flies in slots 06 and 09 are the biomimetic bodies (aarnn_rust
+`docs/execplans/biomimetic-drosophila.md`, M7): a female and a male
+`DrosophilaMelanogaster` with Hinge2 leg joints, each embodying a network
+imported from a connectome of its own sex. `channel_labels` names the network's
+label file in `webots_world/configs` (`drosophila_banc_bio_channel_labels.json`,
+`drosophila_malecns_bio_channel_labels.json`, byte copies of the aarnn_rust M4
+files). The sensory labels are the `drosophila_senses_v1` channels
+(`dros_s_<class>_...`); every output is a motor neuron, labelled
+`MN:<type>[:<class>]:<L|R|U>:<id>`. The `drosophila_mn_muscles_v1` decoder looks
+each label up in its network's `mn_outputs` table and drives that MN's own muscle
+on its own side: leg MNs through the muscle model (several MNs of one muscle share
+its peak force), wing MNs through their flight-muscle class, proboscis MNs through
+their class. MNs with an unresolved side, or a muscle the body does not model
+yet (neck, abdomen, femur reductor), stay inert, and the controller logs them
+once per reason. The male body uses his own muscle constants (0.88 x the
+female's length). The controller matches each regex against the whole label, so
+the actuator regex is `^MN:.*$`. `fly_eyes: false` leaves the flies' compound-eye
+cameras off: neither network has eye channels, so this blinds nothing and saves
+the render time; set it to `true` (or drop it) to turn them back on.
+`scripts/check_shared_world_contract.py` checks each fly binding against its
+label file (contracts, counts, the network's sex and that both regexes match
+every label).
+
+Keep slot 09 in `simulation_environment_webots_held_back_slots` for now. The
+male body goes NaN within seconds when it lies passive on its abdomen and
+proboscis, and the female does not; the cause is in the physics engine, not the
+decoder (aarnn_rust ExecPlan, M7 results).
 
 Neither a missing network nor a missing grant stalls the world; each robot
 talks to AARNN from its own worker thread.
@@ -134,6 +164,11 @@ The bodies cost very different amounts. Measured locally with cameras off:
 | One Drosophila added (instead) | about 0.2x |
 | The whole fleet | 0.10-0.16x |
 
+The biomimetic female fly (M7) costs 15.6 ms per 32 ms agent step on the
+laptop with the MN decoder on and the eyes off, and 18.4 ms with the wing
+aerodynamics: about 1.7-2x real time on her own. It has not yet been measured
+in the fleet scene or on a soak host.
+
 `simulation_environment_webots_held_back_slots` deploys the listed slots
 unbound, so the world drops those bodies but keeps their bindings. The site
 profile lists the four fleet robots beyond the two NAOs, so a deploy simulates
@@ -141,7 +176,7 @@ only the NAOs until a body is released. To release one, remove its slot from the
 list by PR, deploy, and check the pace line. Stop at the pace the owner
 accepts. To try a scene first, pass the list with `-e`.
 
-The fly and fish eyes are read through DeviceMapper. They are sampled every
+The fish eyes (and the legacy fly bodies' eyes) are read through DeviceMapper. They are sampled every
 `simulation_environment_webots_camera_period_ms` (64 ms), not every physics
 step, because each camera sample renders the whole scene while the world
 waits.

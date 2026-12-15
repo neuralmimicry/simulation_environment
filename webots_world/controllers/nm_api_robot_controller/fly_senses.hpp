@@ -339,11 +339,8 @@ inline constexpr double kSensePi = 3.14159265358979323846;
 inline constexpr double kDegToRad = kSensePi / 180.0;
 
 // ---------------------------------------------------------------------------------------
-// Per-sex body constants (fly_sense_tables.hpp, from body_spec*.json and the PROTOs).
-// The male PROTO's type name is the female's plus "Male".
-inline bool fly_body_is_male(const std::string &proto_type) {
-  return proto_type.size() >= 4 && proto_type.compare(proto_type.size() - 4, 4, "Male") == 0;
-}
+// Per-sex body constants (fly_sense_tables.hpp, from body_spec*.json and the PROTOs; the
+// sex from the PROTO type, fly_body_is_male in fly_body.hpp).
 inline const SenseBody &sense_body(bool male) { return kSenseBodies[male ? 1 : 0]; }
 // The body's weight in the model (N): real mass x S^3 (D3: real density) x g.
 inline double body_weight_model_n(bool male) {

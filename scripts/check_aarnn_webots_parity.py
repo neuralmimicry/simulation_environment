@@ -54,6 +54,16 @@ COPIED_PAIRS = (
      "webots_world/controllers/nm_api_robot_controller/fly_data/mn_joint_map.csv"),
     ("docs/research/drosophila-io-map-2026-12-14/sensory_channels.csv",
      "webots_world/controllers/nm_api_robot_controller/fly_data/sensory_channels.csv"),
+    # The M4 connectome networks' output MNs and channel labels (the motor
+    # decoder drosophila_mn_muscles_v1 and the slot 06/09 bindings).
+    ("docs/research/drosophila-network-m4-2026-12-14/banc/mn_outputs.csv",
+     "webots_world/controllers/nm_api_robot_controller/fly_data/mn_outputs_banc.csv"),
+    ("docs/research/drosophila-network-m4-2026-12-14/malecns/mn_outputs.csv",
+     "webots_world/controllers/nm_api_robot_controller/fly_data/mn_outputs_malecns.csv"),
+    ("docs/research/drosophila-network-m4-2026-12-14/banc/channel_labels.json",
+     "webots_world/configs/drosophila_banc_bio_channel_labels.json"),
+    ("docs/research/drosophila-network-m4-2026-12-14/malecns/channel_labels.json",
+     "webots_world/configs/drosophila_malecns_bio_channel_labels.json"),
 )
 
 

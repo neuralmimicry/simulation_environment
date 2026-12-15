@@ -55,7 +55,11 @@ inline bool aero_enabled() { return aero_switch_on(env_text("NM_FLY_AERO")); }
 class FlyBioBody {
  public:
   FlyBioBody(webots::Supervisor &robot, int timestep_ms)
-      : timestep_ms_(timestep_ms), self_(robot.getSelf()), aero_(aero_enabled()) {
+      : timestep_ms_(timestep_ms),
+        self_(robot.getSelf()),
+        aero_(aero_enabled()),
+        male_(self_ && fly_body_is_male(self_->getTypeName())) {
+    wings_.set_sex(male_);
     motors_.assign(kDofCount, nullptr);
     sensors_.assign(kDofCount, nullptr);
     for (int i = 0; i < kDofCount; ++i) {
@@ -84,11 +88,13 @@ class FlyBioBody {
   const std::vector<std::string> &missing() const { return missing_; }
   bool aero() const { return aero_; }
   void set_aero(bool on) { aero_ = on; }
+  // The sex of the PROTO (DrosophilaMelanogasterMale): the per-sex muscle tables (D58).
+  bool male() const { return male_; }
 
   void configure(const FlyMotorMap &map) {
     map_ = map;
-    legs_.configure(map_);
-    proboscis_.configure(map_);
+    legs_.configure(map_, male_);
+    proboscis_.configure(map_, male_);
     wings_.configure(map_);
   }
   const FlyMotorMap &map() const { return map_; }
@@ -213,8 +219,10 @@ class FlyBioBody {
     }
     for (int side = 0; side < 2; ++side) {
       const bool right = side == 1;
-      force_[side] = wing_force(wings_.envelope(right), right, wings_.hover(), body);
-      const double *h = right ? kWingHingeRightRealMm : kWingHingeLeftRealMm;
+      const MotorBody &fly = motor_body(male_);
+      force_[side] = wing_force(wings_.envelope(right), right, wings_.hover(), body, {}, 32, 4,
+                                fly);
+      const double *h = right ? fly.wing_hinge_right_real_mm : fly.wing_hinge_left_real_mm;
       const double offset[3] = {h[0] * kBodyScale * 1e-3, h[1] * kBodyScale * 1e-3,
                                 h[2] * kBodyScale * 1e-3};
       self_->addForceWithOffset(force_[side].force.data(), offset, true);
@@ -225,6 +233,7 @@ class FlyBioBody {
   int timestep_ms_;
   webots::Node *self_;
   bool aero_;
+  bool male_;
   bool started_ = false;
   std::vector<webots::Motor *> motors_;
   std::vector<webots::PositionSensor *> sensors_;

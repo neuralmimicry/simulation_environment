@@ -7,7 +7,8 @@ Every worker loads the same scene so static scenery keeps identical node IDs
 in every worker (the merged W3D view depends on that). The generator only:
 - marks robot PROTOs IMPORTABLE so a worker can adopt a robot by import;
 - runs the distributed-physics agent on the world supervisor node;
-- drops the fleet's unbound slots (as the ecology supervisor does live);
+- drops the fleet's unbound slots (as the ecology supervisor does live) and any slot whose body
+  has a known physics defect (AARNN_SLOT_09 until the male fly no longer goes NaN);
 - optionally swaps robot controllers (synthetic load for pace trials) and
   the physics step (per-worker steps: flies 8 ms, NAOs 16 ms).
 Ownership is applied at runtime by the agent, after IDs are assigned.
@@ -18,8 +19,11 @@ import re
 
 # Robot PROTOs a worker may import at run time. Both NAOs are NAO+ bodies
 # (NaoPlus.proto, derived from the R2027a Nao); "Nao" stays for worlds that
-# still place the plain Webots NAO.
-ROBOT_PROTOS = ("NaoPlus", "Nao", "CelegansRobot", "DrosophilaBancRobot", "DrosophilaFafbRobot",
+# still place the plain Webots NAO. The connectome flies are the female and
+# male DrosophilaMelanogaster bodies; the legacy fly PROTOs stay importable for
+# worlds (and rollbacks) that still place them.
+ROBOT_PROTOS = ("NaoPlus", "Nao", "CelegansRobot", "DrosophilaMelanogaster",
+                "DrosophilaMelanogasterMale", "DrosophilaBancRobot", "DrosophilaFafbRobot",
                 "HexapodRobot", "ZebrafishRobot")
 
 
@@ -65,7 +69,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--drop", default="AARNN_NETWORK_CELEGANS_02,AARNN_NETWORK_HEXAPOD_01,AARNN_SLOT_08")
+    # Unbound slots, plus AARNN_SLOT_09: the male connectome fly's body goes NaN when it lies
+    # passive (aarnn_rust ExecPlan, M7 results). A distributed world keeps held-back slots
+    # (the coordinator places every slot), so a body with a physics defect is dropped here
+    # until the defect is fixed.
+    ap.add_argument("--drop",
+                    default="AARNN_NETWORK_CELEGANS_02,AARNN_NETWORK_HEXAPOD_01,AARNN_SLOT_08,"
+                            "AARNN_SLOT_09")
     ap.add_argument("--robot-controller", default="")
     ap.add_argument("--basic-step", type=int, default=0)
     ap.add_argument("--agent-controller", default="nm_dphys_worker")

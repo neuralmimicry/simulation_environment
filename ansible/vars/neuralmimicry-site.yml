@@ -115,24 +115,52 @@ simulation_environment_webots_network_bindings:
     expected_sensory: 24
     expected_outputs: 96
     inference_interval_ms: 250
-  # Drosophila (BANC and FAFB connectomes) in the orchard: 418 inputs with
-  # each compound eye sampled as a 12x8 event retina, and 48 outputs.
+  # Drosophila in the orchard (M7 of aarnn_rust docs/execplans/
+  # biomimetic-drosophila.md): the biomimetic bodies, female and male
+  # (DrosophilaMelanogaster / DrosophilaMelanogasterMale), each driven by a
+  # whole-body network imported from its own connectome, BANC v888 (female)
+  # and the male CNS v1.0. Inputs are the sense organs (drosophila_senses_v1,
+  # one labelled afferent class per channel, in label order); outputs are the
+  # identified motor neurons MN:<type>[:<class>]:<L|R|U>:<id>, each driving
+  # the muscle it innervates (drosophila_mn_muscles_v1, through
+  # fly_data/mn_outputs_*.csv). channel_labels is each network's own
+  # connectome_labels (byte copies of aarnn_rust docs/research/
+  # drosophila-network-m4-2026-12-14/*/channel_labels.json). The regexes
+  # select nothing here: at start the controller checks that every label of
+  # the file matches them whole (std::regex_match, so '^MN:.*$', not
+  # '^MN:'); the sensory pattern takes each M3 organ but the eyes and never a
+  # legacy dros_s_<two digits>_ label.
+  # fly_eyes: false keeps the eye cameras off. The networks have no
+  # photoreceptor input (the optic lobe needs the sparse backend), so the
+  # cameras would only cost render time; set it to true (or drop it) to turn
+  # them back on with the next deploy. The previous brains
+  # (drosophila_banc_0, drosophila_fafb_0 on the legacy DrosophilaBancRobot /
+  # DrosophilaFafbRobot bodies) are archived, not overwritten; a rollback
+  # restores those bindings, the two robot nodes and the grants.
   AARNN_SLOT_06:
-    network_id: drosophila_banc_0
-    robot_profile: drosophila_banc
-    sensor_regex: '^dros_s_[0-9]{2}_.*$'
-    actuator_regex: '^dros_o_[0-9]{3}_.*$'
-    expected_sensory: 418
-    expected_outputs: 48
+    network_id: drosophila_banc_bio_0
+    robot_profile: drosophila_melanogaster_female
+    sensor_regex: '^dros_s_(feco|co|hp|cs|brs|tbt|tpt|phm|grn|hal|wingb|teg|abdpp|jo|orn|hrn)_[a-z0-9_]+$'
+    actuator_regex: '^MN:.*$'
+    expected_sensory: 498
+    expected_outputs: 727
+    sensory_encoder: drosophila_senses_v1
+    motor_decoder: drosophila_mn_muscles_v1
+    channel_labels: drosophila_banc_bio_channel_labels.json
     inference_interval_ms: 250
+    fly_eyes: false
   AARNN_SLOT_09:
-    network_id: drosophila_fafb_0
-    robot_profile: drosophila_fafb
-    sensor_regex: '^dros_s_[0-9]{2}_.*$'
-    actuator_regex: '^dros_o_[0-9]{3}_.*$'
-    expected_sensory: 418
-    expected_outputs: 48
+    network_id: drosophila_malecns_bio_0
+    robot_profile: drosophila_melanogaster_male
+    sensor_regex: '^dros_s_(feco|co|hp|cs|brs|tbt|tpt|phm|grn|hal|wingb|teg|abdpp|jo|orn|hrn)_[a-z0-9_]+$'
+    actuator_regex: '^MN:.*$'
+    expected_sensory: 502
+    expected_outputs: 764
+    sensory_encoder: drosophila_senses_v1
+    motor_decoder: drosophila_mn_muscles_v1
+    channel_labels: drosophila_malecns_bio_channel_labels.json
     inference_interval_ms: 250
+    fly_eyes: false
   # Zebrafish in the stream, with each eye sampled as a single event cell.
   AARNN_SLOT_07:
     network_id: zebrafish_0
@@ -152,6 +180,8 @@ simulation_environment_webots_network_bindings:
 # Drosophila to about 0.2x). The rollout releases one body at a time: remove
 # its slot here by PR, deploy, and check the "world clock pace" journal line.
 # A slot stays listed until the owner accepts the pace with it in the scene.
+# AARNN_SLOT_09 (the male biomimetic fly) also stays listed until his body no
+# longer goes NaN when lying passive (aarnn_rust ExecPlan, M7 results).
 simulation_environment_webots_held_back_slots:
   - AARNN_SLOT_07
   - AARNN_NETWORK_CELEGANS_01
@@ -176,9 +206,9 @@ simulation_environment_webots_peripheral_input_grants:
   - principal: webots
     brain_id: celegans_0
   - principal: webots
-    brain_id: drosophila_banc_0
+    brain_id: drosophila_banc_bio_0
   - principal: webots
-    brain_id: drosophila_fafb_0
+    brain_id: drosophila_malecns_bio_0
   - principal: webots
     brain_id: zebrafish_0
 simulation_environment_webots_simulation_ingress_principals:

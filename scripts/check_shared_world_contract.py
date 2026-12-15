@@ -42,9 +42,20 @@ PEN = ROOT / "webots_world/protos/NmNaoPlayArea.proto"
 # NAOs' contracts are checked per slot in check_nao.
 PROFILE_NODES = {"nao": "NaoPlus", "celegans": "CelegansRobot", "hexapod": "HexapodRobot",
                  "drosophila_banc": "DrosophilaBancRobot",
-                 "drosophila_fafb": "DrosophilaFafbRobot", "zebrafish": "ZebrafishRobot"}
+                 "drosophila_fafb": "DrosophilaFafbRobot", "zebrafish": "ZebrafishRobot",
+                 "drosophila_melanogaster_female": "DrosophilaMelanogaster",
+                 "drosophila_melanogaster_male": "DrosophilaMelanogasterMale"}
 PROFILE_IO = {"celegans": (24, 96), "drosophila_banc": (418, 48),
               "drosophila_fafb": (418, 48), "zebrafish": (32, 32)}
+# The connectome flies (M7): their I/O is their network's own labels, so the
+# contract is checked against the label file (check_fly_bio_binding).
+# Each body takes a connectome of its own sex: BANC is a female's brain and
+# nerve cord, the male CNS a male's.
+FLY_BIO_DATASETS = {"drosophila_melanogaster_female": "BANC ",
+                    "drosophila_melanogaster_male": "male CNS "}
+FLY_BIO_PROFILES = tuple(FLY_BIO_DATASETS)
+FLY_BIO_SCHEMA = "aarnn-fly-bio-labels-v1"
+FLY_MN_LABEL = re.compile(r"MN:([^:]+)(?::([^:]+))?:([LRU]):(\d+)")
 # A NAO is about 0.31 m across the shoulders; openings leave it room to turn.
 MIN_OPENING_M = 0.6
 # Webots Nao.proto (degreeOfFreedom 25; R2027a, unchanged since R2025a): the
@@ -256,6 +267,36 @@ def check_label_binding(slot: str, binding: dict) -> None:
           f"{slot} camera_interval_ms {interval} renders the cameras too often for the world pace")
 
 
+def check_fly_bio_binding(slot: str, binding: dict, profile: str) -> None:
+    """A connectome fly: its network's sensory and MN labels drive the body."""
+    check(binding.get("sensory_encoder") == "drosophila_senses_v1", f"{slot} binding sensory_encoder")
+    check(binding.get("motor_decoder") == "drosophila_mn_muscles_v1", f"{slot} binding motor_decoder")
+    check(isinstance(binding.get("fly_eyes", True), bool), f"{slot} fly_eyes must be true or false")
+    check(int(binding.get("inference_interval_ms", 0)) > 0, f"{slot} needs an inference_interval_ms")
+    labels_file = LABELS_DIR / str(binding.get("channel_labels", ""))
+    check(labels_file.is_file(), f"{slot} channel_labels file {labels_file.name} is missing")
+    if not labels_file.is_file():
+        return
+    labels = json.loads(labels_file.read_text()).get("connectome_labels", {})
+    sensory, outputs = labels.get("sensory_nodes", []), labels.get("output_nodes", [])
+    check(labels.get("schema") == FLY_BIO_SCHEMA, f"{labels_file.name} schema must be {FLY_BIO_SCHEMA}")
+    check(str(labels.get("dataset", "")).startswith(FLY_BIO_DATASETS[profile]),
+          f"{slot}: {labels_file.name} is a {labels.get('dataset')} network, not one for {profile}")
+    check(labels.get("motor_contract") == binding.get("motor_decoder"),
+          f"{labels_file.name} motor_contract differs from {slot}'s motor_decoder")
+    check(len(set(sensory)) == len(sensory) and len(set(outputs)) == len(outputs),
+          f"{labels_file.name} repeats a label")
+    check(binding.get("expected_sensory") == len(sensory) and binding.get("expected_outputs") == len(outputs),
+          f"{slot}: expected_sensory/outputs must equal the {len(sensory)}/{len(outputs)} labels")
+    # The controller matches each label whole (std::regex_match), as fullmatch does.
+    missed = [n for n in sensory if not re.fullmatch(binding.get("sensor_regex", "$^"), n)]
+    check(not missed, f"{slot} sensor_regex misses {len(missed)} sensory labels: {missed[:4]}")
+    missed = [n for n in outputs if not re.fullmatch(binding.get("actuator_regex", "$^"), n)]
+    check(not missed, f"{slot} actuator_regex misses {len(missed)} output labels: {missed[:4]}")
+    malformed = [n for n in outputs if not FLY_MN_LABEL.fullmatch(n)]
+    check(not malformed, f"{labels_file.name} output labels outside the MN grammar: {malformed[:4]}")
+
+
 def main() -> int:
     world = WORLD.read_text()
     capabilities = json.loads(CAPABILITIES.read_text())
@@ -306,6 +347,10 @@ def main() -> int:
             check((binding.get("expected_sensory"), binding.get("expected_outputs"))
                   == PROFILE_IO[profile],
                   f"{slot} must expect {PROFILE_IO[profile][0]}/{PROFILE_IO[profile][1]} channels")
+        if profile in FLY_BIO_PROFILES:
+            check_fly_bio_binding(slot, binding, profile)
+        check(binding.get("fly_eyes") is None or profile in FLY_BIO_PROFILES,
+              f"{slot}: fly_eyes applies only to the connectome fly bodies")
         check(re.search(rf'name "{slot}"\s+controller "nm_api_robot_controller"', world) is not None,
               f"{slot} must run nm_api_robot_controller")
     network_ids = [b["network_id"] for b in bound.values()]
@@ -377,6 +422,9 @@ def main() -> int:
         env = jinja2.Environment(undefined=jinja2.StrictUndefined)
         env.filters["to_json"] = json.dumps
         env.filters["dictsort"] = lambda value: sorted(value.items())
+        # Ansible's bool filter, as the template uses it on optional switches.
+        env.filters["bool"] = lambda value: value if isinstance(value, bool) else (
+            str(value).strip().lower() in ("1", "on", "true", "y", "yes"))
         context = {key: value for key, value in yaml.safe_load(DEFAULTS.read_text()).items()
                    if not (isinstance(value, str) and "{{" in value)}
         context.update(site)
@@ -390,7 +438,7 @@ def main() -> int:
             rendered = fleet["robots"].get(slot, {})
             for key in ("network_id", "robot_profile", "sensor_regex", "actuator_regex",
                         "expected_sensory", "expected_outputs", "sensory_encoder",
-                        "motor_decoder", "camera_interval_ms"):
+                        "motor_decoder", "camera_interval_ms", "fly_eyes"):
                 # Keys a binding leaves out take the template's defaults.
                 if key not in binding:
                     continue

@@ -32,6 +32,10 @@
 // real-fly coefficients are used regardless. Body velocity and rotation enter every
 // strip's relative airflow, so flapping counter-forces and torques appear by themselves.
 //
+// Sex (D58): each sex flaps its own wing (outline and hinges from body_spec*.json). The male
+// is Froude-similar to the female (D30), so his hover beat is faster by 1/sqrt(r) (r: the
+// length ratio) and his lift / weight is the female's (hover_kinematics).
+//
 // Hover kinematics (real fly, free hover): 218 Hz, stroke amplitude 140 deg, downstroke
 // 53.8 % of the cycle (Fry, Sayaman & Dickinson 2005 JEB 208:2303 Table 1); body pitch
 // about 45 deg with a near-horizontal stroke plane (ibid.), so the stroke plane is set 45
@@ -66,6 +70,13 @@ struct HoverKinematics {
   double rotation_sharpness = 2.5;  // tanh shape of wing rotation at the reversals
   double power_excitation = 0.25;   // 5 Hz of the 20 Hz range
 };
+
+// Hover kinematics of one sex: the male's beat is the Froude-similar one (D30, D58).
+inline HoverKinematics hover_kinematics(bool male, HoverKinematics h = {}) {
+  if (male)
+    h.frequency_hz /= std::sqrt(kMotorBodies[1].length_ratio);
+  return h;
+}
 
 struct AeroConstants {
   double air_density = 1.2;  // kg m^-3
@@ -175,17 +186,19 @@ struct BodyMotion {
   Vec3 angular_velocity{0, 0, 0};  // rad/s
 };
 
-// Cycle-averaged quasi-steady force of one wing. hinge_m: hinge in the robot frame (model
-// m); strips: (r, chord) of the real wing in mm from the hinge.
+// Cycle-averaged quasi-steady force of one wing of `fly` (its hinge and its wing strips,
+// (r, chord) of the real wing in mm from the hinge).
 inline WingForce wing_force(const WingEnvelope &w, bool right, const HoverKinematics &hover,
                             const BodyMotion &body = {}, const AeroConstants &air = {},
-                            int phases = 32, int strip_step = 4) {
+                            int phases = 32, int strip_step = 4,
+                            const MotorBody &fly = kMotorBodies[0]) {
   WingForce out;
   if (!w.powered || w.frequency_hz <= 0.0)
     return out;
   const double s = kBodyScale;
   const double model_frequency = w.frequency_hz / time_stretch();
-  const double *hinge_mm = right ? kWingHingeRightRealMm : kWingHingeLeftRealMm;
+  const double *hinge_mm = right ? fly.wing_hinge_right_real_mm : fly.wing_hinge_left_real_mm;
+  const auto *strips = fly.wing_strips_real_mm;
   const Vec3 hinge{hinge_mm[0] * s * 1e-3, hinge_mm[1] * s * 1e-3, hinge_mm[2] * s * 1e-3};
   const StrokePlane plane = stroke_plane(right, deg(hover.stroke_plane_deg));
   Vec3 force{0, 0, 0}, moment{0, 0, 0};
@@ -213,8 +226,8 @@ inline WingForce wing_force(const WingEnvelope &w, bool right, const HoverKinema
     const Vec3 chord = v_add(v_mul(t_hat, std::cos(p.alpha)), v_mul(up, std::sin(p.alpha)));
     const double alpha_rate = p.alpha_dot * model_frequency;
     for (int i = 0; i + strip_step < kWingStrips; i += strip_step) {
-      const double r0 = kWingStripRealMm[i][0], r1 = kWingStripRealMm[i + strip_step][0];
-      const double c0 = kWingStripRealMm[i][1], c1 = kWingStripRealMm[i + strip_step][1];
+      const double r0 = strips[i][0], r1 = strips[i + strip_step][0];
+      const double c0 = strips[i][1], c1 = strips[i + strip_step][1];
       const double r_mid = 0.5 * (r0 + r1);
       if (r_mid <= 0.0)
         continue;
@@ -288,6 +301,13 @@ class FlyWingMuscles {
       : hover_(hover) {
     configure(map);
   }
+
+  // The body's sex sets the hover beat (hover_kinematics); configure() keeps it.
+  void set_sex(bool male) {
+    male_ = male;
+    hover_ = hover_kinematics(male);
+  }
+  bool male() const { return male_; }
 
   void configure(const FlyMotorMap &map) {
     channels_.clear();
@@ -419,6 +439,7 @@ class FlyWingMuscles {
     bool right;
   };
   HoverKinematics hover_;
+  bool male_ = false;
   std::vector<Channel> channels_;
   std::array<std::array<double, kFlightMuscles.size()>, 2> activation_{};
   double power_ = 0.0;
