@@ -130,6 +130,10 @@ class WorkerState:
     # Reference ms per step of bodies the worker steps without owning them:
     # replicas parked in its garage still run physics (14 December soak).
     extra_ms: float = 0.0
+    # Webots in real-time mode: a step never takes less than basic_ms of wall
+    # time, so a step that short says nothing about the worker's speed. In
+    # fast mode it is the step's own cost, and is measured like any other.
+    realtime: bool = True
 
 
 @dataclass(frozen=True)
@@ -275,8 +279,8 @@ class Balancer:
         target = (self.overhead_ms(w) + cost_ms) / (rate * share * measured_ms_per_step)
         target = min(max(target, self.cfg.correction_min), self.cfg.correction_max)
         old = self.correction.get(w.wid, 1.0)
-        if measured_ms_per_step <= max(w.basic_ms, 1) * self.cfg.realtime_floor:
-            # Paced, not loaded: real time (or the world's pace) bounds the
+        if w.realtime and measured_ms_per_step <= max(w.basic_ms, 1) * self.cfg.realtime_floor:
+            # Paced by Webots' real-time mode, not loaded: real time bounds the
             # step from below, so it can show the worker faster, never slower.
             target = max(target, old)
         new = old + self.cfg.correction_alpha * (target - old)

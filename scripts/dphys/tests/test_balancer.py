@@ -290,6 +290,17 @@ class Learning(unittest.TestCase):
         self.assertEqual(b.observe(w, 0.1, 7.5), 0.6)  # paced: no lower, no higher
         self.assertGreater(b.observe(w, 12.0, 7.5), 0.6)  # fast enough to show it
 
+    def test_a_fast_mode_step_is_measured_even_under_basic_ms(self) -> None:
+        # Fast mode: no real-time sleep inside the step, so a short step is the
+        # step's own cost, and a worker slower than believed is learnt.
+        w = WorkerState("a", "h1", "amd64", 2, 3072, 2.2, realtime=False)
+        b = Balancer(BalancerConfig(correction_alpha=1.0, base_ms=0.0))
+        b.correction["a"] = 2.0
+        self.assertAlmostEqual(b.observe(w, 4.0, 7.5), 4.0 / 7.5, places=6)
+        rt = WorkerState("b", "h2", "amd64", 2, 3072, 2.2)  # real-time mode (the default)
+        b.correction["b"] = 2.0
+        self.assertEqual(b.observe(rt, 4.0, 7.5), 2.0)
+
     def test_idle_correction_relaxes_toward_one(self) -> None:
         b = Balancer(BalancerConfig(idle_relax_s=100.0))
         self.assertEqual(b.relax("a", 50.0), 1.0)  # nothing learnt: nothing to do

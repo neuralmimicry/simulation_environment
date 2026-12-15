@@ -49,16 +49,37 @@ restored: it is archived beside itself (``<state>.stale-<UTC time>``), a
 ``state_stale`` (or ``state_version_mismatch``) event names why, and the
 coordinator starts from the config. Restoring checkpoints of PROTOs the new
 world no longer declares made every import fail on redeploy (15 December).
+Only the bodies' part is discarded (owner map, checkpoints, poses, regions,
+corrections): the world clock and the workers' clock offsets are restored
+from any readable state file, so workers that keep running across the
+restart keep their clocks.
 
 Failed imports: a worker whose import Webots refuses (a PROTO not declared
 importable, a syntax error) answers ``adopted`` with an error, and the body
-is lost, never hosted: the checkpoint that failed is dropped, and the body
-is placed again from the world file's copy on that worker (``adopt`` with
-source ``default``, event ``default_restore``); if that fails too, it is
-unhosted (``body_unrecoverable``). A worker that loses a body's node (an
-invalid handle) reports it (``lost``), and an owner that has not reported a
-body it owns, with nothing in flight, for ``--missing-grace-s`` loses it
+is lost, never hosted. Then, in order: a live worker that holds it keeps it
+(never the handoff's source, whose last report may predate its export); a
+swap whose fallback import was refused goes back to its source, which keeps
+the body parked; while the coordinator stops, the checkpoint is kept for the
+next one (``recovery_deferred``); the checkpoint is retried on a worker that
+has not refused it, the handoff's source first (``import_retry``), and only
+once every worker has refused it is it dropped (``checkpoint_dropped``);
+then the body is placed from the world file's copy (``adopt`` with source
+``default``, event ``default_restore``); if that fails too, it is unhosted
+(``body_unrecoverable``). A worker that loses a body's node (an invalid
+handle) reports it (``lost``), and an owner that has not reported a body it
+owns, with nothing in flight, for ``--missing-grace-s`` loses it
 (``owner_missing``); either way it is re-created like any unhosted body.
+A checkpoint or swap state that is not finite (a body whose physics blew
+up) never replaces the last good checkpoint (``checkpoint_nonfinite``,
+``state_nonfinite``): the last good one is imported instead.
+
+Protocol (PROTOCOL): workers name theirs in their hello, and leases announce
+the coordinator's. Refused-import replies, ``lost`` reports and adopts from
+the world default are protocol 2. A protocol-2 worker sends import errors
+only to a coordinator that announced 2 (an older one resent the refused
+checkpoint for ever, and took a refused prebuild for a replica), and this
+coordinator retries and places defaults only on protocol-2 workers. Deploy
+the coordinator first, or together with the workers.
 
 Wall pacing: Webots' real-time mode never makes up a stall, and workers
 tied together by the window each lose time on every jitter (world pace 0.95
@@ -72,14 +93,19 @@ when pacing starts (a coordinator start, or after every worker left), so a
 restarted coordinator never bursts to make up its downtime, and it is moved
 back whenever the window base falls more than ``--pace-debt-ms`` (default
 ``--max-lag-ms``) behind it: catch-up is bounded. With the default 500 ms a
-2 s stall makes up 0.5 s and gives up 1.5 s (``pace_slide``).
-Workers name their Webots mode in their hello;
-``--pace auto`` (default) paces the world whenever a live worker does not
-run in real-time mode, ``--pace wall`` always. There is no way to run a
-fast worker without the wall cap, and the worker paces itself to real time
-whenever no coordinator caps it. basicTimeStep, the agent step and sensor
-periods are untouched. ``world_pace`` stays sim seconds per wall second of
-the slowest worker in the window.
+2 s stall makes up 0.5 s and gives up 1.5 s. Slides come in episodes
+(``pace_slide`` start and end, one each): an episode ends once the world is
+back within half the bound, or after 1 s without a slide, so a world below
+real time logs one episode, not a slide per push. The cap moves with the
+wall clock, so it is refreshed on the control loop's 20 ms tick; a push on a
+worker's message keeps the cap last sent (gate traffic linear in the worker
+count). Workers name their Webots mode in their hello; ``--pace auto``
+(default) paces the world whenever a live worker runs in fast mode (a
+paused or unknown mode does not), ``--pace wall`` always. There is no way to
+run a fast worker without the wall cap, and the worker paces itself to real
+time whenever no coordinator caps it. basicTimeStep, the agent step and
+sensor periods are untouched. ``world_pace`` stays sim seconds per wall
+second of the slowest worker in the window.
 
 Lease hold: on SIGTERM (a planned restart) the coordinator stops planning,
 lets the handoffs in flight finish (``--exit-drain-s``), sends every worker
@@ -103,7 +129,9 @@ the world clock (the highest window base seen, kept in the state file): a
 restarted Webots starts at 0 while the world may be hours on. Such a worker
 is offset onto the world clock at its hello, stays out of the window base
 (and, not having reported, out of placement) until its first report, and is
-then offset again by what it fell behind while it started. The same Webots
+then offset again by what it fell behind while it started. Until that
+report its gate allows one step, so it never steps against a gate that its
+new offset makes stale. The same Webots
 process (same host and pid, its clock not gone back) keeps its offset when
 it reconnects: to this coordinator, or after a coordinator restart from the
 state file, so a resumed worker's clock stays continuous.
@@ -146,6 +174,15 @@ from balancer import (
 STATE_VERSION = 2
 # Seconds before a worker retries a prebuild that Webots refused there.
 PREBUILD_RETRY_S = 60.0
+# Worker protocol. 2: workers report refused imports (adopted/prebuilt with
+# an error), lost nodes and their Webots mode, and accept adopt with source
+# "default". The coordinator announces it in every lease, and a worker sends
+# import errors only to a coordinator that announced 2: an older one resent
+# the same refused checkpoint for ever. Workers name theirs in their hello.
+PROTOCOL = 2
+# A pace_slide episode ends once the world is back under half the debt bound,
+# or after this long without a slide.
+SLIDE_QUIET_S = 1.0
 # Owner of a body no live worker is known to hold. adopt_unhosted imports it
 # from its checkpoint (after the start-up grace), unless a resuming worker
 # claims it first.
@@ -194,6 +231,24 @@ def finite_vec(values: Any, size: int = 3) -> list[float] | None:
     return out if len(out) == size and all(math.isfinite(v) for v in out) else None
 
 
+def finite_text(wbt: str) -> bool:
+    """No NaN or infinity outside quoted strings: a body whose physics blew
+    up exports non-finite fields, and such a checkpoint must not replace the
+    last good one."""
+    return NONFINITE_RE.search(QUOTED_RE.sub('""', wbt)) is None
+
+
+QUOTED_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
+NONFINITE_RE = re.compile(r"(?<![A-Za-z0-9_.])[-+]?(?:nan|inf(?:inity)?)(?![A-Za-z0-9_])", re.I)
+
+
+def finite_state(state: Any) -> bool:
+    """A swap state whose root pose is finite (joints and velocities are
+    sanitised where it is applied)."""
+    return (isinstance(state, dict) and finite_vec(state.get("t"), 3) is not None
+            and finite_vec(state.get("r"), 4) is not None)
+
+
 class WallPacer:
     """The world's real-time line (see "Wall pacing" above).
 
@@ -202,17 +257,24 @@ class WallPacer:
     coordinator start), advances one sim ms per wall ms, and is moved back
     to base + max_debt_ms whenever the base falls further behind it, so it
     never runs ahead of the wall clock and the world never catches up more
-    than max_debt_ms in a burst."""
+    than max_debt_ms in a burst.
+
+    A world below real time slides on almost every push: slides are grouped
+    into episodes, which end once the debt is back under max_debt_ms / 2 or
+    after SLIDE_QUIET_S without a slide."""
 
     def __init__(self, max_debt_ms: float) -> None:
         self.max_debt_ms = max(0.0, float(max_debt_ms))
         self.anchor_sim_ms: float | None = None
         self.anchor_wall = 0.0
         self.slid_ms = 0.0  # sim time the line has been moved back by, in total
-        self.slides = 0
+        self.slides = 0  # episodes
+        self.episode: tuple[float, float] | None = None  # (wall start, slid_ms at start)
+        self.last_slide = 0.0
 
     def reset(self) -> None:
         self.anchor_sim_ms = None
+        self.episode = None
 
     def line(self, now: float) -> float | None:
         if self.anchor_sim_ms is None:
@@ -221,18 +283,31 @@ class WallPacer:
 
     def advance(self, base_ms: float, now: float) -> tuple[float, str | None]:
         """The line now, for a window base of base_ms, and what changed:
-        "anchor" (first use), "slide" (moved back to the bound) or None."""
+        "anchor" (first use), "slide_start", "slide_end" or None."""
         line = self.line(now)
         if line is None:
             self.anchor_sim_ms, self.anchor_wall = base_ms, now
             return base_ms, "anchor"
         if line - base_ms > self.max_debt_ms:
             new = base_ms + self.max_debt_ms
+            started = self.episode is None
+            if started:
+                self.episode = (now, self.slid_ms)
+                self.slides += 1
             self.slid_ms += line - new
-            self.slides += 1
+            self.last_slide = now
             self.anchor_sim_ms, self.anchor_wall = new, now
-            return new, "slide"
+            return new, "slide_start" if started else None
+        if self.episode is not None and (line - base_ms < self.max_debt_ms / 2
+                                         or now - self.last_slide >= SLIDE_QUIET_S):
+            return line, "slide_end"
         return line, None
+
+    def end_episode(self, now: float) -> tuple[float, float]:
+        """Close the episode: (sim ms given up in it, wall s it lasted)."""
+        start, slid0 = self.episode or (now, self.slid_ms)
+        self.episode = None
+        return self.slid_ms - slid0, now - start
 
 
 class Worker:
@@ -273,6 +348,7 @@ class Worker:
         # Webots simulation mode named in the hello: "realtime", "fast",
         # "pause" or "unknown". A worker too old to name it ran real time.
         self.mode = "realtime"
+        self.proto = 1  # its protocol (PROTOCOL above); 1: older than refused-import reports
         self.faults: dict[str, int] = {}  # the worker's own counters (non-finite poses, lost nodes)
         # Fencing: how to stop this worker's Webots, and whether it has been.
         self.webots_pid = None
@@ -376,10 +452,12 @@ class Coordinator:
         # (worker, body) -> (checkpoint time, wall time) of a prebuild Webots refused
         self.prebuild_failed: dict[tuple[str, str], tuple[float | None, float]] = {}
         self.missing_since: dict[tuple[str, str], float] = {}  # (owner, body) -> first report without it
+        # body -> (checkpoint time, workers that refused to import that checkpoint)
+        self.refusals: dict[str, tuple[float, set[str]]] = {}
+        self.bad_checkpoint: set[str] = set()  # bodies whose last checkpoint offered was not finite
         # Wall pacing.
         self.pacer = WallPacer(args.max_lag_ms if args.pace_debt_ms is None else args.pace_debt_ms)
         self.pace_on = False
-        self.slide_episode: tuple[float, float] | None = None  # (wall start, slid ms at start)
         self.last_base: float | None = None  # window base of the last gates pushed
         if args.state_file:
             self.load_state(args.state_file)
@@ -495,7 +573,7 @@ class Coordinator:
         # world and applied its start-up ownership).
         return {w.wid: WorkerState(w.wid, w.host, w.arch, w.cores, w.mem_mb, w.step_rate,
                                    w.basic_ms, w.world_host, w.alive and w.reported and not w.drained,
-                                   extra_ms=self.replica_ms(w.wid))
+                                   extra_ms=self.replica_ms(w.wid), realtime=w.mode != "fast")
                 for w in self.workers.values()}
 
     def replica_ms(self, wid: str) -> float:
@@ -835,9 +913,10 @@ class Coordinator:
         return None if base is None else base + self.args.window_ms
 
     def pacing_wanted(self) -> bool:
-        """--pace wall, or a live worker not in real-time mode: a fast worker
-        is never left without the wall cap."""
-        return self.args.pace == "wall" or any(w.mode != "realtime" for w in self.live())
+        """--pace wall, or a live worker in fast mode: a fast worker is never
+        left without the wall cap, and a world of real-time workers (or of
+        paused or unknown ones) is never paced."""
+        return self.args.pace == "wall" or any(w.mode == "fast" for w in self.live())
 
     def wall_line(self, base: float, now: float | None = None) -> float | None:
         """The world's real-time line for this window base, None when the
@@ -846,33 +925,43 @@ class Coordinator:
         if not self.pacing_wanted():
             if self.pace_on:
                 self.pace_on = False
+                self.end_slide(now, base)
                 self.pacer.reset()
                 self.event(ev="pace_off", modes={w.wid: w.mode for w in self.live()})
             return None
-        slid_before = self.pacer.slid_ms
         line, change = self.pacer.advance(base, now)
         if change == "anchor":
             self.pace_on = True
             self.event(ev="pace_anchor", base_ms=round(base, 1), max_debt_ms=self.pacer.max_debt_ms,
                        modes={w.wid: w.mode for w in self.live()})
-        if change == "slide" and self.slide_episode is None:
-            # The world fell more than --max-lag-ms behind real time (a
-            # stall): the line waits for it. Logged once when it starts and
-            # once when it ends, with the sim time given up.
-            self.slide_episode = (now, slid_before)
+        elif change == "slide_start":
+            # The world fell more than --pace-debt-ms behind real time (a
+            # stall, or a world below real time): the line waits for it.
+            # Logged once per episode, when it starts and when it ends, with
+            # the sim time given up.
             self.event(ev="pace_slide", stage="start", base_ms=round(base, 1))
-        elif change is None and self.slide_episode is not None:
-            start, slid0 = self.slide_episode
-            self.slide_episode = None
-            self.event(ev="pace_slide", stage="end", slid_ms=round(self.pacer.slid_ms - slid0, 1),
-                       s=round(now - start, 2), base_ms=round(base, 1))
+        elif change == "slide_end":
+            self.end_slide(now, base)
         return line
 
-    def push_gates(self, now: float | None = None):
+    def end_slide(self, now: float, base: float) -> None:
+        if self.pacer.episode is not None:
+            slid, dur = self.pacer.end_episode(now)
+            self.event(ev="pace_slide", stage="end", slid_ms=round(slid, 1), s=round(dur, 2),
+                       base_ms=round(base, 1))
+
+    def push_gates(self, now: float | None = None, tick: bool = False):
+        """Send each live worker its gate when it changed: the window gate,
+        capped by the wall line when the world is paced. The cap moves with
+        the wall clock, so it is refreshed on the control loop's tick (every
+        20 ms) only; a push on a worker's message keeps the cap last sent.
+        Otherwise every message would resend a gate to every worker, and the
+        gate traffic would grow with the square of the worker count."""
         g = self.window_gate()
         if g is None:
             if self.pace_on:
                 self.pace_on = False
+                self.end_slide(time.monotonic() if now is None else now, self.last_base or 0.0)
                 self.pacer.reset()  # no live worker: re-anchored when the world comes back
                 self.event(ev="pace_off", modes={})
             return
@@ -883,12 +972,18 @@ class Coordinator:
         line = self.wall_line(base, now)
         for w in self.live():
             gate = g if w.hold_ms is None else min(g, w.hold_ms)
+            if w.aligning:
+                # Still starting: one step, whose report re-offsets its clock
+                # (end_alignment), so it never steps against a stale gate.
+                gate = min(gate, w.t_ms + w.agent_ms)
             w.window_gate = gate
             cap = None
             if line is not None:
                 # A step from t to t + agent_ms starts only while t < cap, so
                 # it ends at or before the line: never ahead of real time.
                 cap = line - w.agent_ms
+                if not tick and w.cap_sent is not None:
+                    cap = min(cap, w.cap_sent)  # refreshed on the tick
                 gate = min(gate, cap)
             if gate != w.gate_sent or cap != w.cap_sent:
                 w.gate_sent, w.cap_sent = gate, cap
@@ -1065,6 +1160,54 @@ class Coordinator:
                    wall_ms=round((time.monotonic() - m["wall0"]) * 1000, 1))
         self.push_gates()
 
+    def store_checkpoint(self, name: str, t_ms: float, wbt: str, w: Worker | None, why: str) -> bool:
+        """Keep a body's export as its checkpoint, unless it is not finite (a
+        body whose physics blew up exports NaN fields): then the last good
+        checkpoint stays, and ``checkpoint_nonfinite`` is logged once until a
+        good one comes. True if stored."""
+        if math.isfinite(t_ms) and finite_text(wbt):
+            self.checkpoints[name] = (t_ms, wbt)
+            self.bad_checkpoint.discard(name)
+            return True
+        if name not in self.bad_checkpoint:
+            self.bad_checkpoint.add(name)
+            kept = self.checkpoints.get(name)
+            self.event(ev="checkpoint_nonfinite", name=name, worker=w.wid if w is not None else None,
+                       why=why, kept_t_ms=kept[0] if kept is not None else None)
+        return False
+
+    def restore_on(self, name: str, w: Worker, tag: str) -> None:
+        """Put a body back on a live worker that has just lost it: from its
+        checkpoint, else from the world file's own copy (protocol 2), else
+        it is unhosted."""
+        if name in self.checkpoints:
+            self.adopt_from_checkpoint(name, w.wid, tag)
+        elif w.alive and w.proto >= PROTOCOL and not self.stopping:
+            self.default_restore(name, w, why=tag)
+        else:
+            self.owner[name] = UNHOSTED
+            self.unhosted_logged.discard(name)
+            self.event(ev="unhosted", name=name, owner=UNHOSTED, why=f"{tag}: no checkpoint")
+
+    def default_restore(self, name: str, w: Worker, why: str) -> None:
+        """Place a body again from the copy in a worker's own world file."""
+        self.owner[name] = w.wid
+        self.unit_targets.pop(name, None)
+        self.pending_adopt[name] = (w.wid, time.monotonic())
+        w.send({"type": "adopt", "name": name, "source": "default", "tag": "default_restore"})
+        self.recoveries_total += 1
+        self.event(ev="default_restore", name=name, dst=w.wid, why=why)
+
+    def retry_target(self, name: str, refused: set[str], prefer: str | None = None) -> Worker | None:
+        """A live, reporting worker (protocol 2: it says when it refuses) that
+        has not refused this body's checkpoint: the preferred one if it
+        qualifies, else the least loaded."""
+        cands = [o for o in self.live() if o.reported and o.proto >= PROTOCOL and o.wid not in refused]
+        if not cands:
+            return None
+        pick = next((o for o in cands if o.wid == prefer), None)
+        return pick or min(cands, key=lambda o: (self.load(o.wid), o.wid))
+
     def lost_body(self, name: str, why: str, holder_not: Worker | None = None) -> None:
         """A body its owner does not hold: it goes to a live worker that
         reports holding it, else it is unhosted, and adopt_unhosted imports
@@ -1113,9 +1256,9 @@ class Coordinator:
                    restore=not kept and "wbt" in msg)
         if kept or "wbt" not in msg:
             return
-        self.checkpoints[name] = (w.world(msg["t_ms"]), msg["wbt"])
+        self.store_checkpoint(name, w.world(msg["t_ms"]), msg["wbt"], w, "drop")
         if w.alive:
-            self.adopt_from_checkpoint(name, w.wid, "drop_restore")
+            self.restore_on(name, w, "drop_restore")
         else:
             self.owner[name] = UNHOSTED
 
@@ -1229,11 +1372,16 @@ class Coordinator:
         if self.owner.get(name) != w.wid:
             return
         if "wbt" in msg:
-            self.checkpoints[name] = (w.world(msg["t_ms"]), msg["wbt"])
-            self.adopt_from_checkpoint(name, w.wid, "abort_restore")
-        else:
+            self.store_checkpoint(name, w.world(msg["t_ms"]), msg["wbt"], w, "late export")
+            self.restore_on(name, w, "abort_restore")
+        elif finite_state(msg["state"]):
             # A swap release parked the body as a replica on the source.
             w.send({"type": "swap_in", "name": name, "state": msg["state"], "tag": "abort_restore"})
+        else:
+            # Its pose is not finite: the last good checkpoint replaces the
+            # parked replica (an import removes it first).
+            self.event(ev="state_nonfinite", name=name, worker=w.wid, why="late swap export")
+            self.restore_on(name, w, "abort_restore")
 
     def on_exported(self, w, msg):
         name = msg["name"]
@@ -1247,9 +1395,28 @@ class Coordinator:
             m["pos_export"] = msg.get("pos")
             m["vel_export"] = msg.get("vel")
             m["t_export"] = w.world(msg["t_ms"]) if msg.get("t_ms") is not None else None
+            dst = self.workers[m["dst"]]
+            if not finite_state(msg["state"]):
+                # A body whose physics blew up on the source: its state is not
+                # sent anywhere. The destination imports the last good
+                # checkpoint instead (replacing its replica), as when it has
+                # no replica.
+                m["state"] = None
+                self.event(ev="state_nonfinite", name=name, worker=w.wid, why="swap export",
+                           checkpoint=name in self.checkpoints)
+                if name in self.checkpoints:
+                    m["phase"] = "import"
+                    dst.send({"type": "adopt", "name": name, "wbt": self.checkpoints[name][1],
+                              "tag": m["T"]})
+                elif dst.proto >= PROTOCOL:
+                    m["phase"] = "import"
+                    dst.send({"type": "adopt", "name": name, "source": "default", "tag": m["T"]})
+                    self.event(ev="default_restore", name=name, dst=dst.wid, why="swap state not finite")
+                else:
+                    dst.send({"type": "swap_in", "name": name, "state": msg["state"], "tag": "swap"})
+                return
             m["state"] = msg["state"]  # to put the body back if the destination cannot take it
-            self.workers[m["dst"]].send({"type": "swap_in", "name": name, "state": msg["state"],
-                                         "tag": "swap"})
+            dst.send({"type": "swap_in", "name": name, "state": msg["state"], "tag": "swap"})
             return
         if "wbt" not in msg:
             err = msg.get("error")
@@ -1270,13 +1437,28 @@ class Coordinator:
         m["pos_export"] = msg.get("pos")
         m["t_export"] = w.world(msg["t_ms"])
         m["vel_export"] = msg.get("vel")
-        self.checkpoints[name] = (m["t_export"], msg["wbt"])
-        self.workers[m["dst"]].send({"type": "adopt", "name": name, "wbt": msg["wbt"], "tag": m["T"]})
+        wbt = msg["wbt"]
+        if not self.store_checkpoint(name, m["t_export"], wbt, w, "export") and name in self.checkpoints:
+            wbt = self.checkpoints[name][1]  # the last good one, not the blown-up export
+        self.workers[m["dst"]].send({"type": "adopt", "name": name, "wbt": wbt, "tag": m["T"]})
 
     def import_failed(self, w: Worker, msg: dict[str, Any]) -> None:
         """A full import that Webots refused (a PROTO the world does not
         declare importable, a syntax error): nothing was created, so the body
-        is lost, never hosted (see "Failed imports" above)."""
+        is lost, never hosted (see "Failed imports" above). In order:
+
+        1. a live worker that holds it keeps it (never the handoff's source,
+           which exported or parked it: its last report may predate that);
+        2. a swap whose fallback import was refused goes back to its source,
+           which keeps the body parked;
+        3. while the coordinator stops, the checkpoint is kept, unhosted, for
+           the next coordinator;
+        4. a refused checkpoint is retried on another worker that has not
+           refused it (the source first); only when every worker has, it is
+           dropped;
+        5. the world file's own copy is placed (protocol-2 workers);
+        6. otherwise the body is unhosted.
+        Each step is logged."""
         name = msg["name"]
         source = msg.get("source") or "checkpoint"
         m = self.migrating.get(name)
@@ -1299,27 +1481,63 @@ class Coordinator:
         w.last_ents = set(w.last_ents) - {name}
         self.restore.discard(name)
         self.unit_targets.pop(name, None)
-        if source == "checkpoint" and name in self.checkpoints:
-            # It would fail the same way on every worker of this world.
-            t_ms = self.checkpoints.pop(name)[0]
-            self.event(ev="checkpoint_dropped", name=name, checkpoint_t_ms=t_ms, why="import failed")
-        holder = next((o for o in self.live() if o is not w and self.holds(o, name)), None)
+        cp = self.checkpoints.get(name)
+        refused: set[str] = set()
+        if source == "checkpoint" and cp is not None:
+            t_ref, refused = self.refusals.get(name, (cp[0], set()))
+            if t_ref != cp[0]:
+                refused = set()  # refusals of an older checkpoint
+            refused = refused | {w.wid}
+            self.refusals[name] = (cp[0], refused)
+        src = self.workers.get(m["src"]) if m is not None else None
+        not_holders = {w.wid}
+        if m is not None and m["phase"] in ("import", "swap"):
+            not_holders.add(m["src"])
+        holder = next((o for o in self.live() if o.wid not in not_holders and self.holds(o, name)), None)
         if holder is not None:
             self.owner[name] = holder.wid
             self.event(ev="body_found", name=name, worker=holder.wid, was=w.wid, cancelled_adopt=None,
                        why="import failed")
-        elif source != "default" and w.alive and not self.stopping:
-            # Place it again from the copy in the worker's own world file.
-            self.owner[name] = w.wid
-            self.pending_adopt[name] = (w.wid, time.monotonic())
-            w.send({"type": "adopt", "name": name, "source": "default", "tag": "default_restore"})
-            self.recoveries_total += 1
-            self.event(ev="default_restore", name=name, dst=w.wid)
-        else:
+        elif (m is not None and m.get("state") is not None and src is not None and src.alive
+              and src is not w):
+            # The source parked the body as a replica at the swap release:
+            # it takes it back, as it is.
+            self.owner[name] = src.wid
+            src.send({"type": "swap_in", "name": name, "state": m["state"], "tag": "abort_restore"})
+            self.event(ev="migrate_abort", name=name, src=src.wid, dst=w.wid, phase=m["phase"],
+                       why="fallback import refused", owner=src.wid,
+                       wall_ms=round((time.monotonic() - m["wall0"]) * 1000, 1))
+        elif self.stopping:
+            # No new placements while stopping: the next coordinator imports
+            # the kept checkpoint (or the world default).
             self.owner[name] = UNHOSTED
             self.unhosted_logged.discard(name)
-            if source == "default":
-                self.event(ev="body_unrecoverable", name=name, worker=w.wid, err=msg.get("error"))
+            self.event(ev="recovery_deferred", name=name, worker=w.wid, why="stopping",
+                       checkpoint=name in self.checkpoints)
+        else:
+            target = None
+            if source == "checkpoint" and cp is not None:
+                target = self.retry_target(name, refused, prefer=m["src"] if m is not None else None)
+                if target is not None:
+                    self.adopt_from_checkpoint(name, target.wid, "import_retry", refused_by=sorted(refused))
+                    self.recoveries_total += 1
+                else:
+                    # Refused by every worker that could take it: it would
+                    # fail the same way again.
+                    self.checkpoints.pop(name, None)
+                    self.refusals.pop(name, None)
+                    self.event(ev="checkpoint_dropped", name=name, checkpoint_t_ms=cp[0],
+                               why="import failed", refused_by=sorted(refused))
+            if target is None:
+                dflt = w if w.alive and w.proto >= PROTOCOL else self.retry_target(name, set())
+                if source != "default" and dflt is not None:
+                    self.default_restore(name, dflt, why="import failed")
+                else:
+                    self.owner[name] = UNHOSTED
+                    self.unhosted_logged.discard(name)
+                    self.event(ev="body_unrecoverable" if source == "default" else "unhosted",
+                               name=name, worker=w.wid, err=msg.get("error"),
+                               why="no worker can place it")
         self.push_gates()
         self.broadcast_world()
 
@@ -1348,6 +1566,7 @@ class Coordinator:
         m = self.migrating.get(name)
         if m is not None and m["dst"] != w.wid:
             m = None  # someone else's handoff of this body: not completed by this reply
+        self.refusals.pop(name, None)
         pend = self.pending_adopt.get(name)
         if m is not None and pend is not None and pend[0] != w.wid:
             # A handoff lands while an import of the same body is pending on
@@ -1441,14 +1660,14 @@ class Coordinator:
             self.adopt_from_checkpoint(name, wid, "recover")
             self.recoveries_total += 1
 
-    def adopt_from_checkpoint(self, name: str, wid: str, tag: str) -> None:
+    def adopt_from_checkpoint(self, name: str, wid: str, tag: str, **extra: Any) -> None:
         cp = self.checkpoints[name]
         target = self.workers[wid]
         self.owner[name] = wid
         self.unit_targets.pop(name, None)
         self.pending_adopt[name] = (wid, time.monotonic())
         target.send({"type": "adopt", "name": name, "wbt": cp[1], "tag": tag})
-        self.event(ev=tag, name=name, dst=wid, checkpoint_t_ms=cp[0])
+        self.event(ev=tag, name=name, dst=wid, checkpoint_t_ms=cp[0], **extra)
 
     def adopt_unhosted(self, now: float) -> None:
         """Bodies whose worker never connected (after a restart, or a host
@@ -1622,7 +1841,7 @@ class Coordinator:
     def send_leases(self):
         for w in self.live():
             w.send({"type": "lease", "fence": bool(self.args.fence), "dead_s": self.dead_s_of(w),
-                    "busy_dead_s": self.busy_dead_s_of(w), "margin_s": 0.5})
+                    "busy_dead_s": self.busy_dead_s_of(w), "margin_s": 0.5, "proto": PROTOCOL})
 
     async def prepare_exit(self) -> list[str]:
         """Planned exit: stop planning, let handoffs and adoptions in flight
@@ -1783,9 +2002,20 @@ class Coordinator:
             # A broken file must not stop the world: start from the config.
             self.event(ev="state_unreadable", path=path, err=str(e), archived=self.archive_state(path))
             return
+        # The world clock and the workers' clock offsets are kept whatever the
+        # file's version or world: they describe the running workers, not the
+        # bodies. Without them a resuming worker whose clock is ahead would
+        # get offset 0 and wait at the gate for the whole difference.
+        if isinstance(doc.get("world_t_ms"), (int, float)) and math.isfinite(doc["world_t_ms"]):
+            self.world_floor_ms = float(doc["world_t_ms"])
+        clocks = doc.get("clocks")
+        self.saved_clocks = {str(w): dict(c) for w, c in (clocks.items() if isinstance(clocks, dict) else ())
+                             if isinstance(c, dict)}
         if doc.get("version") != STATE_VERSION:
+            # Only the bodies' part (owner map, checkpoints, poses, regions,
+            # corrections) is discarded.
             self.event(ev="state_version_mismatch", path=path, version=doc.get("version"),
-                       archived=self.archive_state(path))
+                       archived=self.archive_state(path), clocks=sorted(self.saved_clocks))
             return
         saved = doc.get("world") if isinstance(doc.get("world"), dict) else {}
         if saved.get("id") != self.world["id"]:
@@ -1798,7 +2028,7 @@ class Coordinator:
                        saved_file=saved.get("file"), file=self.world["file"],
                        protos_gone=sorted(old - new), protos_new=sorted(new - old),
                        importable_gone=sorted(old_imp - new_imp), importable_new=sorted(new_imp - old_imp),
-                       bodies=sorted((doc.get("checkpoints") or {}).keys()))
+                       bodies=sorted((doc.get("checkpoints") or {}).keys()), clocks=sorted(self.saved_clocks))
             return
         known = set(self.owner)
         for name, wid in (doc.get("owner") or {}).items():
@@ -1806,17 +2036,13 @@ class Coordinator:
                 self.owner[name] = str(wid)
         for name, (t_ms, wbt) in (doc.get("checkpoints") or {}).items():
             if name in known:
-                self.checkpoints[name] = (float(t_ms), str(wbt))
+                self.store_checkpoint(name, float(t_ms), str(wbt), None, "state file")
         for name, p in (doc.get("pos") or {}).items():
             p = finite_vec(p)
             if name in known and p is not None:
                 self.pos[name] = p
         self.balancer.region_owner.update(doc.get("region_owner") or {})
         self.balancer.correction.update({w: float(c) for w, c in (doc.get("correction") or {}).items()})
-        if isinstance(doc.get("world_t_ms"), (int, float)):
-            self.world_floor_ms = float(doc["world_t_ms"])
-        self.saved_clocks = {str(w): dict(c) for w, c in (doc.get("clocks") or {}).items()
-                             if isinstance(c, dict)}
         self.restore = set(self.checkpoints)
         self.event(ev="state_loaded", path=path, saved_at=doc.get("saved_at"), world=self.world["id"],
                    bodies=sorted(self.checkpoints), owner=self.owner)
@@ -2037,6 +2263,10 @@ class Coordinator:
         w.world_host = bool(msg.get("world_host", False))
         # Workers older than wall pacing name no mode; they ran real time.
         w.mode = str(msg.get("mode") or "realtime")
+        try:
+            w.proto = int(msg.get("proto") or 1)
+        except (TypeError, ValueError):
+            w.proto = 1
 
     def claim_resumed(self, w: Worker, names: set[str]) -> None:
         """A resuming worker's first report: it keeps what it holds unless a
@@ -2145,7 +2375,7 @@ class Coordinator:
                                arch=w.arch, cores=w.cores, mem_mb=w.mem_mb, step_rate=w.step_rate,
                                webots=w.webots, ghost_removal=w.ghost_removal, resuming=resuming,
                                restore=w.restore_names, clock=clock, offset_ms=round(w.offset_ms, 1),
-                               mode=w.mode)
+                               mode=w.mode, proto=w.proto)
                     self.send_leases()
                     if self.args.watch:
                         w.send({"type": "watch_contacts", "names": self.args.watch.split(",")})
@@ -2263,7 +2493,7 @@ class Coordinator:
                         m = self.migrating.get(name)
                         if (self.owner.get(name) == w.wid or name not in self.checkpoints
                                 or (m is not None and m["dst"] == w.wid)):
-                            self.checkpoints[name] = (w.world(msg["t_ms"]), wbt)
+                            self.store_checkpoint(name, w.world(msg["t_ms"]), wbt, w, "checkpoint")
         except (ConnectionError, ValueError, KeyError, TypeError, asyncio.TimeoutError) as e:
             # ValueError: bad JSON, or a line over the stream limit.
             self.event(ev="link_error", worker=w.wid if w else None, err=f"{type(e).__name__}: {e}")
@@ -2301,7 +2531,7 @@ class Coordinator:
             self.adopt_unhosted(now)
             self.expire_adopts(now)
             self.progress_migrations()
-            self.push_gates()
+            self.push_gates(tick=True)
             self.track_world_hold()
             if now - last_lease >= 0.5:
                 last_lease = now
@@ -2514,6 +2744,8 @@ def build_parser() -> argparse.ArgumentParser:
 def validate_args(args: argparse.Namespace) -> None:
     """Bodies of a worker that never reconnects are adopted elsewhere after
     the start-up grace; by then a held worker must have fenced itself."""
+    if args.pace_debt_ms is not None and not args.pace_debt_ms > 0:
+        raise SystemExit(f"--pace-debt-ms must be above 0, not {args.pace_debt_ms:g}")
     if args.exit_hold_s > 0 and args.startup_grace_s <= args.exit_hold_s + args.busy_dead_s:
         raise SystemExit(f"--startup-grace-s ({args.startup_grace_s:g}) must exceed --exit-hold-s "
                          f"({args.exit_hold_s:g}) plus --busy-dead-s ({args.busy_dead_s:g})")
