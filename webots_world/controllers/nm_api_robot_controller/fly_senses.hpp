@@ -350,7 +350,7 @@ inline double body_weight_model_n(bool male) {
   return sense_body(male).mass_real_g * 1e-3 * std::pow(kBodyScale, 3.0) * 9.81;
 }
 // The terminalia: the last kTerminaliaFraction of the abdomen collider's length (estimate,
-// D51: the female's ovipositor taste site lies 10 % of the length from the tip).
+// D56: the female's ovipositor taste site lies 10 % of the length from the tip).
 inline constexpr double kTerminaliaFraction = 0.15;
 // True if a point on the abdomen (abdomen frame, model m) lies on the terminalia.
 inline bool terminalia_point(const double local[3], bool male) {
@@ -1129,7 +1129,7 @@ class FlySenses {
         const double v = in.qdot ? in.qdot[ch.dof] : 0.0;
         // high-pass of the velocity (tau 20 ms): fast movement and vibration of the tibia,
         // and substrate vibration reaching the leg through the tarsus (the passive TaTa
-        // joint's velocity, high-passed the same way; D51)
+        // joint's velocity, high-passed the same way; D56)
         ch.a = relax(ch.a, v, dt, 0.02);
         const double vt = ch.leg >= 0 ? in.tata_dot[static_cast<std::size_t>(ch.leg)] : 0.0;
         ch.b = relax(ch.b, vt, dt, 0.02);
