@@ -432,7 +432,10 @@ worker, and that worker never waits.
 
 If a worker hears nothing from the coordinator for 2 s, it releases its own
 gate and runs free, so a dead coordinator never stalls the world. A worker
-silent for 3 s drops out of the window.
+silent for 3 s drops out of the window. A worker waiting at its gate is not
+silent: its agent sends `gate_wait` from the gate loop whenever it has sent
+nothing for 0.25 s, so one stalled worker never takes the workers waiting
+for it along (see docs/dphys-deployment.md, Balancing).
 
 ### Merged stream
 

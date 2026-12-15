@@ -10,7 +10,9 @@ assigns to it. The agent:
 - reports the sim time, wall pace and the pose and velocity of every owned
   entity to the coordinator;
 - keeps the worker inside the coordinator's clock window (gate), blocking
-  its own step so Webots waits;
+  its own step so Webots waits; while it waits it tells the coordinator so
+  (``gate_wait``, dphys_runtime.wait_at_gate), so a worker held at its gate
+  by a stalled one is not taken for silent;
 - holds a lease from the coordinator: once connected, a worker that loses
   the coordinator, or whose Webots stops stepping, kills its own Webots
   before the coordinator could re-create its bodies elsewhere (fencing);
@@ -161,12 +163,15 @@ def import_root(wbt):
 
 # Lease (fencing). The coordinator declares a worker dead after dead_s of
 # silence (busy_dead_s while it is busy or starting) and re-creates its
-# bodies elsewhere. The agent applies the same limits, minus a margin, to
-# the coordinator's messages: when they stop arriving, because the link is
-# cut or because this Webots hung inside a step, it kills its own Webots
-# first. A watchdog thread does this, as the main thread may be blocked in
-# Webots. Leases carry the limits; with "fence": false (control trials) the
-# old behaviour applies and a silent coordinator releases the clock gate.
+# bodies elsewhere. A worker waiting at its clock gate is not silent: it
+# sends gate_wait from the gate loop (main thread only, never from a
+# thread, so a worker frozen inside Webots still goes silent). The agent
+# applies the same limits, minus a margin, to the coordinator's messages:
+# when they stop arriving, because the link is cut or because this Webots
+# hung inside a step, it kills its own Webots first. A watchdog thread does
+# this, as the main thread may be blocked in Webots. Leases carry the
+# limits; with "fence": false (control trials) the old behaviour applies
+# and a silent coordinator releases the clock gate.
 lease = {"fence": False, "dead_s": None, "busy_dead_s": 30.0, "margin_s": 0.5,
          "busy": False, "reported": False}
 _fencing = threading.Lock()
@@ -237,6 +242,7 @@ class Link:
         self.sock = None
         self.buf = b""
         self.last_rx = 0.0
+        self.last_tx = 0.0  # the last message sent: the gate heartbeat counts from it
         self.next_try = 0.0
         self.ever = False  # connected once: from then on the lease applies
         self.generation = 0  # connections made so far
@@ -312,6 +318,7 @@ class Link:
             self.sock.setblocking(True)
             self.sock.sendall(data)
             self.sock.setblocking(False)
+            self.last_tx = time.monotonic()
         except OSError as e:
             self.drop(e)
 
@@ -1465,30 +1472,15 @@ while True:
             state["contacts"] = {n: robot_contacts(n, cache) for n in watch_contacts if n in owned}
         link.send(state)
     # Clock window: block (so Webots waits) until the coordinator lets this
-    # worker past the gate. A silent coordinator releases the gate, except
-    # during a lease hold: then the worker waits at its gate, reconnecting,
-    # until the restarted coordinator answers (or the hold runs out).
-    while (link.connected() or hold.active(time.monotonic())) and clock_gate.blocks(sim * 1000.0):
-        if not link.connected():
-            link.ensure()
-            if not link.connected():
-                time.sleep(0.05)
-            continue
-        for msg in link.poll(0.05):
-            handle(msg)
-        if ((after_step or pending_own is not None
-                or any(op[0] in ("adopt", "swap_in", "prebuild") for op in ops))
-                and clock_gate.scene_step_ok(sim * 1000.0)):
-            # A scene change needs one step to take effect, and a busy worker
-            # must take that step to finish: waiting at the gate here would
-            # hold it busy until the other workers' gates move, and when they
-            # are busy too the whole world stops. The overshoot is a single
-            # agent step per change. The wall cap is never overshot: it moves
-            # with the wall clock alone, so waiting for it stops nothing.
-            break
-        if not lease["fence"] and time.monotonic() - link.last_rx > 2.0:
-            log("coordinator silent for 2 s; releasing the clock gate")
-            clock_gate.release()
-            break
+    # worker past the gate, saying gate_wait while it waits. A silent
+    # coordinator releases the gate, except during a lease hold: then the
+    # worker waits at its gate, reconnecting, until the restarted
+    # coordinator answers (or the hold runs out).
+    dphys_runtime.wait_at_gate(
+        clock_gate, sim * 1000.0, link, lease,
+        holding=lambda: hold.active(time.monotonic()),
+        scene_change=lambda: bool(after_step or pending_own is not None
+                                  or any(op[0] in ("adopt", "swap_in", "prebuild") for op in ops)),
+        handle=handle, log=log)
     if FAST:
         pace_alone(sim * 1000.0)

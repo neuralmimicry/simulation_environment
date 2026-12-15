@@ -22,10 +22,14 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import coordinator as co  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "webots_world/controllers/nm_dphys_worker"))
+import dphys_runtime as rt  # noqa: E402
 
 NAO_A = "AARNN_NETWORK_SHARED_SNN"
 NAO_B = "AARNN_NETWORK_NAO_0"
@@ -3876,3 +3880,290 @@ class Round6Test(QuietTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SimClock:
+    """A monotonic clock the test moves."""
+
+    def __init__(self, t: float) -> None:
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+    def wait(self, s: float) -> None:
+        self.t += s
+
+
+class FakeTime:
+    """The time module as the coordinator sees it, with monotonic() on a
+    test's clock (wall time and formatting stay real)."""
+
+    def __init__(self, clk: SimClock) -> None:
+        self.monotonic = clk
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(time, name)
+
+
+class Fenced(Exception):
+    """The coordinator declared the waiting worker dead (its fence would stop it)."""
+
+
+class GateCascadeTest(QuietTest):
+    """15 December functional run: one worker stalled inside Webots' step
+    held the world clock, and every other worker waited at its clock gate.
+    A waiting worker's only other sign of life is its reply to the
+    coordinator's checkpoint requests, so whenever those come less often
+    than dead_s, a stall of dead_s took the healthy waiters with the stalled
+    worker. Here the worker's real gate loop (dphys_runtime.wait_at_gate)
+    runs against the coordinator's real handler, reaper, gates, leases and
+    checkpoint requests, on one fake clock, with --checkpoint-s 5 (longer
+    than the 3 s dead_s)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.clk = SimClock(5000.0)
+        patcher = mock.patch.object(co, "time", FakeTime(self.clk))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.loop = asyncio.new_event_loop()
+        self.addCleanup(self.loop.close)
+        self.addCleanup(self.close_links)
+        self.c = make("--checkpoint-s", "5")
+        place(self.c, SPREAD)
+        self.events = record_events(self.c)
+        self.links: dict[str, LiveLink] = {}
+        self.last_lease = self.last_cp = self.clk.t
+
+    def close_links(self) -> None:
+        for link in self.links.values():
+            link.reader.feed_eof()
+        self.loop.run_until_complete(asyncio.gather(*(link.task for link in self.links.values())))
+
+    def settle(self) -> None:
+        self.loop.run_until_complete(settle())
+
+    def connect(self, wid: str, t_ms: float, ents: list[str]) -> None:
+        async def go() -> LiveLink:
+            link = LiveLink(self.c)
+            await link.send({"type": "hello", "worker": wid, "host": "qc03", "basic_ms": 8, "agent_ms": 32,
+                             "webots_pid": 4000 + int(wid[1:]), "own_applied": True, "t_ms": t_ms,
+                             "proto": co.PROTOCOL},
+                            {"type": "state", "t_ms": t_ms, "own_applied": True,
+                             "ents": {n: {"p": SPREAD[n], "v": [0, 0, 0]} for n in ents}})
+            return link
+
+        self.links[wid] = self.loop.run_until_complete(go())
+
+    def run_for(self, seconds: float) -> None:
+        """The coordinator's control loop for that long, in its 20 ms ticks:
+        reaper, gates, leases (0.5 s) and checkpoint requests."""
+        end = self.clk.t + seconds
+        while self.clk.t < end - 1e-12:
+            self.clk.t = min(end, self.clk.t + 0.02)
+            self.settle()
+            self.c.reap()
+            self.c.push_gates(tick=True)
+            if self.clk.t - self.last_lease >= 0.5:
+                self.last_lease = self.clk.t
+                self.c.send_leases()
+            if self.clk.t - self.last_cp >= self.c.args.checkpoint_s:
+                self.last_cp = self.clk.t
+                for w in self.c.live():
+                    w.send({"type": "checkpoint"})
+            self.settle()
+
+    def wait_at_gate(self, wid: str, sim_ms: float) -> tuple[str, rt.Gate, list[float]]:
+        """The worker's gate loop on its LiveLink; returns why it ended, its
+        gate, and when it sent each message."""
+        test, link = self, self.links[wid]
+        gate, lease = rt.Gate(), {"fence": True, "dead_s": None}
+        sent: list[float] = []
+
+        def handle(msg: dict) -> None:
+            if msg["type"] == "gate":
+                gate.on_gate(msg)
+            elif msg["type"] == "lease":
+                lease.update(fence=msg["fence"], dead_s=msg["dead_s"])
+                gate.on_lease(msg)
+            elif msg["type"] == "checkpoint":  # the worker answers from its gate loop
+                end.send({"type": "checkpoint", "t_ms": sim_ms, "states": {}})
+
+        class End:
+            last_rx = last_tx = test.clk.t
+            read = 0
+
+            def connected(self) -> bool:
+                return True
+
+            def ensure(self) -> None:
+                pass
+
+            def send(self, msg: dict) -> None:
+                link.reader.feed_data((json.dumps(msg) + "\n").encode())
+                self.last_tx = test.clk.t
+                sent.append(test.clk.t)
+                test.settle()
+
+            def poll(self, timeout: float) -> list[dict]:
+                test.run_for(timeout)
+                if not test.c.workers[wid].alive:
+                    raise Fenced(test.clk.t)
+                new, self.read = link.writer.sent[self.read:], len(link.writer.sent)
+                if new:
+                    self.last_rx = test.clk.t
+                return new
+
+        end = End()
+        for msg in link.writer.sent:  # what the coordinator said before the wait: lease, gate
+            handle(msg)
+        end.read = len(link.writer.sent)
+        why = rt.wait_at_gate(gate, sim_ms, end, lease, lambda: False, lambda: False, handle,
+                              clock=self.clk, sleep=self.clk.wait)
+        return why, gate, sent
+
+    def deaths(self) -> dict[str, dict]:
+        return {e["worker"]: {**e, "at": e["_at"]} for e in self.events if e["ev"] == "worker_dead"}
+
+    def stamp_events(self) -> None:
+        orig = self.c.event
+
+        def event(**kw: object) -> None:
+            orig(**kw, _at=self.clk.t)
+
+        self.c.event = event  # type: ignore[method-assign]
+
+    def start(self) -> float:
+        """w0 holds every body and is the window base; w1 (this version) and
+        w2 (an older worker, no gate_wait) are at their gates, 64 ms ahead.
+        Then w0 freezes inside a step: it never sends again."""
+        self.stamp_events()
+        self.connect("w0", 1000.0, sorted(self.c.owner))
+        self.connect("w1", 1064.0, [])
+        self.connect("w2", 1064.0, [])
+        self.assertEqual(last_gate(self.links["w1"].writer), 1064.0)
+        return self.clk.t
+
+    def test_a_waiter_outlives_the_stalled_worker(self) -> None:
+        t0 = self.start()
+        why, gate, sent = self.wait_at_gate("w1", 1064.0)
+        dead = self.deaths()
+        # The stalled worker is declared dead dead_s after its last report,
+        # exactly as before; so is the older waiter, which has nothing to say.
+        for wid in ("w0", "w2"):
+            self.assertGreater(dead[wid]["at"] - t0, 3.0)
+            self.assertLessEqual(dead[wid]["at"] - t0, 3.0 + 0.02 + 1e-9)
+            self.assertEqual((dead[wid]["last_msg"], dead[wid]["limit_s"]), ("state", 3.0))
+        # The waiter is not: its gate opens as soon as the stalled worker is
+        # out of the window.
+        self.assertNotIn("w1", dead)
+        self.assertTrue(self.c.workers["w1"].alive)
+        self.assertEqual(why, "open")
+        self.assertEqual(gate.gate_ms, 1128.0)
+        self.assertEqual(self.clk.t, dead["w0"]["at"])
+        self.assertGreaterEqual(self.c.workers["w1"].gate_waits, 11)
+        gaps = [b - a for a, b in zip([t0] + sent, sent + [self.clk.t])]
+        self.assertLessEqual(max(gaps), rt.GATE_HEARTBEAT_S + rt.GATE_POLL_S + 1e-9)
+        workers = self.c.status_doc()["workers"]
+        self.assertEqual((workers["w1"]["gate_waits"] > 0, workers["w2"]["gate_waits"]), (True, 0))
+        # Its gate open, w1 steps and freezes inside that step: silent from
+        # its last heartbeat, it is declared dead dead_s later, as before.
+        self.run_for(4.0)
+        d1 = self.deaths()["w1"]
+        self.assertEqual(d1["last_msg"], "gate_wait")
+        self.assertGreater(d1["at"] - sent[-1], 3.0)
+        self.assertLessEqual(d1["at"] - sent[-1], 3.0 + 0.02 + 1e-9)
+
+    def test_without_the_heartbeat_the_waiter_dies_with_it(self) -> None:
+        # The loop as it was (no gate_wait): the 15 December cascade. Also
+        # what an older worker still does under this coordinator.
+        t0 = self.start()
+        with mock.patch.object(rt, "gate_heartbeat_s", lambda _dead_s: math.inf):
+            with self.assertRaises(Fenced) as caught:
+                self.wait_at_gate("w1", 1064.0)
+        dead = self.deaths()
+        self.assertEqual(set(dead), {"w0", "w1", "w2"})
+        self.assertEqual(dead["w1"]["at"], dead["w0"]["at"])
+        self.assertEqual(caught.exception.args[0], dead["w0"]["at"])
+        self.assertLessEqual(dead["w0"]["at"] - t0, 3.0 + 0.02 + 1e-9)
+
+    def test_checkpoint_replies_alone_kept_it_alive_at_the_default_period(self) -> None:
+        # With checkpoint requests every 1 s (the default --checkpoint-s) a
+        # waiter that answers them was never silent for dead_s, heartbeat or
+        # not: the heartbeat removes that dependence on the period.
+        self.c.args.checkpoint_s = 1.0
+        self.start()
+        with mock.patch.object(rt, "gate_heartbeat_s", lambda _dead_s: math.inf):
+            why, _gate, sent = self.wait_at_gate("w1", 1064.0)
+        self.assertEqual(why, "open")
+        self.assertEqual(set(self.deaths()), {"w0", "w2"})
+        self.assertEqual(self.c.workers["w1"].gate_waits, 0)
+        self.assertGreaterEqual(len(sent), 3)  # checkpoint replies
+
+
+class GateWaitProtocolTest(QuietTest):
+    """gate_wait and mixed versions on the coordinator's side."""
+
+    def test_unknown_early_and_late_messages_are_harmless(self) -> None:
+        c = make()
+        seen = record_events(c)
+        run_session(c, [
+            {"type": "gate_wait"},  # before any hello: no worker yet, ignored
+            {"type": "hello", "worker": "w0", "host": "qc03", "own_applied": True, "t_ms": 1000.0},
+            {"type": "gate_wait"},
+            {"type": "some_later_message", "x": 1},  # a newer worker's: a sign of life, ignored
+            {"type": "state", "t_ms": 1032.0, "own_applied": True, "ents": {}},
+        ])
+        self.assertEqual([e for e in seen if e["ev"] == "link_error"], [])
+        w = c.workers["w0"]
+        self.assertEqual((w.gate_waits, w.last_msg, w.t_ms), (1, "state", 1032.0))
+        # An older worker never sends it.
+        old = make()
+        run_session(old, [{"type": "hello", "worker": "w1", "host": "qc03", "own_applied": True},
+                          {"type": "state", "t_ms": 32.0, "own_applied": True, "ents": {}}])
+        self.assertEqual(old.workers["w1"].gate_waits, 0)
+
+    def test_a_heartbeat_does_not_move_the_clock_or_the_gates(self) -> None:
+        c = make()
+
+        async def go() -> None:
+            l0, l1 = LiveLink(c), LiveLink(c)
+            await l0.send({"type": "hello", "worker": "w0", "host": "a", "own_applied": True},
+                          {"type": "state", "t_ms": 1000.0, "own_applied": True, "ents": {}})
+            await l1.send({"type": "hello", "worker": "w1", "host": "b", "own_applied": True},
+                          {"type": "state", "t_ms": 1064.0, "own_applied": True, "ents": {}})
+            before = (len(l0.writer.sent), len(l1.writer.sent))
+            await l1.send(*[{"type": "gate_wait"}] * 5)
+            self.assertEqual((len(l0.writer.sent), len(l1.writer.sent)), before)
+            self.assertEqual(c.workers["w1"].t_ms, 1064.0)
+            await l0.close()
+            await l1.close()
+
+        asyncio.run(go())
+
+    def test_a_dead_worker_is_not_revived_by_its_heartbeat(self) -> None:
+        c = make()
+        seen = record_events(c)
+
+        async def go() -> None:
+            link = LiveLink(c)
+            await link.send({"type": "hello", "worker": "w0", "host": "a", "own_applied": True},
+                            {"type": "state", "t_ms": 1000.0, "own_applied": True, "ents": {}})
+            c.workers["w0"].seen -= 3.5
+            c.reap()
+            self.assertFalse(c.workers["w0"].alive)
+            sent = len(link.writer.sent)
+            await link.send({"type": "gate_wait"})
+            c.reap()
+            c.send_leases()
+            c.push_gates()
+            self.assertFalse(c.workers["w0"].alive)
+            self.assertEqual(len(link.writer.sent), sent)  # no lease, no gate
+            await link.close()
+
+        asyncio.run(go())
+        dead = [e for e in seen if e["ev"] == "worker_dead"]
+        self.assertEqual(len(dead), 1)
+        self.assertEqual((dead[0]["last_msg"], dead[0]["limit_s"]), ("state", 3.0))
+        self.assertGreaterEqual(dead[0]["silent_s"], 3.5)

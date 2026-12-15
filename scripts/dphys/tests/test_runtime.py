@@ -400,3 +400,248 @@ class ImportLastTest(unittest.TestCase):
         f = FakeChildren(0)
         f.refuse = True
         self.assertIsNone(rt.import_last(f, "Unknown {}"))
+
+
+class GateLink:
+    """The agent's coordinator link, as wait_at_gate sees it, on a fake
+    clock. ``inbox`` holds (time, message) the coordinator sends; a poll
+    waits until the next one is due or its timeout runs out."""
+
+    def __init__(self, clk: FakeClock, inbox: list[tuple[float, dict]] | None = None,
+                 connected: bool = True) -> None:
+        self.clk = clk
+        self.inbox = sorted(inbox or [], key=lambda x: x[0])
+        self.up = connected
+        self.last_rx = clk.t
+        self.last_tx = clk.t  # the state report sent just before the wait
+        self.sent: list[tuple[float, dict]] = []
+        self.reconnect_at: float | None = None
+
+    def connected(self) -> bool:
+        return self.up
+
+    def ensure(self) -> None:
+        if not self.up and self.reconnect_at is not None and self.clk.t >= self.reconnect_at:
+            self.up = True
+            self.send({"type": "hello"})
+
+    def send(self, msg: dict) -> None:
+        if self.up:
+            self.sent.append((self.clk.t, msg))
+            self.last_tx = self.clk.t
+
+    def poll(self, timeout: float) -> list[dict]:
+        if not self.up:
+            return []
+        due = [m for t, m in self.inbox if t <= self.clk.t + timeout]
+        if due:
+            self.clk.t = max(self.clk.t, min(t for t, _m in self.inbox[:len(due)]))
+            self.inbox = self.inbox[len(due):]
+            self.last_rx = self.clk.t
+            return due
+        self.clk.t += timeout
+        return []
+
+    def heartbeats(self) -> list[float]:
+        return [t for t, m in self.sent if m["type"] == "gate_wait"]
+
+
+def leases(start: float, end: float, dead_s: float = 3.0) -> list[tuple[float, dict]]:
+    """The coordinator's leases, every 0.5 s."""
+    n = int((end - start) / 0.5) + 1
+    return [(start + 0.5 * i, {"type": "lease", "fence": True, "dead_s": dead_s, "busy_dead_s": 30.0,
+                               "margin_s": 0.5, "proto": 2}) for i in range(1, n)]
+
+
+class GateWaitTest(unittest.TestCase):
+    """wait_at_gate: the worker's wait at its clock gate, and the gate_wait
+    heartbeat that keeps a waiting worker from looking silent (15 December:
+    one worker stalled inside Webots' step held the world clock, and the
+    coordinator could take the workers waiting at their gates for silent)."""
+
+    def run_wait(self, link: GateLink, gate: rt.Gate, sim_ms: float, lease: dict,
+                 holding=lambda: False, scene_change=lambda: False, handle=None) -> str:
+        def on_msg(msg: dict) -> None:
+            if msg["type"] == "gate":
+                gate.on_gate(msg)
+            elif msg["type"] == "lease":
+                lease.update({k: msg[k] for k in ("fence", "dead_s") if k in msg})
+                gate.on_lease(msg)
+            if handle is not None:
+                handle(msg)
+
+        return rt.wait_at_gate(gate, sim_ms, link, lease, holding, scene_change, on_msg,
+                               clock=link.clk, sleep=link.clk.wait, log=lambda _m: None)
+
+    @staticmethod
+    def blocked(gate_ms: float = 64.0, cap_ms: float | None = None) -> rt.Gate:
+        g = rt.Gate()
+        msg = {"type": "gate", "t_ms": gate_ms}
+        if cap_ms is not None:
+            msg["cap_ms"] = cap_ms
+        g.on_gate(msg)
+        return g
+
+    def test_a_waiting_worker_is_never_silent_for_long(self) -> None:
+        # Held at its gate for 5 s (another worker stalled), then let go.
+        clk = FakeClock()
+        t0 = clk.t
+        link = GateLink(clk, leases(t0, t0 + 5.0) + [(t0 + 5.0, {"type": "gate", "t_ms": 128.0})])
+        why = self.run_wait(link, self.blocked(), 64.0, {"fence": True, "dead_s": 3.0})
+        self.assertEqual(why, "open")
+        self.assertAlmostEqual(clk.t, t0 + 5.0)
+        self.assertTrue(all(m["type"] == "gate_wait" for _t, m in link.sent))
+        times = [t0] + link.heartbeats() + [clk.t]
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        # Never more than one heartbeat period plus one poll without a word,
+        # far inside the coordinator's 3 s (and the 0.5 s lease margin).
+        self.assertLessEqual(max(gaps), rt.GATE_HEARTBEAT_S + rt.GATE_POLL_S + 1e-9)
+        self.assertGreaterEqual(len(link.heartbeats()), 16)
+        # Not chattier than the period either.
+        self.assertGreaterEqual(min(gaps[:-1]), rt.GATE_HEARTBEAT_S - 1e-9)
+
+    def test_the_period_follows_the_lease(self) -> None:
+        self.assertEqual(rt.gate_heartbeat_s(None), rt.GATE_HEARTBEAT_S)  # before the first lease
+        self.assertEqual(rt.gate_heartbeat_s(3.0), 0.25)  # the default dead_s
+        self.assertEqual(rt.gate_heartbeat_s(8.0), 0.25)  # a shared host's longer limit
+        self.assertAlmostEqual(rt.gate_heartbeat_s(0.6), 0.15)  # the shortest a host may have
+        for junk in ("junk", 0, -1.0, math.nan, math.inf, [3]):
+            self.assertEqual(rt.gate_heartbeat_s(junk), rt.GATE_HEARTBEAT_S)
+        clk = FakeClock()
+        link = GateLink(clk, [(clk.t + 2.0, {"type": "gate", "t_ms": 128.0})])
+        self.run_wait(link, self.blocked(), 64.0, {"fence": True, "dead_s": 0.6})
+        times = [100.0] + link.heartbeats()
+        self.assertLessEqual(max(b - a for a, b in zip(times, times[1:])), 0.15 + rt.GATE_POLL_S + 1e-9)
+
+    def test_only_silence_is_filled(self) -> None:
+        # A worker that answers the coordinator (checkpoint replies every
+        # 0.2 s here) is not silent: no heartbeat on top.
+        clk = FakeClock()
+        t0 = clk.t
+        inbox = [(t0 + 0.2 * i, {"type": "checkpoint"}) for i in range(1, 15)]
+        link = GateLink(clk, inbox + [(t0 + 3.0, {"type": "gate", "t_ms": 128.0})])
+
+        def reply(msg: dict) -> None:
+            if msg["type"] == "checkpoint":
+                link.send({"type": "checkpoint", "states": {}})
+
+        self.run_wait(link, self.blocked(), 64.0, {"fence": True, "dead_s": 3.0}, handle=reply)
+        self.assertEqual(link.heartbeats(), [])
+        self.assertEqual(len(link.sent), 14)
+
+    def test_a_worker_blocked_inside_webots_goes_silent(self) -> None:
+        # Webots froze while the worker waited: the checkpoint request at
+        # t0 + 1 s blocks in exportString for 4 s. Nothing is sent meanwhile
+        # (the main thread is in the call), so the coordinator sees the
+        # silence and declares the worker dead, as before.
+        clk = FakeClock()
+        t0 = clk.t
+        link = GateLink(clk, [(t0 + 1.0, {"type": "checkpoint"}),
+                              (t0 + 6.0, {"type": "gate", "t_ms": 128.0})])
+
+        def frozen(msg: dict) -> None:
+            if msg["type"] == "checkpoint":
+                clk.t += 4.0  # exportString waits for webots-bin
+                link.send({"type": "checkpoint", "states": {"X": "Robot {}"}})
+
+        self.run_wait(link, self.blocked(), 64.0, {"fence": True, "dead_s": 3.0}, handle=frozen)
+        before = [t for t in link.heartbeats() if t <= t0 + 1.0]
+        self.assertTrue(before)
+        self.assertGreaterEqual(link.sent[len(before)][0] - before[-1], 4.0)
+
+    def test_an_older_coordinator_hears_it_too(self) -> None:
+        # Every coordinator counts any message as a sign of life and ignores
+        # types it does not know: the heartbeat goes whatever it announced.
+        clk = FakeClock()
+        old_lease = {"type": "lease", "fence": True, "dead_s": 3.0}  # no "proto"
+        link = GateLink(clk, [(clk.t + 0.5, old_lease), (clk.t + 2.0, {"type": "gate", "t_ms": 128.0})])
+        gate = self.blocked()
+        self.run_wait(link, gate, 64.0, {"fence": True, "dead_s": 3.0})
+        self.assertFalse(gate.reports_errors())
+        self.assertGreaterEqual(len(link.heartbeats()), 6)
+
+    def test_nothing_is_sent_without_a_link_and_a_reconnect_resumes_it(self) -> None:
+        # A planned coordinator restart: the worker holds at its gate with no
+        # link, then reconnects; the hello counts as its last word.
+        clk = FakeClock()
+        t0 = clk.t
+        link = GateLink(clk, connected=False)
+        link.reconnect_at = t0 + 1.0
+        link.inbox = [(t0 + 2.0, {"type": "gate", "t_ms": 128.0})]
+        why = self.run_wait(link, self.blocked(), 64.0, {"fence": True, "dead_s": 3.0},
+                            holding=lambda: clk.t < t0 + 30.0)
+        self.assertEqual(why, "open")
+        hello_t, hello = link.sent[0]
+        self.assertEqual(hello, {"type": "hello"})
+        self.assertAlmostEqual(hello_t, t0 + 1.0, delta=rt.GATE_POLL_S + 1e-9)
+        self.assertGreaterEqual(link.heartbeats()[0] - hello_t, rt.GATE_HEARTBEAT_S - 1e-9)
+        # Without a hold a lost link ends the wait at once: the worker runs free.
+        link = GateLink(clk, connected=False)
+        self.assertEqual(self.run_wait(link, self.blocked(), 64.0, {"fence": True, "dead_s": 3.0}), "open")
+        self.assertEqual(link.sent, [])
+
+    def test_scene_changes_and_a_silent_coordinator_as_before(self) -> None:
+        clk = FakeClock()
+        # A pending scene change takes its one step past the window gate...
+        link = GateLink(clk)
+        why = self.run_wait(link, self.blocked(64.0, cap_ms=100.0), 64.0, {"fence": True, "dead_s": 3.0},
+                            scene_change=lambda: True)
+        self.assertEqual(why, "scene")
+        # ...never past the wall cap.
+        link = GateLink(clk, [(clk.t + 1.0, {"type": "gate", "t_ms": 128.0, "cap_ms": 128.0})])
+        why = self.run_wait(link, self.blocked(64.0, cap_ms=64.0), 64.0, {"fence": True, "dead_s": 3.0},
+                            scene_change=lambda: True)
+        self.assertEqual(why, "scene")  # once the cap moved
+        self.assertTrue(link.heartbeats())
+        # Fencing off: a coordinator silent for 2 s releases the gate.
+        link = GateLink(clk)
+        gate = self.blocked()
+        self.assertEqual(self.run_wait(link, gate, 64.0, {"fence": False, "dead_s": 3.0}), "released")
+        self.assertFalse(gate.blocks(1e9))
+        # Fencing on: it keeps waiting, heartbeating; its lease watchdog, not
+        # this loop, stops a worker whose coordinator went silent.
+        link = GateLink(clk, [(clk.t + 5.0, {"type": "gate", "t_ms": 128.0})])
+        self.assertEqual(self.run_wait(link, self.blocked(), 64.0, {"fence": True, "dead_s": 3.0}), "open")
+
+
+class HeartbeatSourceTest(unittest.TestCase):
+    """The heartbeat must come only from the gate loop on the agent's main
+    thread: a thread keeps running while Webots is frozen, and a heartbeat
+    from one would keep a frozen worker looking alive."""
+
+    WORKER = ROOT / "webots_world/controllers/nm_dphys_worker/nm_dphys_worker.py"
+    RUNTIME = ROOT / "webots_world/controllers/nm_dphys_worker/dphys_runtime.py"
+
+    def test_only_the_main_loop_waits_at_the_gate(self) -> None:
+        import ast
+
+        tree = ast.parse(self.WORKER.read_text())
+        # Sent by dphys_runtime.wait_at_gate alone: no message literal here.
+        self.assertEqual([n for n in ast.walk(tree) if isinstance(n, ast.Constant) and n.value == "gate_wait"],
+                         [])
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+                 and isinstance(n.func, ast.Attribute) and n.func.attr == "wait_at_gate"]
+        self.assertEqual(len(calls), 1)
+        in_defs = {id(n) for d in ast.walk(tree) if isinstance(d, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   for n in ast.walk(d)}
+        self.assertNotIn(id(calls[0]), in_defs)  # module level: the main loop, not a function
+        main_loops = [n for n in tree.body if isinstance(n, ast.While)]
+        self.assertTrue(any(id(calls[0]) in {id(x) for x in ast.walk(loop)} for loop in main_loops))
+        # Thread targets send nothing to the coordinator.
+        targets = {kw.value.id for n in ast.walk(tree) if isinstance(n, ast.Call)
+                   and isinstance(n.func, ast.Attribute) and n.func.attr == "Thread"
+                   for kw in n.keywords if kw.arg == "target" and isinstance(kw.value, ast.Name)}
+        self.assertIn("lease_watchdog", targets)
+        defs = {d.name: d for d in tree.body if isinstance(d, ast.FunctionDef)}
+        for name in targets:
+            sends = [n for n in ast.walk(defs[name]) if isinstance(n, ast.Call)
+                     and isinstance(n.func, ast.Attribute) and n.func.attr in ("send", "wait_at_gate")]
+            self.assertEqual(sends, [], name)
+
+    def test_only_wait_at_gate_sends_it(self) -> None:
+        import ast
+
+        tree = ast.parse(self.RUNTIME.read_text())
+        owners = [d.name for d in ast.walk(tree) if isinstance(d, ast.FunctionDef)
+                  for n in ast.walk(d) if isinstance(n, ast.Constant) and n.value == "gate_wait"]
+        self.assertEqual(owners, ["wait_at_gate"])
