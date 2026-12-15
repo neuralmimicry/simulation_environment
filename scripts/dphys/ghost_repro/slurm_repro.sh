@@ -11,13 +11,13 @@
 # Submit from the node's copy of this directory (home directories are not
 # shared between nodes):
 #   sbatch -w qc04 -o ~/dphys-ghost-repro/slurm-%j.out ~/dphys-ghost-repro/kit/slurm_repro.sh IMAGE
-# IMAGE defaults to localhost/webots-nm-runtime:r2027a-acoustics-3-arm64.
+# IMAGE defaults to localhost/webots-nm-runtime:r2027a-acoustics-4-arm64.
 #
 # Low priority (--nice=10000), capped at 2 CPUs and 3 GB in the container. It
 # yields to the timing-sensitive mn-* experiments and to Gail training
 # (gail-*): if one runs on this node it exits without running and says so.
 set -u
-image=${1:-localhost/webots-nm-runtime:r2027a-acoustics-3-arm64}
+image=${1:-localhost/webots-nm-runtime:r2027a-acoustics-4-arm64}
 node=$(hostname -s)
 # Slurm runs a copy of this script from its spool directory, so the kit is
 # found by path, not next to $0.

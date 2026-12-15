@@ -44,9 +44,9 @@
       ansible.builtin.assert:
         that:
           - simulation_environment_webots_home_dir == '/opt/webots-nm/current'
-          - simulation_environment_webots_install_dir == '/opt/webots-nm/R2027a-acoustics-3'
+          - simulation_environment_webots_install_dir == '/opt/webots-nm/R2027a-acoustics-4'
           - simulation_environment_webots_tarball_url ==
-            'https://github.com/neuralmimicry/webots/releases/download/nm-r2027a-acoustics-3/webots-nm-R2027a-x86_64-ubuntu26.04.tar.xz'
+            'https://github.com/neuralmimicry/webots/releases/download/nm-r2027a-acoustics-4/webots-nm-R2027a-x86_64-ubuntu26.04.tar.xz'
           - simulation_environment_webots_nao_motions_dir == '/opt/webots-nm/current/projects/robots/softbank/nao/motions'
       vars:
         simulation_environment_webots_install_method: tarball
