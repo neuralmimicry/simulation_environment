@@ -665,15 +665,25 @@ coordinator goes down this list:
    drained, on a disabled host or with a coarse step (`import_retry` with
    `last_resort`): it ran the body until the handoff, and the checkpoint is
    the body's live state. The planner moves it on once a worker qualifies.
+   The source stays the last resort for the whole recovery, however many
+   workers refuse before it, until the body is hosted again.
 6. Else, while such workers are still starting (a fleet coming back after a
-   restart: connected but not reported, or, within the start-up grace,
-   named by the config or the state file and not connected yet, on a host
-   that is not disabled), or while no worker is eligible at all (all
-   drained, say), the checkpoint is kept and the body waits, unhosted
-   (`recovery_deferred`, with `why` and `waiting`); it is retried every
-   0.25 s and imported as soon as a worker qualifies. Workers still
-   starting hold it for the start-up grace or `--busy-dead-s`, whichever
-   is longer.
+   restart: connected but not reported; dead, fenced and seen recently,
+   their Webots restarting, so the only worker able to host a body is
+   waited for; or, within the start-up grace, named by the config or the
+   state file and not connected yet, on a host that is not disabled), or
+   while no worker is eligible at all (all drained, say), the checkpoint is
+   kept and the body waits, unhosted (`recovery_deferred`, with `why` and
+   `waiting`); it is retried every 0.25 s and imported as soon as a worker
+   qualifies. A worker still starting holds it for the start-up grace or
+   its host's silence limit for a starting worker (`--busy-dead-s`, or the
+   host's `dead_s` if longer), whichever is longer. With no eligible
+   protocol 2 worker at all, an otherwise eligible protocol 1 worker takes
+   the checkpoint (a rollout's old workers; event with `protocol` 1), at
+   most once per worker and body per `--refusal-memory-s`: it cannot say
+   if it refuses, so its adopt times out instead. `deferral_end` logs how
+   each wait ended (`outcome`, `waited_s`), and `/status` lists the
+   recoveries waiting (`deferred`: source, why, reason, waiting, since).
 7. Else eligible workers exist and every one has refused it: the checkpoint
    is dropped (`checkpoint_dropped`, with `refused_by`), and the body is
    placed again from the copy in a worker's own world file (`adopt` with
@@ -685,10 +695,10 @@ coordinator goes down this list:
    body (outside the source's last resort), and it is never owned by a
    worker that cannot see it.
 - Every step is logged. Retries, defaults and every recovery (a dead
-  worker's bodies, unhosted bodies) go to protocol 2 workers only (below),
-  never to a worker that refused the body, and follow host policy. A
-  refusal from a worker already declared dead is handled the same way, on
-  the live workers.
+  worker's bodies, unhosted bodies) go to protocol 2 workers (below),
+  protocol 1 only as in step 6, never to a worker that refused the body,
+  and follow host policy. A refusal from a worker already declared dead is
+  handled the same way, on the live workers.
 - Refusals are remembered for `--refusal-memory-s` (900 s; at least 60 s,
   a handoff's round trip) per worker and body: a refused import, prebuild
   or handoff import, and separately a refused world default. An import
@@ -705,19 +715,25 @@ coordinator goes down this list:
   other workers' refusals stand. Without this, a fleet with one engine that
   lacks a body's PROTO stopped, exported and re-imported that body about
   every 40 s (plan, cooldown, refusal, retry on the source). `/status`
-  lists the refusals in force (`refusals`).
+  lists the exclusions in force (`refusals`: one row per worker and body,
+  with `remembered` and `ladder`).
 - Within one recovery, the workers that refused (with any error) are never
-  asked again until the body is hosted, its checkpoint changes or their
-  Webots restarts, whatever the memory: the ladder always ends.
+  asked again until the body is hosted again (by an import, a report that
+  finds it, a resumed claim or a duplicate resolved), its checkpoint
+  changes or their Webots restarts, whatever the memory: the ladder always
+  ends, and never outlasts the recovery.
 - `balance_unplaced` is logged when the islands the planner cannot place
-  change, not every round.
+  change, and once, empty, when they clear; not every round.
 - A checkpoint that is not finite (NaN or infinity among its numbers, not
   in quoted strings, comments, DEF/USE names or node types: a body whose
   physics blew up) never replaces the last good one
   (`checkpoint_nonfinite`, logged once until a good one comes). An import
   handoff then sends the last good checkpoint. A swap state whose root pose
   is not finite is not applied: the destination imports the last good
-  checkpoint instead (`state_nonfinite`).
+  checkpoint instead (`state_nonfinite`); with no checkpoint, the
+  destination imports its world default, unless it refused it or speaks
+  protocol 1, when the handoff ends and the default is placed as in
+  step 7. A non-finite state is never sent to a worker.
 - a refused prebuild leaves no replica and is not retried with the same
   checkpoint, nor within 60 s (`prebuild_failed`), nor at all while the
   refusal is remembered;
@@ -735,7 +751,10 @@ coordinator goes down this list:
   reports and `/status`.
 - `soak_summary.py` fails a soak with any import refused for real
   (`no_failed_imports`; a refusal of an import cancelled meanwhile is
-  `stale` and does not count) and lists the stale states archived.
+  `stale` and does not count) and lists the stale states archived. It
+  counts the recoveries that waited next to `unhosted`
+  (`recoveries_deferred`: events, ended, outcomes, longest wait, and the
+  bodies still waiting at the window's end).
 
 **Protocol and deploy order.** Refused-import replies (`adopted` and
 `prebuilt` with an error), `lost` reports and adopts from the world default
@@ -747,13 +766,15 @@ resending the same refused checkpoint for ever, and took a refused
 only to a coordinator that announced protocol 2: an older one gets no
 answer, its adopt times out and its prebuild slot expires after 60 s. This
 coordinator sends retries and world-default adopts only to protocol 2
-workers, and recovers bodies onto protocol 2 workers only: while every
-live worker still speaks protocol 1, a dead worker's bodies wait, unhosted
-with their checkpoints, until an upgraded worker reports. Even so,
+workers, and recovers bodies onto protocol 2 workers where it can. While
+no protocol 2 worker is eligible (every live worker still speaks protocol
+1), a dead worker's bodies go to an eligible protocol 1 worker, as before
+this change, at most once per worker and body per `--refusal-memory-s`
+(a protocol 1 worker cannot say it refused; its adopt times out). Even so,
 **deploy the coordinator first, or together with the workers**, never
-workers first, and roll the workers soon after: mixed versions work, but
-the new recovery needs both sides. `/status` shows each worker's `proto`, and the `hello`
-event names it: after a rollout every worker should show 2.
+workers first: mixed versions work, but the new recovery needs both
+sides. `/status` shows each worker's `proto`, and the `hello` event names
+it: after a rollout every worker should show 2.
 
 **Parked replicas.** A replica parked in its garage still runs physics: a
 props-only worker spent 43 % of its CPU on an awake NAO replica (15 December

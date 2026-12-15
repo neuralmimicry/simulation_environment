@@ -240,6 +240,24 @@ class SoakSummaryTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertFalse(s["criteria"]["planned_restarts_nothing_in_flight"])
 
+    def test_deferred_recoveries_are_counted_next_to_unhosted(self) -> None:
+        # Round-5 review: recovery_deferred and its end (deferral_end).
+        events, perturb = soak()
+        events += [
+            {"ev": "recovery_deferred", "t": T0 + 100, "name": "NM_PLAY_BALL_RED", "source": "checkpoint",
+             "why": "no eligible worker", "waiting": []},
+            {"ev": "deferral_end", "t": T0 + 160, "name": "NM_PLAY_BALL_RED", "source": "checkpoint",
+             "outcome": "placed", "waited_s": 60.0},
+            {"ev": "recovery_deferred", "t": T0 + 200, "name": "AARNN_NETWORK_NAO_0", "source": "default",
+             "why": "workers still starting", "waiting": ["w1"]},
+            {"ev": "unhosted", "t": T0 + 210, "name": "AARNN_NETWORK_NAO_0"},
+        ]
+        rc, s = self.run_cli(events, perturb)
+        self.assertEqual(s["unhosted_events"], 1)
+        self.assertEqual(s["recoveries_deferred"], {"events": 2, "ended": 1, "outcomes": {"placed": 1},
+                                                    "max_wait_s": 60.0,
+                                                    "still_waiting": ["AARNN_NETWORK_NAO_0"]})
+
     def test_a_lost_body_fails(self) -> None:
         events, perturb = soak()
         events.append({"ev": "body_lost", "t": T0 + 3600, "name": "NM_PLAY_BALL_RED", "why": "x"})

@@ -36,8 +36,10 @@ Measured:
 - fences, Webots restarts (a worker hello with a new Webots PID) and lost
   bodies: allowed only within --after-s (or the record's own window_s) of
   the deliberate kill or of a logged worker restart of that worker;
-  duplicate bodies, unhosted bodies,
-  adoption timeouts;
+  duplicate bodies, unhosted bodies, recoveries that waited
+  (recovery_deferred, deferral_end: how many, how they ended, the longest
+  wait, and those still waiting at the end of the window), adoption
+  timeouts;
 - failed imports: an import Webots refused (import_failed, not stale) is
   never expected (a checkpoint of a PROTO the world does not declare
   importable); state files archived as stale at a start are counted;
@@ -232,6 +234,7 @@ def summarise(events: list[dict], views: list[dict], perturbations: list[dict], 
     reports = []
     handoffs, aborts, fences, dups, unhosted, adopt_timeouts, lost = [], [], [], [], [], [], []
     failed_imports, stale_states = [], []
+    deferrals, deferral_ends = [], []
     already = 0
     webots_restarts = []
     starts = []
@@ -275,6 +278,10 @@ def summarise(events: list[dict], views: list[dict], perturbations: list[dict], 
             dups.append(e)
         elif ev == "unhosted":
             unhosted.append(e)
+        elif ev == "recovery_deferred":
+            deferrals.append(e)
+        elif ev == "deferral_end":
+            deferral_ends.append(e)
         elif ev == "adopt_timeout":
             adopt_timeouts.append(e)
         elif ev == "import_failed" and not e.get("stale"):
@@ -386,6 +393,7 @@ def summarise(events: list[dict], views: list[dict], perturbations: list[dict], 
         "duplicate_bodies": len(dups),
         "duplicate_episodes": duplicate_episodes(dups),
         "unhosted_events": len(unhosted),
+        "recoveries_deferred": deferral_summary(deferrals, deferral_ends),
         "adopt_timeouts": len(adopt_timeouts),
         "views": {"checks": len(views), "with_ghosts": len(ghost_views), "unknown_update_ids": unknown_ids,
                   "invalid": len(invalid_views),
@@ -394,6 +402,26 @@ def summarise(events: list[dict], views: list[dict], perturbations: list[dict], 
         "overruns": overruns,
         "driver_errors": driver_errors,
     }
+
+
+def deferral_summary(deferrals: list[dict], ends: list[dict]) -> dict:
+    """Recoveries that waited (recovery_deferred) and how they ended
+    (deferral_end): placed, dropped, given up, found meanwhile. A body
+    deferred with no end after it is still waiting at the window's end."""
+    outcomes: dict[str, int] = {}
+    for e in ends:
+        o = str(e.get("outcome"))
+        outcomes[o] = outcomes.get(o, 0) + 1
+    last: dict[str, float] = {}
+    for e in deferrals:
+        if e.get("why") != "stopping":  # kept for the next coordinator, not retried
+            last[e.get("name")] = max(last.get(e.get("name"), 0.0), e["t"])
+    for e in ends:
+        if e.get("name") in last and e["t"] >= last[e.get("name")]:
+            del last[e.get("name")]
+    waits = [float(e.get("waited_s") or 0.0) for e in ends]
+    return {"events": len(deferrals), "ended": len(ends), "outcomes": dict(sorted(outcomes.items())),
+            "max_wait_s": max(waits) if waits else None, "still_waiting": sorted(last)}
 
 
 def verdicts(s: dict, *, min_hours: float, min_handoffs: int, min_planned_restarts: int,

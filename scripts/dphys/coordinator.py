@@ -65,21 +65,26 @@ placement would put it, among the workers the balancer may use (host policy,
 memory, not drained, a fine enough physics step, protocol 2) that have not
 refused it, the handoff's source first if it qualifies (``import_retry``),
 else on the handoff's source as a last resort (``last_resort``), since the
-checkpoint is the body's live state; while eligible workers are still
-starting, or none is eligible at all, it waits (``recovery_deferred``), and
-once eligible workers exist and every one has refused it, it is dropped
-(``checkpoint_dropped``); then the body is placed from the world file's copy
-the same way, waiting the same way (``adopt`` with source ``default``, event
-``default_restore``); otherwise it is unhosted (``body_unrecoverable``): host
-policy is never broken outside that last resort. Recoveries of a dead
-worker's bodies and of unhosted bodies follow the same rules. A refusal is
+checkpoint is the body's live state (the source is kept for the whole
+recovery); while eligible workers are still starting (a fenced dead one
+counts, its Webots restarting), or none is eligible at all, it waits
+(``recovery_deferred``, ``deferral_end``), going to an eligible protocol 1
+worker if no protocol 2 worker is eligible (a rollout; once per worker and
+body per ``--refusal-memory-s``); once eligible workers exist and every one
+has refused it, it is dropped (``checkpoint_dropped``); then the body is
+placed from the world file's copy the same way, waiting the same way
+(``adopt`` with source ``default``, event ``default_restore``); otherwise it
+is unhosted (``body_unrecoverable``): host policy is never broken outside
+that last resort. Recoveries of a dead worker's bodies and of unhosted
+bodies follow the same rules. A refusal is
 remembered per worker and body for ``--refusal-memory-s`` (at least
 ``REFUSAL_MEMORY_MIN_S``): the planner (for the body's whole island),
 handoffs and prebuilds leave that worker alone for that body until then (or
 until its Webots restarts, it imports the body after all, or the body's node
 type changes). Within one recovery the workers that refused are never asked
-again, however short the memory. A worker that loses a body's node (an invalid
-handle) reports it (``lost``), and an owner that has not reported a body it
+again, however short the memory; the recovery ends when the body is hosted
+again by any path. A worker that loses a body's node (an invalid handle)
+reports it (``lost``), and an owner that has not reported a body it
 owns, with nothing in flight, for ``--missing-grace-s`` loses it
 (``owner_missing``); either way it is re-created like any unhosted body.
 A checkpoint or swap state that is not finite (a body whose physics blew
@@ -168,7 +173,7 @@ import re
 import signal
 import socket
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from balancer import (
@@ -300,13 +305,15 @@ class Refusal:
 class Deferral:
     """A recovery that waits (Coordinator.retry_deferred): no worker may take
     the body now, but workers are still starting, or none is eligible at
-    all. Workers still starting hold it for Coordinator.deferral_limit_s()
-    at most, from ``since``."""
+    all. A worker still starting holds it for Coordinator.deferral_limit_s()
+    of that worker at most, from ``since``."""
 
     since: float  # monotonic time
     source: str  # "checkpoint" or "default": what to import
-    src: str | None  # the handoff's source: a checkpoint's last resort
     why: str  # what started the recovery, for the events
+    tag: str = "import_retry"  # the event (and adopt tag) of the import that ends it
+    reason: str = ""  # why it waits now: "workers still starting" or "no eligible worker"
+    waiting: list[str] = field(default_factory=list)  # the workers still starting
 
 
 def finite_state(state: Any) -> bool:
@@ -529,6 +536,12 @@ class Coordinator:
         # so a retry ladder always ends, however short --refusal-memory-s is.
         self.ladder: dict[tuple[str, str], tuple[float | None, dict[str, int | None]]] = {}
         self.deferred: dict[str, Deferral] = {}  # body -> a recovery that waits (retry_deferred)
+        # body -> the handoff's source, for the whole recovery that a refused
+        # handoff import started (retry_checkpoint's last resort)
+        self.recovery_src: dict[str, str] = {}
+        # (worker, body) -> when a recovery last fell back to that protocol 1
+        # worker (retry_checkpoint): at most once per --refusal-memory-s
+        self.p1_tried: dict[tuple[str, str], float] = {}
         self.unplaced_state: tuple[tuple[str, ...], tuple[str, ...]] = ((), ())  # last balance_unplaced
         self.bad_checkpoint: set[str] = set()  # bodies whose last checkpoint offered was not finite
         # Wall pacing.
@@ -780,11 +793,10 @@ class Coordinator:
                            predicted_ms=plan.predicted_ms.get(plan.bottleneck or "", 0.0))
         state = (tuple(plan.unplaced), tuple(plan.cap_violations))
         if state != self.unplaced_state:
-            # Logged when it changes, not every round.
+            # Logged when it changes (once more, empty, when it clears), not
+            # every round.
             self.unplaced_state = state
-            if plan.unplaced or plan.cap_violations:
-                self.event(ev="balance_unplaced", unplaced=plan.unplaced,
-                           cap_violations=plan.cap_violations)
+            self.event(ev="balance_unplaced", unplaced=plan.unplaced, cap_violations=plan.cap_violations)
 
     def recovery_targets(self, names: list[str]) -> dict[str, str]:
         """Live workers for bodies whose worker is gone, by the balancer: the
@@ -1338,6 +1350,12 @@ class Coordinator:
         refusal (remember_refusal), or one in the current retry ladder."""
         if not self.refused and not self.ladder:
             return set()
+        return self.timed_refusers(name, source, now) | self.ladder_refusers(name, source)
+
+    def timed_refusers(self, name: str, source: str = "checkpoint", now: float | None = None) -> set[str]:
+        """Workers whose remembered refusal (--refusal-memory-s) applies."""
+        if not self.refused:
+            return set()
         now = time.monotonic() if now is None else now
         cp = self.checkpoints.get(name)
         cur = node_type(cp[1]) if source == "checkpoint" and cp is not None else None
@@ -1358,17 +1376,41 @@ class Coordinator:
                 self.refusal_skips.discard((wid, n))
                 continue
             out.add(wid)
-        lad = self.ladder.get((name, source))
-        if lad is not None:
-            cp_t = cp[0] if source == "checkpoint" and cp is not None else None
-            if lad[0] != cp_t:
-                del self.ladder[(name, source)]  # another checkpoint: a new ladder
-            else:
-                for wid, pid in lad[1].items():
-                    w = self.workers.get(wid)
-                    if w is None or not pid or not w.webots_pid or w.webots_pid == pid:
-                        out.add(wid)  # a restarted Webots there may import it
         return out
+
+    def ladder_refusers(self, name: str, source: str = "checkpoint") -> set[str]:
+        """Workers that refused during the body's current recovery."""
+        lad = self.ladder.get((name, source))
+        if lad is None:
+            return set()
+        cp = self.checkpoints.get(name)
+        cp_t = cp[0] if source == "checkpoint" and cp is not None else None
+        if lad[0] != cp_t:
+            del self.ladder[(name, source)]  # another checkpoint: a new ladder
+            return set()
+        out = set()
+        for wid, pid in lad[1].items():
+            w = self.workers.get(wid)
+            if w is None or not pid or not w.webots_pid or w.webots_pid == pid:
+                out.add(wid)  # a restarted Webots there may import it
+        return out
+
+    def refusal_rows(self, now: float) -> list[dict[str, Any]]:
+        """The exclusions in force, one row per worker, body and source:
+        whether a remembered refusal applies (with its age and node type)
+        and whether the current ladder holds it."""
+        rows = []
+        keys = {(n, src) for (_wid, n, src) in self.refused} | set(self.ladder)
+        for n, src in sorted(keys):
+            timed = self.timed_refusers(n, src, now)
+            ladder = self.ladder_refusers(n, src)
+            for wid in sorted(timed | ladder):
+                r = self.refused.get((wid, n, src)) if wid in timed else None
+                rows.append({"worker": wid, "name": n, "source": src,
+                             "node_type": r.node_type if r is not None else None,
+                             "age_s": round(now - r.at, 1) if r is not None else None,
+                             "remembered": r is not None, "ladder": wid in ladder})
+        return rows
 
     def ladder_add(self, w: Worker, name: str, source: str) -> None:
         """A refusal (or a failed import of any kind) in the current retry
@@ -1389,23 +1431,37 @@ class Coordinator:
             if lad is not None:
                 lad[1].pop(wid, None)
         self.refusal_skips.discard((wid, name))
+        self.p1_tried.pop((wid, name), None)
 
-    def end_ladder(self, name: str) -> None:
-        """The body is hosted again: its retry ladders are over."""
+    def end_recovery(self, name: str) -> None:
+        """The body has an owner that holds it again, by any path (an
+        adopt, reconcile, a resumed claim, a duplicate resolved, a holder
+        found): its recovery is over, with its retry ladders (checkpoint
+        and world default) and the handoff's source kept for it."""
         self.ladder.pop((name, "checkpoint"), None)
         self.ladder.pop((name, "default"), None)
+        self.recovery_src.pop(name, None)
 
-    def place_target(self, name: str, exclude: set[str], prefer: str | None = None) -> Worker | None:
+    def place_target(self, name: str, exclude: set[str], prefer: str | None = None,
+                     protocol1: bool = False) -> Worker | None:
         """Where to import a body now (a retry, a world default), chosen as
         recovery placement chooses: a worker the balancer may use (its host
         enabled, enough memory, reported, not drained), whose physics step
         suits the body, that speaks protocol 2 (it says when it refuses) and
         is not in exclude. The preferred worker if it qualifies, else the
         balancer's choice. None: no such worker, and host policy is never
-        broken to place a body."""
+        broken to place a body.
+
+        protocol1: among protocol 1 workers instead (a rollout's old
+        workers), less those a recovery of this body already fell back to
+        within --refusal-memory-s (p1_tried)."""
         states = self.worker_states()
+        now = time.monotonic()
         ok = {wid for wid, st in states.items()
-              if wid not in exclude and self.balancer.eligible(st) and self.workers[wid].proto >= PROTOCOL}
+              if wid not in exclude and self.balancer.eligible(st)
+              and ((self.workers[wid].proto < PROTOCOL
+                    and now - self.p1_tried.get((wid, name), -math.inf) > self.args.refusal_memory_s)
+                   if protocol1 else self.workers[wid].proto >= PROTOCOL)}
         if not ok:
             return None
         cost, max_step = self.entity_cost(name), self.entity_max_step(name)
@@ -1417,23 +1473,35 @@ class Coordinator:
         wid = self.balancer.choose_worker({w: states[w] for w in ok}, units, cost, cell, max_step)
         return self.workers.get(wid) if wid is not None else None
 
-    def still_starting(self, name: str, exclude: set[str]) -> list[str]:
-        """Workers that may yet take the body once they have started: live
-        ones that have not reported (loading their world) and, within the
-        start-up grace, workers the config or the state file names that have
-        not connected yet (a fleet coming back after a restart). Host policy
-        and the physics step apply as in place_target, where known."""
+    def still_starting(self, name: str, exclude: set[str], since: float | None = None) -> list[str]:
+        """Workers that may yet take the body once they have started, each
+        for deferral_limit_s of that worker from since (default now): live
+        ones that have not reported (loading their world); dead ones that
+        were fenced (their Webots restarting), seen within that limit; and,
+        within the start-up grace, workers the config or the state file names
+        that have not connected yet (a fleet coming back after a restart).
+        Host policy, drain, protocol 2 and the physics step apply as in
+        place_target, where known."""
         out = []
+        now = time.monotonic()
+        since = now if since is None else since
         states = self.worker_states()
         cost, max_step = self.entity_cost(name), self.entity_max_step(name)
         probe = Unit("__probe__", (name,), cost, "", None, max_step)
-        for w in self.live():
-            if w.reported or w.wid in exclude or w.proto < PROTOCOL or w.drained:
+        for w in self.workers.values():
+            if w.wid in exclude or w.proto < PROTOCOL or w.drained:
+                continue
+            limit = self.deferral_limit_s(w)
+            if now - since > limit:
+                continue
+            if w.alive and w.reported:
+                continue
+            if not w.alive and (not w.fenced or now - w.seen > limit):
                 continue
             st = replace(states[w.wid], alive=True)
             if self.balancer.eligible(st) and self.balancer.step_ok(probe, st):
                 out.append(w.wid)
-        if time.monotonic() - self.t0 < self.args.startup_grace_s:
+        if now - self.t0 < self.args.startup_grace_s and now - since <= self.deferral_limit_s():
             for wid in self.expected_workers() - set(self.workers) - exclude:
                 host = (self.saved_clocks.get(wid) or {}).get("host")
                 if host is None or self.balancer.policy(host).enabled:
@@ -1447,22 +1515,22 @@ class Coordinator:
                  | set((self.cfg.get("cell_worker") or {}).values()))
         return {str(w) for w in named | set(self.saved_clocks) if w and w != UNHOSTED}
 
-    def deferral_limit_s(self) -> float:
-        """How long workers still starting may hold a deferred recovery: the
-        start-up grace, or the silence limit for a starting worker if longer
-        (a worker that connects but never reports holds nothing for ever)."""
-        return max(self.args.startup_grace_s, self.args.busy_dead_s)
+    def deferral_limit_s(self, w: Worker | None = None) -> float:
+        """How long a worker still starting may hold a deferred recovery:
+        the start-up grace, or the silence limit for a starting worker on
+        its host (busy_dead_s_of) if longer. A worker that connects but never
+        reports holds nothing for ever."""
+        busy = self.busy_dead_s_of(w) if w is not None else self.args.busy_dead_s
+        return max(self.args.startup_grace_s, busy)
 
     def waiting(self, name: str, refused: set[str], since: float) -> tuple[str, list[str]] | None:
         """Why a body that no worker may take now waits rather than giving
-        up: eligible workers still starting (within deferral_limit_s of
-        since), or no eligible worker at all (all drained, say), which says
-        nothing about the body. None: eligible workers exist and every one
-        has refused it."""
-        if time.monotonic() - since <= self.deferral_limit_s():
-            starting = self.still_starting(name, refused)
-            if starting:
-                return "workers still starting", starting
+        up: eligible workers still starting (still_starting), or no eligible
+        worker at all (all drained, say), which says nothing about the body.
+        None: eligible workers exist and every one has refused it."""
+        starting = self.still_starting(name, refused, since)
+        if starting:
+            return "workers still starting", starting
         if self.place_target(name, set()) is None:
             return "no eligible worker", []
         return None
@@ -1472,6 +1540,7 @@ class Coordinator:
         """Keep a recovery waiting, unhosted (logged once per deferral)."""
         self.owner[name] = UNHOSTED
         self.unit_targets.pop(name, None)
+        d.reason, d.waiting = wait
         if name in self.deferred:
             return
         self.deferred[name] = d
@@ -1480,12 +1549,22 @@ class Coordinator:
                    waiting=wait[1], refused_by=sorted(refused),
                    checkpoint=name in self.checkpoints)
 
+    def end_deferral(self, name: str, outcome: str) -> None:
+        """A deferred recovery is over (placed, dropped, given up, found
+        meanwhile): logged with how long it waited."""
+        d = self.deferred.pop(name, None)
+        if d is not None:
+            self.event(ev="deferral_end", name=name, source=d.source, outcome=outcome,
+                       waited_s=round(time.monotonic() - d.since, 1))
+
     def lost_body(self, name: str, why: str, holder_not: Worker | None = None) -> None:
         """A body its owner does not hold: it goes to a live worker that
         reports holding it, else it is unhosted, and adopt_unhosted imports
         it from its checkpoint."""
         holder = next((o for o in self.live() if o is not holder_not and self.holds(o, name)), None)
         self.owner[name] = holder.wid if holder is not None else UNHOSTED
+        if holder is not None:
+            self.end_recovery(name)
         self.unit_targets.pop(name, None)
         self.unhosted_logged.discard(name)
         self.event(ev="body_lost", name=name, why=why,
@@ -1554,6 +1633,7 @@ class Coordinator:
                 if pend is not None and pend[0] != w.wid:
                     self.pending_adopt.pop(name, None)
                 self.unit_targets.pop(name, None)
+                self.end_recovery(name)
                 self.event(ev="body_found", name=name, worker=w.wid, was=cur,
                            cancelled_adopt=pend[0] if pend is not None and pend[0] != w.wid else None)
 
@@ -1592,6 +1672,7 @@ class Coordinator:
             else:
                 self.owner[name] = w.wid
                 self.unit_targets.pop(name, None)
+                self.end_recovery(name)
                 self.event(ev="body_found", name=name, worker=w.wid, was=cur, cancelled_adopt=None,
                            why="duplicate_body")
             self.dup_since.pop(key, None)
@@ -1680,18 +1761,18 @@ class Coordinator:
                     m["phase"] = "import"
                     dst.send({"type": "adopt", "name": name, "wbt": self.checkpoints[name][1],
                               "tag": m["T"]})
-                elif dst.proto >= PROTOCOL and dst.wid in self.refusers(name, "default"):
-                    # It refused this body's world default: the handoff ends,
-                    # and the default goes where place_default puts it.
-                    self.abort_migration(name, "swap state not finite, world default refused there",
-                                         owner=UNHOSTED)
-                    self.place_default(name, "swap state not finite", worker=dst.wid)
-                elif dst.proto >= PROTOCOL:
+                elif dst.proto >= PROTOCOL and dst.wid not in self.refusers(name, "default"):
                     m["phase"] = "import"
                     dst.send({"type": "adopt", "name": name, "source": "default", "tag": m["T"]})
                     self.event(ev="default_restore", name=name, dst=dst.wid, why="swap state not finite")
                 else:
-                    dst.send({"type": "swap_in", "name": name, "state": msg["state"], "tag": "swap"})
+                    # It refused this body's world default, or cannot import
+                    # one (protocol 1): the handoff ends, and the default goes
+                    # where place_default puts it. A non-finite state is
+                    # never sent anywhere.
+                    self.abort_migration(name, "swap state not finite, no world default there",
+                                         owner=UNHOSTED)
+                    self.place_default(name, "swap state not finite", worker=dst.wid)
                 return
             m["state"] = msg["state"]  # to put the body back if the destination cannot take it
             dst.send({"type": "swap_in", "name": name, "state": msg["state"], "tag": "swap"})
@@ -1770,6 +1851,8 @@ class Coordinator:
             if src is not None:
                 src.hold_ms = None
             w.hold_ms = None
+            # Its last resort for the whole recovery, not only this step.
+            self.recovery_src[name] = m["src"]
         if pend is not None and pend[0] == w.wid:
             self.pending_adopt.pop(name, None)
         w.last_ents = set(w.last_ents) - {name}
@@ -1783,6 +1866,7 @@ class Coordinator:
         holder = next((o for o in self.live() if o.wid not in not_holders and self.holds(o, name)), None)
         if holder is not None:
             self.owner[name] = holder.wid
+            self.end_recovery(name)
             self.event(ev="body_found", name=name, worker=holder.wid, was=w.wid, cancelled_adopt=None,
                        why="import failed")
         elif (m is not None and m.get("state") is not None and src is not None and src.alive
@@ -1790,6 +1874,7 @@ class Coordinator:
             # The source parked the body as a replica at the swap release:
             # it takes it back, as it is.
             self.owner[name] = src.wid
+            self.end_recovery(name)
             src.send({"type": "swap_in", "name": name, "state": m["state"], "tag": "abort_restore"})
             self.event(ev="migrate_abort", name=name, src=src.wid, dst=w.wid, phase=m["phase"],
                        why="fallback import refused", owner=src.wid,
@@ -1799,13 +1884,12 @@ class Coordinator:
             # the kept checkpoint (or the world default).
             self.owner[name] = UNHOSTED
             self.unhosted_logged.discard(name)
-            self.event(ev="recovery_deferred", name=name, worker=w.wid, why="stopping",
-                       checkpoint=name in self.checkpoints)
+            self.event(ev="recovery_deferred", name=name, worker=w.wid, source=kind, why="stopping",
+                       waiting=[], checkpoint=name in self.checkpoints)
         else:
-            self.deferred.pop(name, None)  # a recovery that waited and was refused: a new step
+            self.end_deferral(name, "refused")  # one that waited and was refused: a new step
             if kind == "checkpoint" and cp is not None:
-                d = Deferral(time.monotonic(), "checkpoint", m["src"] if m is not None else None,
-                             "import failed")
+                d = Deferral(time.monotonic(), "checkpoint", "import failed")
                 self.retry_checkpoint(name, d, worker=w.wid, err=msg.get("error"))
             else:
                 why = "import failed" if kind != "default" else f"world default refused by {w.wid}"
@@ -1819,24 +1903,35 @@ class Coordinator:
         it qualifies). Else, as a last resort, on the handoff's source even
         if it does not qualify (drained, a disabled host, a coarse step): it
         ran the body until the handoff, and the checkpoint is the body's
-        live state. Else it waits (deferred) while eligible workers are
-        still starting or none is eligible at all. Else every eligible
-        worker refused it: the checkpoint is dropped, and the world default
-        placed (place_default)."""
+        live state. The source is kept for the whole recovery
+        (recovery_src), however many workers refuse first. Else it waits
+        (deferred) while eligible workers are still starting; with no
+        eligible protocol 2 worker at all, it goes to an eligible protocol 1
+        worker (a rollout's old workers, which do not say when they refuse:
+        at most once per worker and body per --refusal-memory-s, the adopt
+        timing out otherwise), or waits. Else every eligible worker refused
+        it: the checkpoint is dropped, and the world default placed
+        (place_default)."""
         refused = self.refusers(name)
-        target = self.place_target(name, refused, prefer=d.src)
+        src_wid = self.recovery_src.get(name)
+        target = self.place_target(name, refused, prefer=src_wid)
         extra: dict[str, Any] = {}
-        if target is None and d.src is not None:
-            s = self.workers.get(d.src)
+        if target is None and src_wid is not None:
+            s = self.workers.get(src_wid)
             if (s is not None and s.alive and s.reported and s.proto >= PROTOCOL
                     and s.wid not in refused):
                 target, extra = s, {"last_resort": "the handoff's source"}
+        wait = self.waiting(name, refused, d.since) if target is None else None
+        if wait is not None and wait[0] == "no eligible worker":
+            target = self.place_target(name, refused, protocol1=True)
+            if target is not None:
+                self.p1_tried[(target.wid, name)] = time.monotonic()
+                extra = {"protocol": target.proto, "why": "no eligible protocol 2 worker"}
         if target is not None:
-            self.deferred.pop(name, None)
-            self.adopt_from_checkpoint(name, target.wid, "import_retry", refused_by=sorted(refused), **extra)
+            self.end_deferral(name, "placed")
+            self.adopt_from_checkpoint(name, target.wid, d.tag, refused_by=sorted(refused), **extra)
             self.recoveries_total += 1
             return
-        wait = self.waiting(name, refused, d.since)
         if wait is not None:
             # A restart (others still loading), or no worker it may go to:
             # the checkpoint is kept, and retry_deferred imports it as soon
@@ -1845,9 +1940,10 @@ class Coordinator:
             return
         # Refused by every worker that may take it: it would fail the same
         # way again.
-        self.deferred.pop(name, None)
+        self.end_deferral(name, "checkpoint dropped")
         cp = self.checkpoints.pop(name)
         self.ladder.pop((name, "checkpoint"), None)
+        self.recovery_src.pop(name, None)
         self.event(ev="checkpoint_dropped", name=name, checkpoint_t_ms=cp[0], why=d.why,
                    refused_by=sorted(refused))
         self.place_default(name, d.why, worker=worker, err=err)
@@ -1860,7 +1956,8 @@ class Coordinator:
         for name, d in list(self.deferred.items()):
             if (self.owner.get(name) != UNHOSTED or name in self.pending_adopt or name in self.migrating
                     or (d.source == "checkpoint" and name not in self.checkpoints) or self.stopping):
-                del self.deferred[name]  # found, placed or dropped meanwhile
+                # Found, placed or dropped meanwhile, or the coordinator stops.
+                self.end_deferral(name, "stopping" if self.stopping else "found")
                 continue
             if d.source == "checkpoint":
                 self.retry_checkpoint(name, d)
@@ -1877,15 +1974,19 @@ class Coordinator:
         refused = self.refusers(name, "default")
         dflt = self.place_target(name, refused)
         if dflt is not None:
-            self.deferred.pop(name, None)
+            self.end_deferral(name, "placed")
             self.default_restore(name, dflt, why=why)
             return
         since = time.monotonic() if since is None else since
         wait = self.waiting(name, refused, since)
         if wait is not None and not self.stopping:
-            self.defer(name, Deferral(since, "default", None, why), wait, refused, worker)
+            d = self.deferred.get(name)
+            if d is None or d.source != "default":
+                self.end_deferral(name, "world default")
+                d = Deferral(since, "default", why, tag="default_restore")
+            self.defer(name, d, wait, refused, worker)
             return
-        self.deferred.pop(name, None)
+        self.end_deferral(name, "unrecoverable")
         self.owner[name] = UNHOSTED
         self.unhosted_logged.discard(name)  # adopt_unhosted logs it once more, as unhosted
         self.event(ev="body_unrecoverable" if refused else "unhosted", name=name, worker=worker, err=err,
@@ -1917,7 +2018,7 @@ class Coordinator:
         if m is not None and m["dst"] != w.wid:
             m = None  # someone else's handoff of this body: not completed by this reply
         self.forget_refusals(w.wid, name)  # this worker imports it; others' refusals stand
-        self.end_ladder(name)
+        self.end_recovery(name)
         pend = self.pending_adopt.get(name)
         if m is not None and pend is not None and pend[0] != w.wid:
             # A handoff lands while an import of the same body is pending on
@@ -2015,7 +2116,7 @@ class Coordinator:
                 # Nowhere it may go now: it waits, unhosted with its
                 # checkpoint, or the checkpoint is dropped if every eligible
                 # worker refused it (retry_checkpoint).
-                self.retry_checkpoint(name, Deferral(now, "checkpoint", None, "recover"))
+                self.retry_checkpoint(name, Deferral(now, "checkpoint", "recover", tag="recover"))
                 continue
             self.adopt_from_checkpoint(name, wid, "recover")
             self.recoveries_total += 1
@@ -2062,7 +2163,8 @@ class Coordinator:
             else:
                 # No worker it may go to: it waits (retry_deferred), or its
                 # checkpoint is dropped if every eligible worker refused it.
-                self.retry_checkpoint(name, Deferral(now, "checkpoint", None, "adopt_unhosted"))
+                d = Deferral(now, "checkpoint", "adopt_unhosted", tag="adopt_unhosted")
+                self.retry_checkpoint(name, d)
 
     def import_only(self, name):
         """Bodies handed over by export and import, never by a state swap."""
@@ -2488,11 +2590,15 @@ class Coordinator:
                           for n, m in self.migrating.items()},
             "pending_adopt": {n: {"worker": wid, "age_s": round(now - since, 1)}
                               for n, (wid, since) in self.pending_adopt.items()},
-            # Workers that refused a body's import recently (remember_refusal).
-            "refusals": [{"worker": wid, "name": n, "source": src, "node_type": r.node_type,
-                          "age_s": round(now - r.at, 1)}
-                         for (wid, n, src), r in sorted(self.refused.items())
-                         if wid in self.refusers(n, src, now)],
+            # Workers a body is kept from: a refusal remembered for
+            # --refusal-memory-s, the body's current retry ladder, or both.
+            "refusals": self.refusal_rows(now),
+            # Recoveries that wait (retry_deferred).
+            "deferred": {n: {"source": d.source, "why": d.why, "reason": d.reason,
+                             "waiting": list(d.waiting), "age_s": round(now - d.since, 1),
+                             "since": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                    time.gmtime(time.time() - (now - d.since)))}
+                         for n, d in sorted(self.deferred.items())},
             "world_hold": {"max_ms": round(self.hold_max_ms, 1), "total_ms": round(self.hold_total_ms, 1),
                            "count": self.hold_count},
             "checkpoints": {n: round(t, 1) for n, (t, _wbt) in sorted(self.checkpoints.items())},
@@ -2666,6 +2772,7 @@ class Coordinator:
                 self.owner[name] = w.wid
                 self.restore.discard(name)
                 self.pending_adopt.pop(name, None)
+                self.end_recovery(name)
                 claimed.append(name)
         self.event(ev="resume_claim", worker=w.wid, claimed=claimed, refused=refused, unclaimed=unclaimed)
         if refused:
