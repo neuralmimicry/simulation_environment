@@ -240,12 +240,70 @@ class SoakSummaryTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertFalse(s["criteria"]["planned_restarts_nothing_in_flight"])
 
+    def test_deferred_recoveries_are_counted_next_to_unhosted(self) -> None:
+        # Round-5 review: recovery_deferred and its end (deferral_end).
+        events, perturb = soak()
+        events += [
+            {"ev": "recovery_deferred", "t": T0 + 100, "name": "NM_PLAY_BALL_RED", "source": "checkpoint",
+             "why": "no eligible worker", "waiting": []},
+            {"ev": "deferral_end", "t": T0 + 160, "name": "NM_PLAY_BALL_RED", "source": "checkpoint",
+             "outcome": "import_sent", "waited_s": 60.0},
+            {"ev": "recovery_deferred", "t": T0 + 200, "name": "AARNN_SLOT_09", "source": "default",
+             "why": "workers still starting", "waiting": ["w1"]},
+            {"ev": "unhosted", "t": T0 + 210, "name": "AARNN_SLOT_09"},
+        ]
+        rc, s = self.run_cli(events, perturb)
+        self.assertEqual(s["unhosted_events"], 1)
+        self.assertEqual(s["recoveries_deferred"], {"events": 2, "ended": 1, "outcomes": {"import_sent": 1},
+                                                    "max_wait_s": 60.0,
+                                                    "still_waiting": ["AARNN_SLOT_09"]})
+
+    def test_a_deferral_without_deferral_end_ends_with_the_body_settled(self) -> None:
+        # Round-6 review (F6): logs from coordinators before deferral_end, or
+        # from one that crashed, have recovery_deferred and no end.
+        def deferred(t: float, name: str) -> dict:
+            return {"ev": "recovery_deferred", "t": t, "name": name, "why": "workers still starting"}
+
+        settles = [
+            {"ev": "import_retry", "t": T0 + 110, "name": "A", "dst": "w1"},
+            {"ev": "body_found", "t": T0 + 120, "name": "B", "worker": "w2"},
+            {"ev": "checkpoint_dropped", "t": T0 + 130, "name": "C"},
+            {"ev": "default_restore", "t": T0 + 140, "name": "D", "dst": "w0"},
+            {"ev": "migrate_done", "t": T0 + 150, "name": "E", "src": "w0", "dst": "w1"},
+            {"ev": "resume_claim", "t": T0 + 160, "worker": "w1", "claimed": ["F"], "refused": []},
+            {"ev": "body_found", "t": T0 + 50, "name": "G", "worker": "w2"},  # before its deferral
+        ]
+        old = [deferred(T0 + 100, n) for n in "ABCDEFG"]
+        self.assertEqual(ss.deferral_summary(old, [], settles)["still_waiting"], ["G"])
+        events, perturb = soak()
+        rc, s = self.run_cli(events + old + settles, perturb)
+        self.assertEqual(s["recoveries_deferred"]["still_waiting"], ["G"])
+        self.assertEqual(s["recoveries_deferred"]["ended"], 0)
+
     def test_a_lost_body_fails(self) -> None:
         events, perturb = soak()
         events.append({"ev": "body_lost", "t": T0 + 3600, "name": "NM_PLAY_BALL_RED", "why": "x"})
         rc, s = self.run_cli(events, perturb)
         self.assertEqual(rc, 1)
         self.assertFalse(s["criteria"]["no_lost_bodies"])
+
+    def test_a_failed_import_fails_and_stale_states_are_listed(self) -> None:
+        events, perturb = soak()
+        events.append({"ev": "state_stale", "t": T0 + 2, "archived": "/x/state.json.stale-1",
+                       "saved_world": "a" * 64, "world": "b" * 64})
+        # A refusal of an import cancelled meanwhile is no loss.
+        events.append({"ev": "import_failed", "t": T0 + 60, "name": "NM_PLAY_BALL_RED", "worker": "w1",
+                       "source": "checkpoint", "err": "import failed", "stale": True})
+        rc, s = self.run_cli(events, perturb)
+        self.assertEqual(rc, 0, s["criteria"])
+        self.assertEqual(s["failed_imports"], [])
+        self.assertEqual([x["ev"] for x in s["stale_states"]], ["state_stale"])
+        events.append({"ev": "import_failed", "t": T0 + 3600, "name": "NM_PLAY_BALL_RED", "worker": "w1",
+                       "source": "checkpoint", "err": "import failed", "stale": False})
+        rc, s = self.run_cli(events, perturb)
+        self.assertEqual(rc, 1)
+        self.assertFalse(s["criteria"]["no_failed_imports"])
+        self.assertEqual(s["failed_imports"][0]["name"], "NM_PLAY_BALL_RED")
 
     def test_a_stall_that_never_catches_up_shows_a_deficit(self) -> None:
         events, perturb = soak()

@@ -89,7 +89,9 @@ In short:
     real time whatever it holds. In the 14 December soak that read as slow
     and drove both sm01 workers' corrections to the 0.5 floor, so they held
     nothing. Steps at or under `basic_ms × realtime_floor` (1.02) can now
-    raise the correction but never lower it.
+    raise the correction but never lower it. This applies to real-time
+    workers only: in fast mode a step has no real-time sleep in it, so a
+    short step is its own cost and is measured like any other.
   - A worker that holds nothing measures nothing. Its correction relaxes
     toward 1 with a half-life of `idle_relax_s` (1800 s), so an old penalty
     cannot keep a host empty for good.
@@ -428,13 +430,43 @@ coordinator-extra.json`, both written from the role's variables:
   "cells": [...], "cell_worker": {...}, "initial_owner": {...},
   "hosts": {"sm01": {"enabled": false}, "sm00": {"max_share": 0.5}},
   "balancer": {"hysteresis": 0.15, "cooldown_s": 30, "max_moves": 1},
-  "kind_costs_ms": {"nao": 4.4, "fly": 20.0, "worm": 4.0, "fish": 1.5, "prop": 0.05},
-  "pins": {"AARNN_NETWORK_SHARED_SNN": "w0"}
+  "kind_costs_ms": {"nao": 4.4, "fly": 6.5, "worm": 5.8, "fish": 1.5, "prop": 0.05},
+  "pins": {"AARNN_NETWORK_SHARED_SNN": "w0"},
+  "world": {"id": "<sha256>", "file": "dphys_world.wbt", "protos": [...], "importable": [...]}
 }
 ```
 
 - `kind_costs_ms` must be measured again on R2027a. Run one body per
-  worker (`NM_DPHYS_OWN`) on sm00 and on qc04.
+  worker (`NM_DPHYS_OWN`) on sm00 and on qc04, in fast mode (real-time
+  mode floors a worker's step at `basic_ms`, so it cannot measure a body
+  cheaper than that).
+  - The defaults (`balancer.py`, `DEFAULT_COSTS_MS`) are those above, in
+    reference-core (sm01) CPU ms per 8 ms physics step, plus the balancer's
+    per-worker `base_ms` (1.3, the empty-worker floor). A profile's CPU ms
+    per 32 ms agent step on a host converts as: subtract the floor, divide
+    by the 4 physics steps and by the host's cost ratio to sm01 (qc03 1.27
+    for a whole fly worker, 1.23 for the LCP alone).
+  - 15 December profile (R2027a, CPU per agent step): fly 31.2 ms on sm01
+    and 39.6 ms on qc03, worm 35.6 ms and a NAO with three props 27.2 ms on
+    qc03, an empty worker 6.4 ms on qc03. That gives fly 6.5, worm 5.8 (was
+    4.0) and a floor of 1.3 (was 0.1); the NAO's 4.0 is within 10 % of the
+    4.4 measured on sm01, which stays.
+  - The fly default was 20 ms, measured for the legacy connectome flies
+    (`DrosophilaBancRobot`, `DrosophilaFafbRobot`). With the bio flies the
+    worlds place now, 20 ms drove every loaded worker's speed correction to
+    its 2.0 ceiling in the 15 December soak, and the balancer then planned no
+    moves. A world that still places a legacy fly sets
+    `kind_costs_ms: {"fly": 20}` (the role's `webots_dphys_kind_costs_ms`).
+  - Real-time mode cannot measure these: R2027a's real-time step timer
+    fires every 8 ms, and a step whose controllers have not answered by a
+    tick waits for the next one, so every physics step costs whole ticks
+    (the female fly 16 ms of wall time for 9.9 ms of CPU; `step_ms` is a
+    staircase). Fast mode measures CPU.
+- `world` (written by `make_trial_config.py`, never by `--extra`) names
+  the worker world: a hash of the world file and of every PROTO it declares
+  (local PROTO files by content, and the PROTOs they declare in turn;
+  remote ones by URL), with the PROTOs it declares and those a worker may
+  import. The coordinator's state file records it (state identity, below).
 - **Speed.** Interleaved A/B runs found no meaningful per-core regression
   on either architecture. Both used `nao_active` with `--cpus=2`, nice 10
   and `--mode=fast`, and the NAO end positions were identical:
@@ -505,7 +537,9 @@ as long as the world had already run: the world froze. Now:
   of the window base until its first report and, having not reported, out
   of placement. At that report it is offset again by whatever it fell
   behind while it started (stage `first report`), and joins the window.
-  Islands then reach it by ordinary handoffs, whose times line up.
+  Until that report its gate allows a single step, so it never steps
+  against a gate that the new offset makes stale. Islands then reach it by
+  ordinary handoffs, whose times line up.
 - Within `--align-ms` the offset stays 0 and the world waits for the
   worker, as before. The usual case is a fresh world start, where the
   workers' clocks start within seconds of each other.
@@ -521,6 +555,242 @@ as long as the world had already run: the world froze. Now:
   so a body handed between workers with different offsets jumps in phase
   once (synthetic load only). Production controllers must not compare
   their sim time across workers.
+
+**Wall pacing (fast mode).** Webots' real-time mode never makes up a stall,
+and workers tied together by the window each lose time on every jitter: the
+15 December soak ran at a world pace of 0.95 with every worker empty, under
+the 0.98 bar. Workers may instead run Webots in fast mode while the
+coordinator paces the world:
+- Every gate is also capped by the wall line, which advances one sim ms per
+  wall ms. A worker's cap is the line minus its agent step, so a step it
+  may start ends at or before the line: no worker ever runs ahead of real
+  time, and one that fell behind catches up at full speed.
+- The line is anchored at the window base when pacing starts: at a
+  coordinator start, or once workers come back after every worker left. A
+  restarted coordinator therefore never bursts to make up its downtime
+  (`pace_anchor` event).
+- Catch-up is bounded: when the window base falls more than
+  `--pace-debt-ms` (default `--max-lag-ms`, 500 ms) behind the line, the
+  line moves back to it. A 2 s stall makes up 0.5 s at full speed and
+  gives up 1.5 s. Slides are grouped into episodes: one `pace_slide` event
+  with `stage` `start`, and one with `stage` `end` (with `slid_ms`, the sim
+  time given up, and `s`, its length). An episode ends when the world is
+  back within half the bound, or after 1 s with no slide. A world that runs
+  below real time slides on almost every push; it now logs one episode, not
+  hundreds of events. `slides` in `/status` counts episodes.
+- The cap moves with the wall clock alone, so the coordinator refreshes it
+  on its 20 ms control-loop tick. A gate pushed on a worker's message keeps
+  the cap last sent. Before, every message re-sent every worker's cap, and
+  the gate traffic grew with the square of the worker count (81 gates per
+  worker per second at 6 paced workers in a simulation, 50 now, at any
+  count).
+- Workers name their Webots mode in their hello. `--pace auto` (the
+  default) paces the world whenever a live worker runs in fast mode (a
+  paused, stepping or unknown mode does not turn pacing on); `--pace wall`
+  always. `--pace-debt-ms` must be above 0. A fast worker is never run without the cap,
+  and a worker in fast mode that no coordinator caps (none yet, the link
+  lost without a lease, a gate released after a silence) holds itself to
+  real time with the same bound (`NM_DPHYS_MAX_DEBT_MS`, 500).
+- A world of real-time workers is not paced and runs exactly as before.
+- `basicTimeStep`, the agent step and the sensor periods do not change.
+  Waiting at the wall cap is not a world hold (`world_hold` counts the
+  window gate alone).
+- `world_pace` stays sim seconds per wall second of the slowest worker in
+  the window. `/status` adds each worker's `mode` and a `pacing` block
+  (`on`, `line_ms`, `debt_ms`, `slides`, `slid_ms`); `/metrics` adds
+  `dphys_wall_debt_ms` and `dphys_pace_slid_ms_total`; the `report` event
+  adds `wall_debt_ms`.
+- To use it, the swarmhpc role sets `webots_dphys_mode: fast` (it is
+  `realtime` today; not changed here). Fast mode also removes the
+  real-time timer's tick rounding (each physics step a whole number of 8 ms
+  ticks: 24 ms lost per 32 ms step for the female fly in the 15 December
+  profile, 9-10 ms for the male fly, the worm and the NAO) and lets
+  `step_ms` measure CPU.
+- Cost: in fast mode Webots' main loop never sleeps. While it waits for a
+  controller, the agent at its gate included, it polls again at once (a
+  0 ms step timer, `WbSimulationWorld::modeChanged`), so each fast worker
+  keeps one core busy: 99.9 % per `webots-bin` in a laptop trial whose
+  physics needed about 1 %. Real-time workers do not spin. Pausing the
+  simulation from the agent while it waits (`simulationSetMode`) was tried
+  and is worse (274 % CPU per Webots, `step_ms` from 0.4 to 14 ms), so the
+  fix belongs in the engine: in fast mode, wait for the controllers'
+  requests as paused and step modes already do (`retryStepLater`) instead
+  of polling. Until then, a host that shares its cores (sm01 with Gail)
+  can keep its workers in real-time mode: mixed modes are paced together.
+
+**State identity.** The state file records the `world` block of the
+config it was saved with (state version 2). A state saved for another world
+(a changed world file, a PROTO renamed, dropped or no longer importable, a
+PROTO file edited), a version 1 state (no identity), or an unreadable file
+is never restored: it is moved aside, beside itself
+(`coordinator-state.json.stale-<UTC time>`), a `state_stale`,
+`state_version_mismatch` or `state_unreadable` event says why (for a stale
+state: the PROTOs and importable PROTOs gone and new, and the bodies whose
+checkpoints were set aside), and the coordinator starts from the config. On
+15 December a state from the previous world was restored after a redeploy:
+its checkpoints named PROTOs the new world no longer declared importable,
+and every import failed. The first start after this change archives the
+existing version 1 state, once, by design. Only the bodies' part is set
+aside (owner map, checkpoints, poses, regions, corrections): the world
+clock (`world_t_ms`) and the workers' clock offsets (`clocks`) are restored
+from any readable state file, version 1 included. Without them, a worker
+that kept running across the restart with a clock ahead of the world got
+offset 0 and waited at its gate for the whole difference (an hour in the
+review's probe).
+
+**Failed imports and lost nodes.** An import Webots refuses creates
+nothing. The worker checks that the scene really has a new node: the
+root's last child after the import must have a higher node id than the
+last child before it (Webots numbers nodes in creation order; a child count
+could be fooled by another supervisor removing a node at the same time).
+Before, a refused import took the root's previous last node as the body,
+whose handle went invalid later and flooded the log with NaN poses. The
+worker answers `adopted` with an error (`import_failed`), and the
+coordinator goes down this list:
+1. A live worker that reports holding the body keeps it (`body_found`).
+   The handoff's source does not count: it exported or parked the body, and
+   its last report may predate that.
+2. A swap whose fallback import was refused goes back to its source, which
+   still has the body parked (`swap_in` with tag `abort_restore`,
+   `migrate_abort` with `why` `fallback import refused`).
+3. While the coordinator stops (lease hold), the checkpoint is kept and the
+   body is left unhosted for the next coordinator (`recovery_deferred`).
+4. The checkpoint is retried where recovery placement would put it
+   (`import_retry`, with `refused_by`): the balancer's choice among the
+   workers it may use (host enabled, so never sm01 while Gail owns it;
+   enough memory; reported; not drained) whose physics step suits the body,
+   that speak protocol 2 and have not refused it. The handoff's source is
+   first choice when it qualifies.
+5. Else the handoff's source takes the body back as a last resort, even
+   drained or with a physics step too coarse for it (`import_retry` with
+   `last_resort`): it ran the body until the handoff, and the checkpoint is
+   the body's live state. The planner moves it on once a worker qualifies;
+   a drain is a soft request, and the refusal memory keeps the next move
+   off the worker that refused it. A source on a disabled host is never a
+   last resort (hard policy, such as Gail's host), and the checkpoint goes
+   on down the list. The source
+   stays the last resort for the whole recovery, however many workers
+   refuse before it, until the body is hosted again (by any path, its
+   owner's report included, even when an adopt reply was lost).
+6. Else, while such workers are still starting (a fleet coming back after a
+   restart: connected but not reported; dead, fenced and seen recently,
+   their Webots restarting, so the only worker able to host a body is
+   waited for; or, within the start-up grace, named by the config or the
+   state file and not connected yet, on a host that is not disabled), or
+   while no worker is eligible at all (all drained, say), the checkpoint is
+   kept and the body waits, unhosted (`recovery_deferred`, with `why` and
+   `waiting`); it is retried every 0.25 s and imported as soon as a worker
+   qualifies. A worker still starting holds it for the start-up grace or
+   its host's silence limit for a starting worker (`--busy-dead-s`, or the
+   host's `dead_s` if longer), whichever is longer. With no eligible
+   protocol 2 worker at all, an otherwise eligible protocol 1 worker takes
+   the checkpoint (a rollout's old workers; event with `protocol` 1), at
+   most once per worker and body per `--refusal-memory-s`: it cannot say
+   if it refuses, so its adopt times out instead. `deferral_end` logs how
+   each wait ended (`outcome`, `waited_s`), and `/status` lists the
+   recoveries waiting (`deferred`: source, why, reason, waiting, since).
+7. Else eligible workers exist and every one has refused it: the checkpoint
+   is dropped (`checkpoint_dropped`, with `refused_by`), and the body is
+   placed again from the copy in a worker's own world file (`adopt` with
+   source `default`, event `default_restore`), on the balancer's choice
+   among the same workers, less those that refused the default. It waits
+   the same way (`recovery_deferred` with `source` `default`).
+8. Otherwise the body is unhosted (`body_unrecoverable` when workers refused
+   the default, else `unhosted`): a disabled host is never used to place a
+   body (a drain is waived only for the source's last resort, step 5), and
+   a body is never owned by a worker that cannot see it.
+- Every step is logged. Retries, defaults and every recovery (a dead
+  worker's bodies, unhosted bodies) go to protocol 2 workers (below),
+  protocol 1 only as in step 6, never to a worker that refused the body,
+  and follow host policy. A refusal from a worker already declared dead is
+  handled the same way, on the live workers.
+- Refusals are remembered for `--refusal-memory-s` (900 s; at least 60 s,
+  a handoff's round trip) per worker and body: a refused import, prebuild
+  or handoff import, and separately a refused world default. An import
+  error that is not Webots refusing (`nothing to import`, `no world
+  default`) is not remembered. Until then the planner never places the
+  body's island there, nor an island holding the body together with
+  bodies on that worker (the balancer's `step_ok` checks the island's
+  `avoid` list: every member's refusers, less that member's own holder), a
+  handoff there is skipped (`handoff_skipped`, once per refusal), no
+  prebuild goes there, a planned move there is cancelled
+  (`move_cancelled`), and retries pass that worker by. A worker's own
+  successful import or prebuild of the body ends its refusal, and so do a
+  restarted Webots there (a new pid) and a checkpoint of another node type;
+  other workers' refusals stand. Without this, a fleet with one engine that
+  lacks a body's PROTO stopped, exported and re-imported that body about
+  every 40 s (plan, cooldown, refusal, retry on the source). `/status`
+  lists the exclusions in force (`refusals`: one row per worker and body,
+  with `remembered` and `ladder`).
+- Within one recovery, the workers that refused (with any error) are never
+  asked again until the body is hosted again (by an import, a report that
+  finds it, a resumed claim or a duplicate resolved), its checkpoint
+  changes or their Webots restarts, whatever the memory: the ladder always
+  ends, and never outlasts the recovery.
+- `balance_unplaced` is logged when the islands the planner cannot place
+  change, and once, empty, when they clear; not every round.
+- A checkpoint that is not finite (NaN or infinity among its numbers, not
+  in quoted strings, comments, DEF/USE names or node types: a body whose
+  physics blew up) never replaces the last good one
+  (`checkpoint_nonfinite`, logged once until a good one comes). An import
+  handoff then sends the last good checkpoint. A swap state whose root pose
+  is not finite is not applied: the destination imports the last good
+  checkpoint instead (`state_nonfinite`); with no checkpoint, the
+  destination imports its world default, unless it refused it or speaks
+  protocol 1, when the handoff ends and the default is placed as in
+  step 7. A non-finite state is never sent to a worker.
+- a refused prebuild leaves no replica and is not retried with the same
+  checkpoint, nor within 60 s (`prebuild_failed`), nor at all while the
+  refusal is remembered;
+- a worker drops an owned body whose node handle has gone invalid and
+  reports it (`lost`, then `body_lost`); an owner that has not reported a
+  body it owns, with no handoff or import of it in flight, for
+  `--missing-grace-s` (10 s) loses it (`owner_missing`). Either way it is
+  re-created like any unhosted body.
+- Workers never write a non-finite pose to a ghost, nor report one; the
+  coordinator never stores one, nor restores one from the state file.
+  Errors that can repeat every step are logged at most once per
+  `NM_DPHYS_LOG_EVERY_S` (10 s) per body, with the count held back, and
+  the worker's counters (`faults`: `import_failed`, `ghost_import_failed`,
+  `lost_node`, `pose_nonfinite`, `ghost_nonfinite`) are in its state
+  reports and `/status`.
+- `soak_summary.py` fails a soak with any import refused for real
+  (`no_failed_imports`; a refusal of an import cancelled meanwhile is
+  `stale` and does not count) and lists the stale states archived. It
+  counts the recoveries that waited next to `unhosted`
+  (`recoveries_deferred`: events, ended, outcomes, longest wait, and the
+  bodies still waiting at the window's end).
+
+**Protocol and deploy order.** Refused-import replies (`adopted` and
+`prebuilt` with an error), `lost` reports and adopts from the world default
+are worker protocol 2. Workers name their protocol in their hello
+(`"proto": 2`, none before), and the coordinator announces its own in every
+lease. A coordinator older than this change answered an import error by
+resending the same refused checkpoint for ever, and took a refused
+`prebuilt` for a replica. A protocol 2 worker therefore sends import errors
+only to a coordinator that announced protocol 2: an older one gets no
+answer, its adopt times out and its prebuild slot expires after 60 s. This
+coordinator sends retries and world-default adopts only to protocol 2
+workers, and recovers bodies onto protocol 2 workers where it can. While
+no protocol 2 worker is eligible (every live worker still speaks protocol
+1), a dead worker's bodies go to an eligible protocol 1 worker, as before
+this change, at most once per worker and body per `--refusal-memory-s`
+(a protocol 1 worker cannot say it refused; its adopt times out). Even so,
+**deploy the coordinator first, or together with the workers**, never
+workers first: mixed versions work, but the new recovery needs both
+sides. `/status` shows each worker's `proto`, and the `hello` event names
+it: after a rollout every worker should show 2.
+
+**Parked replicas.** A replica parked in its garage still runs physics: a
+props-only worker spent 43 % of its CPU on an awake NAO replica (15 December
+profile). Where the engine has the Webots fork's supervisor call to pause a
+body's physics (`Node.pausePhysics()` and `Node.resumePhysics()`, wrapping
+`WbSolid::pausePhysics` and `resumePhysics`), the worker pauses a replica
+once it is parked (a swap release or a prebuild) and resumes it at its
+swap-in, before its velocities are set, since resuming zeroes them. On an
+engine without the call nothing changes; `NM_DPHYS_PAUSE_REPLICAS=0` turns
+it off. The balancer still counts replicas at `--replica-cost`: lower it
+once paused replicas are measured.
 
 ## Quiet restarts
 

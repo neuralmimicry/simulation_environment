@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import io
 import json
+import math
 import os
 import signal
 import socket
@@ -65,11 +67,12 @@ def make(*argv: str, cfg: dict | None = None) -> co.Coordinator:
 
 
 def add_worker(c: co.Coordinator, wid: str, host: str, arch: str, rate: float,
-               cores: float = 8.0) -> FakeWriter:
+               cores: float = 8.0, proto: int = co.PROTOCOL) -> FakeWriter:
     writer = FakeWriter()
     w = co.Worker(wid, writer)  # type: ignore[arg-type]
     c.register(w, {"host": host, "arch": arch, "cores": cores, "mem_mb": 16000, "step_rate": rate,
-                   "basic_ms": 8, "agent_ms": 32, "webots": "R2027a", "ghost_removal": True})
+                   "basic_ms": 8, "agent_ms": 32, "webots": "R2027a", "ghost_removal": True,
+                   "proto": proto})
     w.reported = True
     c.workers[wid] = w
     return writer
@@ -130,6 +133,8 @@ def record_events(c: co.Coordinator) -> list[dict]:
 
 
 HOUR_MS = 3_600_000.0
+# A body state as a swap release captures it (root pose, joints, velocities).
+SWAP_STATE = {"t": [-5.0, 5.0, 0.1], "r": [0.0, 0.0, 1.0, 0.0], "j": [[1.0]], "v": [[0.0] * 6]}
 
 
 def last_gate(writer: FakeWriter) -> float:
@@ -166,7 +171,12 @@ class UnitBuildingTest(QuietTest):
         c = make(cfg=cfg)
         self.assertEqual(c.entity_cost(FLY_N), 30.0)
         self.assertEqual(c.entity_cost(NAO_A), 6.0)
-        self.assertEqual(c.entity_cost(FLY_S), 20.0)
+        self.assertEqual(c.entity_cost(FLY_S), 6.5)  # the bio fly default (15 Dec soak)
+        legacy = make(cfg=dict(CFG, kind_costs_ms={"fly": 20.0}))  # a world with the legacy flies
+        self.assertEqual(legacy.entity_cost(FLY_S), 20.0)
+        # 15 December profile: worm and the empty-worker floor (reference ms per physics step).
+        self.assertEqual(c.entity_cost("AARNN_NETWORK_CELEGANS_01"), 5.8)
+        self.assertEqual(c.balancer.cfg.base_ms, 1.3)
 
 
 class BalancedPlacementTest(QuietTest):
@@ -860,12 +870,12 @@ class MigrationAbortTest(QuietTest):
         c.checkpoints.clear()
         c.replicas["w1"] = {FLY_N}
         c.start_migration(FLY_N, "w0", "w1", "test")
-        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "state": {"j": [1]},
+        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "state": SWAP_STATE,
                                         "t_ms": 1000.0})
         c.on_adopted(c.workers["w1"], {"type": "adopted", "name": FLY_N, "error": "no replica"})
         self.assertEqual(c.migrating, {})
         self.assertEqual(c.owner[FLY_N], "w0")
-        self.assertEqual(w0.sent[-1], {"type": "swap_in", "name": FLY_N, "state": {"j": [1]},
+        self.assertEqual(w0.sent[-1], {"type": "swap_in", "name": FLY_N, "state": SWAP_STATE,
                                        "tag": "abort_restore"})
 
 
@@ -1068,12 +1078,16 @@ class SimWorker(LiveLink):
     queued body, replies "adopted" ("already" if it holds it), then
     reports its state."""
 
-    def __init__(self, c: co.Coordinator, wid: str, owned: set[str], resuming: bool = False) -> None:
+    def __init__(self, c: co.Coordinator, wid: str, owned: set[str], resuming: bool = False,
+                 proto: int = co.PROTOCOL) -> None:
         super().__init__(c)
         self.wid, self.owned, self.ops, self.t, self.read = wid, set(owned), [], 1000.0, 0
-        self.feed({"type": "hello", "worker": wid, "host": f"h{wid}", "basic_ms": 8, "agent_ms": 32,
-                   "webots_pid": 1000 + int(wid[1:]), "arch": "arm64", "own_applied": resuming,
-                   "t_ms": self.t})
+        hello = {"type": "hello", "worker": wid, "host": f"h{wid}", "basic_ms": 8, "agent_ms": 32,
+                 "webots_pid": 1000 + int(wid[1:]), "arch": "arm64", "own_applied": resuming,
+                 "t_ms": self.t}
+        if proto >= 2:
+            hello["proto"] = proto  # a protocol 1 worker names none
+        self.feed(hello)
 
     def feed(self, msg: dict) -> None:
         self.reader.feed_data((json.dumps(msg) + "\n").encode())
@@ -1113,7 +1127,11 @@ async def settle() -> None:
 class CopyCountTest(QuietTest):
     """Through the real handler: once a body has a copy it never has none,
     and a second copy lasts one step at most (the race between a drop and
-    the dropped worker's next report)."""
+    the dropped worker's next report). Workers of the current protocol
+    here; CopyCountProtocol1Test runs the same with protocol 1 workers (a
+    rollout that deployed the coordinator first)."""
+
+    PROTO = co.PROTOCOL
 
     async def rounds(self, ws: list[SimWorker], n: int) -> list[list[str]]:
         trace = []
@@ -1152,8 +1170,8 @@ class CopyCountTest(QuietTest):
                 c, seen = self.world()
 
                 async def go() -> list[list[str]]:
-                    w0 = SimWorker(c, "w0", set(c.owner) - {FLY_N}, resuming=True)
-                    w1 = SimWorker(c, "w1", set(), resuming=True)
+                    w0 = SimWorker(c, "w0", set(c.owner) - {FLY_N}, resuming=True, proto=self.PROTO)
+                    w1 = SimWorker(c, "w1", set(), resuming=True, proto=self.PROTO)
                     await settle()
                     w0.state()
                     w1.state()
@@ -1162,6 +1180,7 @@ class CopyCountTest(QuietTest):
                     c.t0 -= 10_000
                     c.adopt_unhosted(time.monotonic())
                     self.assertEqual(c.pending_adopt[FLY_N][0], "w0")
+                    self.assertEqual(c.workers["w0"].proto, self.PROTO)
                     w1.ops.append({"type": "adopt", "name": FLY_N, "tag": "old"})
                     return await self.rounds([w1, w0] if w1_first else [w0, w1], 6)
 
@@ -1173,8 +1192,9 @@ class CopyCountTest(QuietTest):
                 c, seen = self.world()
 
                 async def go() -> list[list[str]]:
-                    w0 = SimWorker(c, "w0", set(c.owner) - {FLY_N})
-                    w1, w2 = SimWorker(c, "w1", set()), SimWorker(c, "w2", set())
+                    w0 = SimWorker(c, "w0", set(c.owner) - {FLY_N}, proto=self.PROTO)
+                    w1, w2 = (SimWorker(c, "w1", set(), proto=self.PROTO),
+                              SimWorker(c, "w2", set(), proto=self.PROTO))
                     await settle()
                     for w in (w0, w1, w2):
                         w.step()
@@ -1212,6 +1232,13 @@ def webots_dummy() -> subprocess.Popen:
     proc.wait()
     raise AssertionError("the webots dummy did not start")
 
+
+
+class CopyCountProtocol1Test(CopyCountTest):
+    """CopyCountTest with protocol 1 workers (round-5 review): recovery falls
+    back to them when no protocol 2 worker is eligible."""
+
+    PROTO = 1
 
 class PlannedExitEndToEndTest(unittest.TestCase):
     """The real coordinator process, a socket client acting as a worker on
@@ -1731,6 +1758,2120 @@ class SoakFollowUpTest(QuietTest):
         doc = json.loads(json.dumps(c.status_doc()))["workers"]["w0"]
         self.assertEqual((doc["webots_pid"], doc["pgid"], doc["dead_s"]), (4321, 4300, 3.0))
         self.assertAlmostEqual(doc["replica_ms"], c.entity_cost(FLY_N), places=3)
+
+
+
+# ----- state identity, failed imports, non-finite poses, wall pacing
+
+WORLD_A = {"id": "a" * 64, "file": "dphys_world.wbt", "protos": ["DrosophilaBancRobot", "NaoPlus"],
+           "importable": ["DrosophilaBancRobot", "NaoPlus"]}
+WORLD_B = {"id": "b" * 64, "file": "dphys_world.wbt", "protos": ["DrosophilaMelanogaster", "NaoPlus"],
+           "importable": ["DrosophilaMelanogaster", "NaoPlus"]}
+BANC_FLY = 'DrosophilaBancRobot { name "AARNN_SLOT_09" }'
+
+
+def cfg_in(world: dict | None) -> dict:
+    cfg = json.loads(json.dumps(CFG))
+    if world is not None:
+        cfg["world"] = world
+    return cfg
+
+
+def make_logged(*argv: str, cfg: dict | None = None) -> tuple[co.Coordinator, list[dict]]:
+    """make(), with the events the constructor printed (a state load)."""
+    args = co.build_parser().parse_args(["--config", "unused", "--no-fence", *argv])
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        c = co.Coordinator(json.loads(json.dumps(cfg or CFG)), args)
+    return c, [json.loads(line) for line in out.getvalue().splitlines() if line.startswith("{")]
+
+
+class StateIdentityTest(QuietTest):
+    def save(self, d: str, world: dict | None) -> str:
+        path = f"{d}/coordinator-state.json"
+        c = make("--state-file", path, cfg=cfg_in(world))
+        c.owner[FLY_N] = "w1"
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.pos[FLY_N] = [-5.0, 5.0, 0.1]
+        c.balancer.region_owner["west"] = "w1"
+        c.balancer.correction["w1"] = 0.8
+        c.world_floor_ms = 123456.0
+        c.save_state_now()
+        return path
+
+    def test_state_names_its_world(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            doc = json.loads(Path(self.save(d, WORLD_A)).read_text())
+            self.assertEqual(doc["version"], co.STATE_VERSION)
+            self.assertEqual(doc["world"], WORLD_A)
+
+    def test_same_world_restores_exactly(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = self.save(d, WORLD_A)
+            r, events = make_logged("--state-file", path, cfg=cfg_in(WORLD_A))
+            self.assertEqual(r.owner[FLY_N], "w1")
+            self.assertEqual(r.checkpoints[FLY_N], (5000.0, BANC_FLY))
+            self.assertEqual(r.pos[FLY_N], [-5.0, 5.0, 0.1])
+            self.assertEqual(r.balancer.region_owner["west"], "w1")
+            self.assertEqual(r.balancer.correction["w1"], 0.8)
+            self.assertEqual(r.world_floor_ms, 123456.0)
+            self.assertEqual(r.restore, {FLY_N})
+            self.assertEqual([e["ev"] for e in events if e["ev"].startswith("state_")], ["state_loaded"])
+            self.assertEqual(os.listdir(d), ["coordinator-state.json"])  # nothing archived
+
+    def test_other_world_is_archived_and_the_coordinator_starts_fresh(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = self.save(d, WORLD_A)
+            saved = Path(path).read_bytes()
+            r, events = make_logged("--state-file", path, cfg=cfg_in(WORLD_B))
+            self.assertEqual(r.owner, CFG["initial_owner"])
+            self.assertFalse(r.checkpoints)
+            self.assertFalse(r.restore)
+            # The world clock is kept: it describes the running workers.
+            self.assertEqual(r.world_floor_ms, 123456.0)
+            self.assertNotIn("w1", r.balancer.correction)
+            self.assertNotEqual(r.balancer.region_owner.get("west"), "w1")
+            self.assertNotIn(FLY_N, r.pos)
+            stale = next(e for e in events if e["ev"] == "state_stale")
+            self.assertEqual((stale["saved_world"], stale["world"]), (WORLD_A["id"], WORLD_B["id"]))
+            self.assertEqual(stale["importable_gone"], ["DrosophilaBancRobot"])
+            self.assertEqual(stale["importable_new"], ["DrosophilaMelanogaster"])
+            self.assertEqual(stale["bodies"], [FLY_N])
+            self.assertNotIn("state_loaded", [e["ev"] for e in events])
+            # The stale file is kept beside the state path, and the next save
+            # writes a fresh state for the new world.
+            self.assertFalse(Path(path).exists())
+            archived = Path(stale["archived"])
+            self.assertEqual(archived.parent, Path(d))
+            self.assertTrue(archived.name.startswith("coordinator-state.json.stale-"))
+            self.assertEqual(archived.read_bytes(), saved)
+            r.save_state_now()
+            self.assertEqual(json.loads(Path(path).read_text())["world"]["id"], WORLD_B["id"])
+            again, events = make_logged("--state-file", path, cfg=cfg_in(WORLD_B))
+            self.assertIn("state_loaded", [e["ev"] for e in events])
+            self.assertEqual(sorted(os.listdir(d)), sorted(["coordinator-state.json", archived.name]))
+
+    def test_a_state_with_no_identity_is_stale_in_a_named_world(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = self.save(d, None)  # a config without "world" (an older deployment)
+            r, events = make_logged("--state-file", path, cfg=cfg_in(WORLD_B))
+            self.assertFalse(r.checkpoints)
+            self.assertIn("state_stale", [e["ev"] for e in events])
+
+    def test_a_version_1_state_is_archived(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/coordinator-state.json"
+            Path(path).write_text(json.dumps({"version": 1, "owner": {FLY_N: "w1"},
+                                              "checkpoints": {FLY_N: [5000.0, BANC_FLY]}}))
+            r, events = make_logged("--state-file", path, cfg=cfg_in(WORLD_B))
+            self.assertFalse(r.checkpoints)
+            self.assertEqual(r.owner[FLY_N], "w0")
+            mismatch = next(e for e in events if e["ev"] == "state_version_mismatch")
+            self.assertEqual(mismatch["version"], 1)
+            self.assertTrue(Path(mismatch["archived"]).exists())
+            self.assertFalse(Path(path).exists())
+
+    def test_an_unreadable_state_is_archived(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/coordinator-state.json"
+            Path(path).write_text("{ torn")
+            _r, events = make_logged("--state-file", path, cfg=cfg_in(WORLD_A))
+            bad = next(e for e in events if e["ev"] == "state_unreadable")
+            self.assertEqual(Path(bad["archived"]).read_text(), "{ torn")
+
+    def test_non_finite_saved_positions_are_dropped(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/coordinator-state.json"
+            Path(path).write_text(json.dumps({"version": co.STATE_VERSION, "world": WORLD_A,
+                                              "pos": {FLY_N: [float("nan"), 0, 0], FLY_S: [1, 2, 3]}}))
+            r = make("--state-file", path, cfg=cfg_in(WORLD_A))
+            self.assertNotIn(FLY_N, r.pos)
+            self.assertEqual(r.pos[FLY_S], [1.0, 2.0, 3.0])
+
+
+def import_refused(name: str, source: str = "checkpoint", tag: str = "restore") -> dict:
+    return {"type": "adopted", "name": name, "mode": "import", "source": source,
+            "error": "import failed", "tag": tag}
+
+
+def adopts(writer: FakeWriter) -> list[dict]:
+    return [m for m in writer.sent if m["type"] == "adopt"]
+
+
+class FailedImportTest(QuietTest):
+    def setUp(self) -> None:
+        super().setUp()
+        self.c = make("--startup-grace-s", "0")
+        place(self.c, SPREAD)
+        self.w0 = add_worker(self.c, "w0", "sm00", "amd64", 2.2)
+        self.w1 = add_worker(self.c, "w1", "qc04", "arm64", 2.2)
+        self.seen = record_events(self.c)
+
+    def evs(self, ev: str) -> list[dict]:
+        return [e for e in self.seen if e["ev"] == ev]
+
+    def test_refused_restore_is_retried_elsewhere_then_placed_from_the_world_file(self) -> None:
+        c = self.c
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.adopt_from_checkpoint(FLY_N, "w1", "restore")
+        c.on_adopted(c.workers["w1"], import_refused(FLY_N))
+        # One worker's refusal does not condemn the checkpoint: another
+        # worker that has not refused it tries it.
+        self.assertEqual(c.checkpoints[FLY_N], (5000.0, BANC_FLY))
+        self.assertFalse(self.evs("import_failed")[0]["stale"])
+        retry = self.evs("import_retry")
+        self.assertEqual([(e["dst"], e["refused_by"]) for e in retry], [("w0", ["w1"])])
+        self.assertEqual(adopts(self.w0)[-1]["wbt"], BANC_FLY)
+        self.assertEqual((c.owner[FLY_N], c.pending_adopt[FLY_N][0]), ("w0", "w0"))
+        self.assertFalse(self.evs("checkpoint_dropped"))
+        # Refused there too: every worker has refused it, so it is dropped
+        # and the world file's own copy is imported instead.
+        c.on_adopted(c.workers["w0"], import_refused(FLY_N, tag="import_retry"))
+        self.assertNotIn(FLY_N, c.checkpoints)
+        dropped = self.evs("checkpoint_dropped")
+        self.assertEqual([(e["checkpoint_t_ms"], e["refused_by"]) for e in dropped], [(5000.0, ["w0", "w1"])])
+        # The world default goes where the balancer places the body (neither
+        # worker has refused the default).
+        dst = self.evs("default_restore")[0]["dst"]
+        writer = {"w0": self.w0, "w1": self.w1}[dst]
+        last = adopts(writer)[-1]
+        self.assertEqual((last["source"], last["tag"]), ("default", "default_restore"))
+        self.assertNotIn("wbt", last)
+        self.assertEqual(c.pending_adopt[FLY_N][0], dst)
+        self.assertNotIn(FLY_N, c.workers[dst].last_ents)  # not a held copy yet
+        self.assertEqual(len(self.evs("default_restore")), 1)
+        self.assertEqual(len(self.evs("import_retry")), 1)
+        # The default lands: now it is hosted, and its importer's refusal of
+        # the checkpoint is forgotten (the other's stands).
+        c.on_adopted(c.workers[dst], {"type": "adopted", "name": FLY_N, "t_ms": 64.0,
+                                      "pos": [-5.0, 5.0, 0.1], "tag": "default_restore"})
+        self.assertEqual(c.owner[FLY_N], dst)
+        self.assertIn(FLY_N, c.workers[dst].last_ents)
+        self.assertNotIn(FLY_N, c.pending_adopt)
+        other = "w1" if dst == "w0" else "w0"
+        self.assertEqual(c.refusers(FLY_N), {other})
+
+    def refuse_everywhere(self) -> None:
+        """w1 refuses the restore, then w0 the retry: the default is next."""
+        c = self.c
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.adopt_from_checkpoint(FLY_N, "w1", "restore")
+        c.on_adopted(c.workers["w1"], import_refused(FLY_N))
+        c.on_adopted(c.workers["w0"], import_refused(FLY_N, tag="import_retry"))
+
+    def refuse_defaults(self, error: str = "import failed") -> None:
+        """Every worker offered the world default refuses it."""
+        c = self.c
+        for _ in range(3):
+            pend = c.pending_adopt.get(FLY_N)
+            if pend is None:
+                return
+            msg = dict(import_refused(FLY_N, source="default", tag="default_restore"), error=error)
+            c.on_adopted(c.workers[pend[0]], msg)
+
+    def test_a_body_whose_default_fails_too_is_unhosted_never_owned(self) -> None:
+        c = self.c
+        self.refuse_everywhere()
+        self.refuse_defaults()
+        self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+        self.assertNotIn(FLY_N, c.pending_adopt)
+        self.assertEqual(len(self.evs("body_unrecoverable")), 1)
+        self.assertEqual(self.evs("body_unrecoverable")[0]["refused_by"], ["w0", "w1"])
+        # The restore, the retry and the default on each worker, nothing more.
+        self.assertEqual(len(self.evs("default_restore")), 2)
+        self.assertEqual(len(adopts(self.w1)) + len(adopts(self.w0)), 4)
+        # Nothing to import it from: it stays unhosted (logged once), and is
+        # never imported in a loop.
+        c.adopt_unhosted(time.monotonic() + 1)
+        c.adopt_unhosted(time.monotonic() + 2)
+        self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+        self.assertEqual(len(adopts(self.w0)) + len(adopts(self.w1)), 4)
+        self.assertEqual([e["name"] for e in self.evs("unhosted")], [FLY_N])
+
+    def test_a_worker_with_no_world_default_answers_with_an_error(self) -> None:
+        c = self.c
+        self.refuse_everywhere()
+        self.refuse_defaults(error="no world default")
+        self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+        self.assertEqual(self.evs("body_unrecoverable")[0]["err"], "no world default")
+
+    def test_a_refused_import_with_a_live_copy_elsewhere_keeps_that_copy(self) -> None:
+        c = self.c
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.adopt_from_checkpoint(FLY_N, "w1", "adopt_unhosted")
+        c.workers["w0"].last_ents = {FLY_N}  # w0 still holds it
+        c.on_adopted(c.workers["w1"], import_refused(FLY_N, tag="adopt_unhosted"))
+        self.assertEqual(c.owner[FLY_N], "w0")
+        self.assertEqual(len(adopts(self.w1)), 1)  # no default import beside a live copy
+        self.assertEqual(self.evs("body_found")[0]["why"], "import failed")
+
+    def test_a_refused_handoff_import_ends_the_handoff_and_recovers_the_body(self) -> None:
+        c = self.c
+        now = time.monotonic()
+        c.owner[FLY_N] = "w0"
+        c.migrating[FLY_N] = {"src": "w0", "dst": "w1", "T": 9000.0, "phase": "import",
+                              "wall0": now, "reason": "balance"}
+        c.workers["w0"].hold_ms = c.workers["w1"].hold_ms = 9000.0
+        c.checkpoints[FLY_N] = (8990.0, BANC_FLY)  # the export
+        c.workers["w0"].last_ents = {FLY_N}  # its report from before the export
+        c.on_adopted(c.workers["w1"], import_refused(FLY_N, tag=9000.0))
+        self.assertNotIn(FLY_N, c.migrating)
+        self.assertIsNone(c.workers["w0"].hold_ms)
+        self.assertIsNone(c.workers["w1"].hold_ms)
+        # The source exported it, so its stale report is no copy; it imported
+        # that body before, so the export is retried there first.
+        self.assertFalse(self.evs("body_found"))
+        self.assertEqual(c.owner[FLY_N], "w0")
+        self.assertEqual(adopts(self.w0)[-1]["wbt"], BANC_FLY)
+        self.assertEqual(self.evs("import_retry")[0]["refused_by"], ["w1"])
+
+    def test_a_stale_refusal_changes_nothing(self) -> None:
+        c = self.c
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.workers["w0"].last_ents = {FLY_N}
+        c.on_adopted(c.workers["w1"], import_refused(FLY_N, tag="cancelled"))
+        self.assertEqual(c.owner[FLY_N], "w0")
+        self.assertEqual(c.checkpoints[FLY_N], (5000.0, BANC_FLY))
+        self.assertTrue(self.evs("import_failed")[0]["stale"])
+        self.assertFalse(adopts(self.w1))
+
+    def test_a_refused_prebuild_is_not_retried_with_the_same_checkpoint(self) -> None:
+        c = make("--handoff", "swap")
+        place(c, SPREAD)
+        add_worker(c, "w0", "sm00", "amd64", 2.2)
+        w1 = add_worker(c, "w1", "qc04", "arm64", 2.2)
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.unit_targets[FLY_N] = ("w1", time.monotonic(), "balance")
+
+        def prebuilds() -> int:
+            return sum(1 for m in w1.sent if m["type"] == "prebuild" and m["name"] == FLY_N)
+
+        async def go() -> None:
+            link = LiveLink(c)
+            await link.send({"type": "hello", "worker": "w1", "host": "qc04", "own_applied": True})
+            c.workers["w1"].writer = w1  # watch what the scheduler sends there
+            now = time.monotonic()
+            c.schedule_prebuilds(now)
+            self.assertEqual(prebuilds(), 1)
+            await link.send({"type": "prebuilt", "name": FLY_N, "error": "import failed"})
+            self.assertNotIn("w1", c.prebuild_inflight)
+            c.schedule_prebuilds(now + 1)
+            self.assertEqual(prebuilds(), 1)  # same checkpoint: no retry
+            # The planned move there is cancelled, and w1 is remembered as
+            # refusing this body: no prebuild, even when asked again.
+            self.assertNotIn(FLY_N, c.unit_targets)
+            self.assertEqual(c.refusers(FLY_N), {"w1"})
+            c.unit_targets[FLY_N] = ("w1", now, "balance")
+            c.checkpoints[FLY_N] = (6000.0, BANC_FLY)
+            c.schedule_prebuilds(now + 2)
+            self.assertEqual(prebuilds(), 1)  # newer, but within the retry back-off
+            c.schedule_prebuilds(now + co.PREBUILD_RETRY_S + 1)
+            self.assertEqual(prebuilds(), 1)  # same node type, still remembered
+            # A checkpoint of another node type may import there: retried
+            # once the back-off is over.
+            c.checkpoints[FLY_N] = (7000.0, 'DrosophilaMelanogaster { name "AARNN_SLOT_09" }')
+            c.schedule_prebuilds(now + co.PREBUILD_RETRY_S + 2)
+            self.assertEqual(prebuilds(), 2)
+            await link.close()
+
+        asyncio.run(go())
+
+    def test_a_lost_report_recreates_the_body(self) -> None:
+        c = self.c
+        c.owner[FLY_N] = "w1"
+        c.workers["w1"].last_ents = {FLY_N}
+        c.checkpoints[FLY_N] = (5000.0, "Robot { }")
+        c.on_lost(c.workers["w1"], {"type": "lost", "name": FLY_N, "why": "invalid handle"})
+        self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+        self.assertEqual(self.evs("body_lost")[0]["holder"], None)
+        c.adopt_unhosted(time.monotonic() + 1)
+        self.assertIn(c.owner[FLY_N], ("w0", "w1"))
+        self.assertIn(FLY_N, c.pending_adopt)
+
+    def test_a_lost_report_for_someone_elses_body_is_only_logged(self) -> None:
+        c = self.c
+        c.owner[FLY_N] = "w0"
+        c.on_lost(c.workers["w1"], {"type": "lost", "name": FLY_N, "why": "invalid handle"})
+        self.assertEqual(c.owner[FLY_N], "w0")
+        self.assertEqual(self.evs("lost_report")[0]["owner"], "w0")
+
+    def test_an_owner_that_stops_reporting_a_body_loses_it(self) -> None:
+        c = make("--missing-grace-s", "5")
+        seen = record_events(c)
+        place(c, SPREAD)
+
+        async def go() -> None:
+            link = LiveLink(c)
+            await link.send({"type": "hello", "worker": "w1", "host": "qc04", "own_applied": True})
+            ents = {n: {"p": SPREAD[n], "v": [0, 0, 0]} for n in CFG["initial_owner"]}
+            await link.send({"type": "state", "t_ms": 32.0, "own_applied": True, "ents": ents})
+            self.assertTrue(all(o == "w1" for o in c.owner.values()))  # claimed on resume
+            del ents[FLY_N]
+            await link.send({"type": "state", "t_ms": 64.0, "own_applied": True, "ents": ents})
+            self.assertEqual(c.owner[FLY_N], "w1")  # within the grace
+            c.missing_since[("w1", FLY_N)] -= 6.0
+            await link.send({"type": "state", "t_ms": 96.0, "own_applied": True, "ents": ents})
+            self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+            await link.close()
+
+        asyncio.run(go())
+        self.assertEqual([e["name"] for e in seen if e["ev"] == "owner_missing"], [FLY_N])
+
+    def test_a_body_in_flight_is_never_missing(self) -> None:
+        c = make("--missing-grace-s", "0")
+        add_worker(c, "w1", "qc04", "arm64", 2.2)
+        w = c.workers["w1"]
+        c.owner[FLY_N] = "w1"
+        c.pending_adopt[FLY_N] = ("w1", time.monotonic())
+        c.owner[FLY_S] = "w1"
+        c.migrating[FLY_S] = {"src": "w0", "dst": "w1"}
+        c.track_missing(w, set())
+        c.track_missing(w, set())
+        self.assertEqual((c.owner[FLY_N], c.owner[FLY_S]), ("w1", "w1"))
+
+
+class NonFiniteTest(QuietTest):
+    def test_non_finite_poses_are_never_stored_nor_sent_as_ghosts(self) -> None:
+        c = make()
+        place(c, SPREAD)
+
+        async def go() -> None:
+            link = LiveLink(c)
+            await link.send({"type": "hello", "worker": "w1", "host": "qc04", "own_applied": True})
+            await link.send({"type": "state", "t_ms": 32.0, "own_applied": True, "ents": {
+                FLY_N: {"p": [-4.0, 5.0, 0.1], "v": [0.1, 0, 0], "yaw": 0.5},
+                FLY_S: {"p": [float("nan"), 5.0, 0.1], "v": [float("inf"), 0, 0], "yaw": float("nan")},
+                NAO_A: {"p": None, "v": None},
+            }, "faults": {"pose_nonfinite": 2}})
+            await link.close()
+
+        asyncio.run(go())
+        self.assertEqual(c.pos[FLY_N], [-4.0, 5.0, 0.1])
+        self.assertEqual(c.pos[FLY_S], SPREAD[FLY_S])  # the last finite pose is kept
+        self.assertEqual(c.pos[NAO_A], SPREAD[NAO_A])
+        self.assertNotIn(FLY_S, c.vel)
+        self.assertNotIn(FLY_S, c.yaw)
+        self.assertEqual(c.workers["w1"].faults, {"pose_nonfinite": 2})
+        self.assertTrue(all(all(math.isfinite(v) for v in p) for p in c.pos.values()))
+        self.assertEqual(json.loads(json.dumps(c.status_doc()))["workers"]["w1"]["faults"],
+                         {"pose_nonfinite": 2})
+
+    def test_finite_vec(self) -> None:
+        self.assertEqual(co.finite_vec([1, 2, 3, 4]), [1.0, 2.0, 3.0])
+        self.assertIsNone(co.finite_vec([1, float("nan"), 3]))
+        self.assertIsNone(co.finite_vec([1, 2]))
+        self.assertIsNone(co.finite_vec(None))
+        self.assertIsNone(co.finite_vec(["x", 1, 2]))
+
+
+def fast_worker(c: co.Coordinator, wid: str, mode: str = "fast") -> FakeWriter:
+    writer = add_worker(c, wid, f"h{wid}", "arm64", 2.2)
+    c.workers[wid].mode = mode
+    return writer
+
+
+def gates_of(writer: FakeWriter) -> list[dict]:
+    return [m for m in writer.sent if m["type"] == "gate"]
+
+
+class WallPacerTest(unittest.TestCase):
+    def test_anchors_at_the_base_then_follows_the_wall_clock(self) -> None:
+        p = co.WallPacer(500.0)
+        self.assertIsNone(p.line(100.0))
+        self.assertEqual(p.advance(7000.0, 100.0), (7000.0, "anchor"))
+        self.assertAlmostEqual(p.line(100.25), 7250.0)
+        self.assertEqual(p.advance(7200.0, 100.25)[1], None)
+
+    def test_slides_back_when_the_world_falls_too_far_behind(self) -> None:
+        p = co.WallPacer(500.0)
+        p.advance(0.0, 0.0)
+        line, change = p.advance(100.0, 2.0)  # a 2 s stall: the world is at 100 ms
+        self.assertEqual((line, change), (600.0, "slide_start"))
+        self.assertAlmostEqual(p.slid_ms, 1400.0)
+        self.assertEqual(p.slides, 1)
+        self.assertAlmostEqual(p.line(2.1), 700.0)
+        # Still stalled: the same episode, slid again.
+        self.assertEqual(p.advance(100.0, 2.5), (600.0, None))
+        self.assertEqual(p.slides, 1)
+        self.assertAlmostEqual(p.slid_ms, 1900.0)
+        # Debt at half the bound: not over yet.
+        self.assertEqual(p.advance(450.0, 2.6)[1], None)
+        # Under half the bound: the episode ends.
+        line, change = p.advance(460.0, 2.6)
+        self.assertEqual((round(line, 6), change), (700.0, "slide_end"))
+        slid, dur = p.end_episode(2.6)
+        self.assertAlmostEqual(slid, 1900.0)
+        self.assertAlmostEqual(dur, 0.6)
+        self.assertEqual(p.advance(500.0, 2.62)[1], None)
+        self.assertEqual(p.slides, 1)
+
+    def test_restart_re_anchors_with_no_burst(self) -> None:
+        p = co.WallPacer(500.0)
+        p.advance(1000.0, 10.0)
+        p.reset()
+        self.assertIsNone(p.line(3600.0))
+        self.assertEqual(p.advance(1500.0, 3600.0), (1500.0, "anchor"))  # not 1000 + an hour
+
+    def test_never_ahead_of_the_wall_clock(self) -> None:
+        import random
+        rnd = random.Random(7)
+        for _trial in range(20):
+            p = co.WallPacer(rnd.choice([0.0, 64.0, 500.0, 2000.0]))
+            now, base = 50.0, rnd.uniform(0, 1e6)
+            p.advance(base, now)
+            base0, now0 = base, now
+            for _ in range(500):
+                now += rnd.uniform(0.0, 0.5)
+                line = p.line(now)
+                # The world never gets ahead of its line.
+                base = min(line, base + rnd.uniform(0.0, 600.0))
+                line, _ = p.advance(base, now)
+                self.assertLessEqual(line, base0 + (now - now0) * 1000.0 + 1e-6)
+                self.assertLessEqual(line - base, p.max_debt_ms + 1e-6)
+                self.assertGreaterEqual(line, base - 1e-6)
+
+
+class WallPacingTest(QuietTest):
+    def test_realtime_workers_are_not_paced(self) -> None:
+        c = make()
+        w0 = add_worker(c, "w0", "sm00", "amd64", 2.2)  # an old hello names no mode
+        w1 = fast_worker(c, "w1", "realtime")
+        c.push_gates(tick=True, now=100.0)
+        self.assertFalse(c.pace_on)
+        for wr in (w0, w1):
+            self.assertEqual(gates_of(wr), [{"type": "gate", "t_ms": 64.0}])
+        self.assertIsNone(c.status_doc()["pacing"]["line_ms"])
+
+    def test_a_fast_worker_is_always_capped(self) -> None:
+        c = make()
+        seen = record_events(c)
+        w0 = add_worker(c, "w0", "sm00", "amd64", 2.2)
+        w1 = fast_worker(c, "w1")
+        for w in c.workers.values():
+            w.t_ms = 1000.0
+        c.push_gates(tick=True, now=100.0)
+        self.assertTrue(c.pace_on)
+        self.assertEqual(seen[-1]["ev"], "pace_anchor")
+        def last(wr: FakeWriter) -> tuple[float, float | None]:
+            g = gates_of(wr)[-1]
+            return round(g["t_ms"], 6), g.get("cap_ms")
+
+        # Anchored at the base: the first step waits for the wall clock.
+        for wr in (w0, w1):
+            self.assertEqual(last(wr), (968.0, 968.0))
+        c.push_gates(tick=True, now=100.05)
+        self.assertEqual(last(w1), (1018.0, 1018.0))
+        c.push_gates(tick=True, now=100.2)  # the window gate binds now
+        self.assertEqual(last(w1), (1064.0, 1168.0))
+        c.push_gates(tick=True, now=101.0)  # nobody stepped for a second: the line waits at base + max lag
+        self.assertEqual(last(w1), (1064.0, 1468.0))
+        c.workers["w1"].mode = "realtime"
+        c.push_gates(tick=True, now=101.04)
+        self.assertFalse(c.pace_on)
+        self.assertEqual(seen[-1]["ev"], "pace_off")
+        self.assertEqual(gates_of(w1)[-1], {"type": "gate", "t_ms": 1064.0})
+
+    def test_pace_wall_paces_realtime_workers_too(self) -> None:
+        c = make("--pace", "wall")
+        w0 = add_worker(c, "w0", "sm00", "amd64", 2.2)
+        c.push_gates(tick=True, now=5.0)
+        self.assertIn("cap_ms", gates_of(w0)[-1])
+
+    def test_caps_are_in_each_workers_own_clock(self) -> None:
+        c = make()
+        fast_worker(c, "w0")
+        w1 = fast_worker(c, "w1")
+        c.workers["w1"].offset_ms = 10000.0  # a restarted Webots, joined behind
+        c.workers["w1"].t_ms = 0.0 + 10000.0
+        c.workers["w0"].t_ms = 10000.0
+        c.push_gates(tick=True, now=1.0)
+        c.push_gates(tick=True, now=1.1)
+        g = gates_of(w1)[-1]
+        # World: window gate 10064, cap 10000 + 100 - 32; sent in its clock.
+        self.assertEqual((round(g["t_ms"], 6), g["cap_ms"]), (64.0, 68.0))
+
+    def test_waiting_at_the_wall_cap_is_no_world_hold(self) -> None:
+        c = make()
+        for wid in ("w0", "w1"):
+            fast_worker(c, wid)
+            c.workers[wid].t_ms = 1000.0
+        c.push_gates(tick=True, now=time.monotonic())
+        for w in c.workers.values():
+            self.assertGreaterEqual(w.t_ms, w.gate_sent)  # every worker waits for the clock
+        c.track_world_hold()
+        c.track_world_hold()
+        self.assertFalse(c.hold_prev_blocked)
+        for w in c.workers.values():
+            w.t_ms = w.window_gate  # at the window gate: that is a hold
+        c.track_world_hold()
+        self.assertTrue(c.hold_prev_blocked)
+
+    def test_a_restarted_coordinator_re_anchors_without_a_burst(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/coordinator-state.json"
+            c = make("--state-file", path)
+            fast_worker(c, "w0")
+            c.workers["w0"].t_ms = 50000.0
+            c.push_gates(tick=True, now=10.0)
+            c.push_gates(tick=True, now=60.0)
+            c.save_state_now()
+            # The coordinator was down for an hour; the worker held its clock.
+            r = make("--state-file", path)
+            seen = record_events(r)
+            w0 = fast_worker(r, "w0")
+            r.workers["w0"].t_ms = 50000.0
+            r.push_gates(tick=True, now=3660.0)
+            self.assertEqual(gates_of(w0)[-1]["cap_ms"], 50000.0 - 32.0)
+            self.assertEqual([e["ev"] for e in seen], ["pace_anchor"])
+            r.push_gates(tick=True, now=3660.5)
+            self.assertEqual(gates_of(w0)[-1]["cap_ms"], 50500.0 - 32.0)
+
+    def test_pacer_re_anchors_after_every_worker_left(self) -> None:
+        c = make()
+        fast_worker(c, "w0")
+        c.workers["w0"].t_ms = 1000.0
+        c.push_gates(tick=True, now=1.0)
+        c.workers["w0"].alive = False
+        c.push_gates(tick=True, now=2.0)
+        self.assertFalse(c.pace_on)
+        w1 = fast_worker(c, "w1")
+        c.workers["w1"].t_ms = 1000.0
+        c.push_gates(tick=True, now=500.0)
+        self.assertEqual(gates_of(w1)[-1]["cap_ms"], 968.0)
+
+    def simulate(self, stall: tuple[float, float] | None, seconds: float = 12.0,
+                 cost_ms: dict[str, float] | None = None, offsets: dict[str, float] | None = None,
+                 busy: tuple[str, float, float] | None = None, join: tuple[str, float] | None = None,
+                 per_message: bool = True, args: tuple[str, ...] = ()) -> dict:
+        """Fast workers stepping 32 ms of sim time per cost_ms of wall time
+        whenever their own clock is below their gate, on a simulated wall
+        clock. The coordinator pushes gates every 20 ms (its control loop,
+        tick) and, with per_message, on every state and busy message, as it
+        does. Checks, at every step's end, that no worker is ahead of real
+        time.
+
+        offsets: a worker's clock offset (its Webots restarted: its own clock
+        is world - offset). busy: (worker, from s, to s) inside a blocking
+        scene change, stepping nothing. join: (worker, at s) a fresh Webots
+        (own clock 0) that joins the running world, aligned at its hello and
+        re-offset at its first report. stall: w2 frozen from..to s, still
+        counted in the window."""
+        c = make(*args)
+        seen = record_events(c)
+        cost_ms = dict(cost_ms or {"w0": 4.0, "w1": 9.0, "w2": 20.0})
+        offsets = offsets or {}
+        writers = {wid: fast_worker(c, wid) for wid in cost_ms if join is None or wid != join[0]}
+        local = {wid: 0.0 for wid in cost_ms}
+        for wid, w in c.workers.items():
+            w.offset_ms = offsets.get(wid, 0.0)
+            local[wid] = -w.offset_ms  # world clock 0 at the start
+            w.t_ms = 0.0
+        now0 = now = 1000.0
+        busy_until = {wid: None for wid in cost_ms}
+        gate = {wid: float("inf") for wid in cost_ms}
+        ahead = []
+        next_push = now
+        pace_samples = []
+        busy_on = False
+
+        def refresh() -> None:
+            for wid, wr in writers.items():
+                gs = gates_of(wr)
+                if gs:
+                    gate[wid] = gs[-1]["t_ms"]
+
+        while now < now0 + seconds:
+            el = now - now0
+            if join is not None and join[0] not in writers and el >= join[1]:
+                wid = join[0]
+                writers[wid] = fast_worker(c, wid)
+                w = c.workers[wid]
+                c.set_clock(w, None, 0.0)  # its hello: own clock 0
+                local[wid] = 0.0
+                c.push_gates(now=now)
+                refresh()
+            if busy is not None:
+                want = busy[1] <= el < busy[2]
+                if want != busy_on:
+                    busy_on = want
+                    w = c.workers[busy[0]]
+                    w.busy = want
+                    if not want:
+                        w.catching_up = True
+                    c.push_gates(now=now)
+                    refresh()
+            if now >= next_push:
+                c.push_gates(now=now, tick=True)
+                next_push += 0.02
+                refresh()
+                line = c.pacer.line(now)
+                if line is not None:
+                    pace_samples.append((now, min(w.t_ms for w in c.live()), line))
+            for wid in writers:
+                w = c.workers[wid]
+                if busy_until[wid] is not None and now >= busy_until[wid]:
+                    busy_until[wid] = None
+                    local[wid] += 32.0
+                    w.t_ms = local[wid] + w.offset_ms  # its state report
+                    if w.aligning:
+                        c.end_alignment(w)
+                    # Real time since the pacer's first anchor (the world
+                    # started at sim 0 at wall now0).
+                    if w.t_ms > el * 1000.0 + 1e-6:
+                        ahead.append((wid, w.t_ms, now))
+                    if per_message:
+                        c.push_gates(now=now)
+                        refresh()
+                stalled = ((stall is not None and wid == "w2" and stall[0] <= el < stall[1])
+                           or (busy is not None and wid == busy[0] and busy_on))
+                if busy_until[wid] is None and not stalled and local[wid] < gate[wid]:
+                    busy_until[wid] = now + cost_ms[wid] / 1000.0
+            now += 0.001
+        gates = {wid: len(gates_of(wr)) for wid, wr in writers.items()}
+        return {"c": c, "ahead": ahead, "t": {wid: w.t_ms for wid, w in c.workers.items()},
+                "samples": pace_samples, "elapsed_ms": seconds * 1000.0, "events": seen,
+                "gates": gates}
+
+    def count(self, r: dict, ev: str) -> int:
+        return sum(1 for e in r["events"] if e["ev"] == ev)
+
+    def test_paced_fast_workers_run_at_real_time_and_never_ahead(self) -> None:
+        r = self.simulate(None)
+        self.assertEqual(r["ahead"], [])
+        # Every worker keeps up with real time to within the window and one step.
+        for wid, t in r["t"].items():
+            self.assertGreater(t, r["elapsed_ms"] - 64.0 - 32.0 - 40.0, wid)
+        self.assertEqual(r["c"].pacer.slides, 0)
+
+    def test_a_stall_is_made_up_but_never_more_than_max_lag(self) -> None:
+        r = self.simulate((3.0, 5.0))  # w2 frozen for 2 s
+        c = r["c"]
+        self.assertEqual(r["ahead"], [])
+        # The 2 s stall: the line waited for the world, giving up 1.5 s, and
+        # the world made up the last 0.5 s at full speed.
+        self.assertEqual(c.pacer.slides > 0, True)
+        self.assertAlmostEqual(c.pacer.slid_ms, 1500.0, delta=80.0)
+        world = min(r["t"].values())
+        behind = r["elapsed_ms"] - world
+        self.assertAlmostEqual(behind, 1500.0, delta=150.0)
+        # After the stall the slowest worker is back with the line.
+        late = [(line - lo) for now, lo, line in r["samples"] if now - 1000.0 > 6.0]
+        self.assertLess(max(late), 64.0 + 32.0 + 40.0)
+        # During the catch-up the debt never exceeded the bound.
+        self.assertLessEqual(max(line - lo for _now, lo, line in r["samples"]),
+                             c.args.max_lag_ms + 64.0 + 32.0 + 40.0)
+
+
+
+class RestartClockTest(QuietTest):
+    """A planned coordinator restart onto a state file it archives (an older
+    version, or another world) while the workers keep running: their clock
+    offsets and the world clock come back all the same (review of #25: a
+    worker whose clock was ahead got offset 0 and waited an hour)."""
+
+    def resume(self, version: int, saved_world: dict | None) -> dict:
+        with tempfile.TemporaryDirectory() as d:
+            path = f"{d}/coordinator-state.json"
+            # w0's Webots restarted an hour into the run (offset 1 h); w1's
+            # never did.
+            Path(path).write_text(json.dumps({
+                "version": version, "world": saved_world, "owner": {FLY_N: "w1"},
+                "checkpoints": {FLY_N: [5000.0, BANC_FLY]}, "pos": {}, "world_t_ms": 2 * HOUR_MS,
+                "clocks": {"w0": {"webots_pid": 100, "host": "qc04", "offset_ms": HOUR_MS,
+                                  "local_t_ms": HOUR_MS, "aligning": False},
+                           "w1": {"webots_pid": 200, "host": "qc03", "offset_ms": 0.0,
+                                  "local_t_ms": 2 * HOUR_MS, "aligning": False}}}))
+            c, events = make_logged("--state-file", path, cfg=cfg_in(WORLD_A))
+            out: dict = {"events": [e["ev"] for e in events if e["ev"].startswith("state_")],
+                         "checkpoints": dict(c.checkpoints), "floor": c.world_floor_ms}
+
+            async def go() -> None:
+                l0, l1 = LiveLink(c), LiveLink(c)
+                await l0.send({"type": "hello", "worker": "w0", "host": "qc04", "webots_pid": 100,
+                               "own_applied": True, "t_ms": HOUR_MS + 50.0, "basic_ms": 8,
+                               "agent_ms": 32, "mode": "realtime"})
+                await l1.send({"type": "hello", "worker": "w1", "host": "qc03", "webots_pid": 200,
+                               "own_applied": True, "t_ms": 2 * HOUR_MS + 40.0, "basic_ms": 8,
+                               "agent_ms": 32, "mode": "realtime"})
+                c.push_gates()
+                out["offsets"] = {wid: w.offset_ms for wid, w in c.workers.items()}
+                out["w1_gate"] = l1.gates()[-1]
+                out["w0_gate"] = l0.gates()[-1]
+                await l0.close()
+                await l1.close()
+
+            asyncio.run(go())
+            return out
+
+    def check(self, out: dict) -> None:
+        self.assertEqual(out["offsets"], {"w0": HOUR_MS, "w1": 0.0})
+        self.assertEqual(out["floor"], 2 * HOUR_MS)
+        # Neither waits: each gate is ahead of its own clock.
+        self.assertGreater(out["w1_gate"], 2 * HOUR_MS + 40.0)
+        self.assertGreater(out["w0_gate"], HOUR_MS + 50.0)
+        self.assertLess(out["w1_gate"], 2 * HOUR_MS + 40.0 + 64.0 + 1.0)
+
+    def test_same_world(self) -> None:
+        out = self.resume(co.STATE_VERSION, WORLD_A)
+        self.check(out)
+        self.assertEqual(out["events"], ["state_loaded"])
+        self.assertIn(FLY_N, out["checkpoints"])
+
+    def test_version_1_file(self) -> None:
+        out = self.resume(1, None)
+        self.check(out)
+        self.assertEqual(out["events"], ["state_version_mismatch"])
+        self.assertFalse(out["checkpoints"])  # the bodies' part is discarded
+
+    def test_other_world(self) -> None:
+        out = self.resume(co.STATE_VERSION, WORLD_B)
+        self.check(out)
+        self.assertEqual(out["events"], ["state_stale"])
+        self.assertFalse(out["checkpoints"])
+
+
+class PacingReviewTest(QuietTest):
+    """The fast-mode pacing cases the review of #25 asked for, on the
+    simulated wall clock of WallPacingTest.simulate."""
+
+    simulate = WallPacingTest.simulate
+    count = WallPacingTest.count
+
+    def keeps_up(self, r: dict, wids: list[str] | None = None, slack_ms: float = 64.0 + 32.0 + 40.0) -> None:
+        self.assertEqual(r["ahead"], [])
+        for wid in wids or list(r["t"]):
+            self.assertGreater(r["t"][wid], r["elapsed_ms"] - slack_ms, wid)
+
+    def test_workers_with_different_clock_offsets(self) -> None:
+        r = self.simulate(None, offsets={"w1": 10_000.0, "w2": HOUR_MS})
+        self.keeps_up(r)
+        self.assertEqual(self.count(r, "pace_slide"), 0)
+        self.assertEqual(self.count(r, "pace_anchor"), 1)
+        # Every gate a worker got was in its own clock.
+        for wid, off in (("w1", 10_000.0), ("w2", HOUR_MS)):
+            g = gates_of(r["c"].workers[wid].writer)[-1]  # type: ignore[arg-type]
+            self.assertLess(abs(g["cap_ms"] + off - (r["elapsed_ms"] - 32.0)), 64.0, wid)
+
+    def test_a_busy_worker_is_left_out_then_catches_up_never_ahead(self) -> None:
+        r = self.simulate(None, busy=("w1", 3.0, 3.3))  # 300 ms: under --max-lag-ms
+        self.keeps_up(r)
+        # The others kept stepping while it was busy: no slide, no hold.
+        self.assertEqual(self.count(r, "pace_slide"), 0)
+        self.assertEqual(self.count(r, "caught_up"), 1)
+        self.assertEqual(self.count(r, "lag_cap"), 0)
+
+    def test_a_long_busy_spell_rejoins_at_the_lag_cap(self) -> None:
+        # 2 s busy: it rejoins the window at the lag cap, the world waits for
+        # it, and of the 2 s only --pace-debt-ms (500) is made up.
+        r = self.simulate(None, busy=("w1", 3.0, 5.0), seconds=10.0)
+        self.assertEqual(r["ahead"], [])
+        self.assertEqual(self.count(r, "lag_cap"), 1)
+        self.assertEqual([e["stage"] for e in r["events"] if e["ev"] == "pace_slide"], ["start", "end"])
+        behind = r["elapsed_ms"] - min(r["t"].values())
+        self.assertAlmostEqual(behind, 1500.0, delta=150.0)
+
+    def test_a_joining_worker_aligns_with_one_step_against_its_first_gate(self) -> None:
+        r = self.simulate(None, cost_ms={"w0": 4.0, "w1": 9.0, "w3": 5.0}, join=("w3", 3.0),
+                          args=("--align-ms", "1000"))
+        self.keeps_up(r)
+        c = r["c"]
+        w3 = c.workers["w3"]
+        self.assertFalse(w3.aligning)
+        gates = gates_of(w3.writer)  # type: ignore[arg-type]
+        # Before its first report it may take exactly one step (own clock 0
+        # to 32): it never steps against a gate its re-offset makes stale.
+        self.assertLessEqual(gates[0]["t_ms"], 32.0)
+        self.assertGreaterEqual(w3.offset_ms, 2900.0)
+        self.assertIn(self.count(r, "clock_align"), (1, 2))  # at the hello (and at the first report)
+        self.assertEqual(self.count(r, "pace_slide"), 0)
+
+    def test_an_overloaded_world_logs_one_slide_episode(self) -> None:
+        # Reviewer's probe: w1 needs 34 ms of wall time per 32 ms step, so
+        # the world runs at about 0.94 and slides on nearly every push. That
+        # was 712 pace_slide events in 30 s; now it is one episode.
+        r = self.simulate(None, cost_ms={"w0": 4.0, "w1": 34.0}, seconds=30.0)
+        self.assertEqual(r["ahead"], [])
+        pace = min(r["t"].values()) / r["elapsed_ms"]
+        self.assertAlmostEqual(pace, 32.0 / 34.0, delta=0.03)
+        self.assertEqual(r["c"].pacer.slides, 1)
+        self.assertLessEqual(self.count(r, "pace_slide"), 2)
+
+    def test_a_stall_is_one_episode_with_a_start_and_an_end(self) -> None:
+        r = self.simulate((3.0, 5.0))
+        stages = [e["stage"] for e in r["events"] if e["ev"] == "pace_slide"]
+        self.assertEqual(stages, ["start", "end"])
+        end = [e for e in r["events"] if e["ev"] == "pace_slide"][-1]
+        self.assertAlmostEqual(end["slid_ms"], 1500.0, delta=80.0)
+
+    def gate_rate(self, n: int, seconds: float = 6.0) -> float:
+        r = self.simulate(None, cost_ms={f"w{i}": 5.0 for i in range(n)}, seconds=seconds)
+        self.assertEqual(r["ahead"], [])
+        return sum(r["gates"].values()) / seconds / n
+
+    def test_gate_traffic_is_linear_in_the_worker_count(self) -> None:
+        # Reviewer's probe: 81 gates per worker per second at 6 paced workers
+        # (every message re-sent every worker's cap). The cap now moves on
+        # the 20 ms tick only.
+        six, twelve = self.gate_rate(6), self.gate_rate(12)
+        self.assertLess(six, 60.0)
+        self.assertLess(twelve, 60.0)
+        self.assertLess(twelve / six, 1.15)
+
+
+class PacingModeTest(QuietTest):
+    def test_only_fast_workers_turn_pacing_on(self) -> None:
+        for mode, paced in (("fast", True), ("realtime", False), ("pause", False), ("step", False),
+                            ("unknown", False)):
+            c = make()
+            w0 = fast_worker(c, "w0", mode)
+            c.push_gates(now=10.0, tick=True)
+            self.assertEqual((mode, c.pace_on), (mode, paced))
+            self.assertEqual("cap_ms" in gates_of(w0)[-1], paced, mode)
+
+    def test_a_paused_world_with_one_fast_worker_is_paced(self) -> None:
+        c = make()
+        fast_worker(c, "w0", "pause")
+        fast_worker(c, "w1", "fast")
+        c.push_gates(now=10.0, tick=True)
+        self.assertTrue(c.pace_on)
+
+    def test_the_balancer_knows_which_workers_run_in_real_time(self) -> None:
+        c = make()
+        for wid, mode in (("w0", "fast"), ("w1", "realtime"), ("w2", "pause")):
+            fast_worker(c, wid, mode)
+        states = c.worker_states()
+        self.assertEqual({wid: st.realtime for wid, st in states.items()},
+                         {"w0": False, "w1": True, "w2": True})
+
+    def test_pace_debt_must_be_positive(self) -> None:
+        for bad in ("0", "-5"):
+            args = co.build_parser().parse_args(["--config", "x", "--pace-debt-ms", bad])
+            with self.assertRaises(SystemExit):
+                co.validate_args(args)
+        co.validate_args(co.build_parser().parse_args(["--config", "x", "--pace-debt-ms", "250"]))
+
+    def test_message_pushes_keep_the_cap_last_sent(self) -> None:
+        c = make()
+        w0 = fast_worker(c, "w0")
+        c.workers["w0"].t_ms = 0.0
+        c.push_gates(now=10.0, tick=True)
+        c.push_gates(now=10.2, tick=True)
+        cap = gates_of(w0)[-1]["cap_ms"]
+        sent = len(gates_of(w0))
+        for k in range(5):  # state messages between ticks: no new cap, no new gate
+            c.push_gates(now=10.2 + 0.003 * k)
+        self.assertEqual(len(gates_of(w0)), sent)
+        c.push_gates(now=10.22, tick=True)
+        self.assertGreater(gates_of(w0)[-1]["cap_ms"], cap)
+
+
+class RefusalLadderTest(QuietTest):
+    def setUp(self) -> None:
+        super().setUp()
+        self.c = make("--startup-grace-s", "0")
+        place(self.c, SPREAD)
+        self.w0 = add_worker(self.c, "w0", "sm00", "amd64", 2.2)
+        self.w1 = add_worker(self.c, "w1", "qc04", "arm64", 2.2)
+        self.seen = record_events(self.c)
+
+    def evs(self, ev: str) -> list[dict]:
+        return [e for e in self.seen if e["ev"] == ev]
+
+    def swap_to_w1(self) -> None:
+        c = self.c
+        c.owner[FLY_N] = "w0"
+        c.workers["w0"].last_ents = {FLY_N}
+        c.checkpoints[FLY_N] = (900.0, BANC_FLY)
+        c.replicas["w1"] = {FLY_N}
+        c.start_migration(FLY_N, "w0", "w1", "test")
+        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "state": SWAP_STATE,
+                                        "t_ms": 1000.0})
+
+    def test_a_refused_swap_fallback_goes_back_to_the_source(self) -> None:
+        c = self.c
+        self.swap_to_w1()
+        c.on_adopted(c.workers["w1"], {"type": "adopted", "name": FLY_N, "error": "no replica"})
+        self.assertEqual(adopts(self.w1)[-1]["tag"], "fallback")
+        c.on_adopted(c.workers["w1"], import_refused(FLY_N, tag="fallback"))
+        # Back to the source's parked replica, as it was: no world default,
+        # no retry, the checkpoint kept.
+        swaps = [m for m in self.w0.sent if m["type"] == "swap_in"]
+        self.assertEqual(swaps, [{"type": "swap_in", "name": FLY_N, "state": SWAP_STATE,
+                                  "tag": "abort_restore"}])
+        self.assertEqual(c.owner[FLY_N], "w0")
+        self.assertEqual(c.migrating, {})
+        self.assertIn(FLY_N, c.checkpoints)
+        self.assertFalse(self.evs("default_restore") + self.evs("import_retry"))
+        self.assertEqual(self.evs("migrate_abort")[-1]["why"], "fallback import refused")
+
+    def test_a_refusal_while_stopping_keeps_the_checkpoint(self) -> None:
+        c = self.c
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.adopt_from_checkpoint(FLY_N, "w1", "restore")
+        c.stopping = True
+        c.on_adopted(c.workers["w1"], import_refused(FLY_N))
+        self.assertEqual(c.checkpoints[FLY_N], (5000.0, BANC_FLY))
+        self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+        self.assertEqual(self.evs("recovery_deferred")[0]["why"], "stopping")
+        self.assertEqual(len(adopts(self.w0)) + len(adopts(self.w1)), 1)
+        # Saved with the checkpoint, for the next coordinator.
+        self.assertIn(FLY_N, c.state_doc()["checkpoints"])
+
+    def test_a_refusal_from_a_dead_worker_is_retried_elsewhere(self) -> None:
+        c = self.c
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.adopt_from_checkpoint(FLY_N, "w1", "restore")
+        c.workers["w1"].alive = False
+        c.on_adopted(c.workers["w1"], import_refused(FLY_N))
+        self.assertEqual(adopts(self.w0)[-1]["wbt"], BANC_FLY)
+        self.assertEqual(c.owner[FLY_N], "w0")
+        self.assertEqual(self.evs("import_retry")[0]["refused_by"], ["w1"])
+
+    def test_a_dead_worker_refusing_the_default_hands_it_to_a_live_one(self) -> None:
+        c = self.c
+        c.owner[FLY_N] = "w1"
+        c.pending_adopt[FLY_N] = ("w1", time.monotonic())
+        c.workers["w1"].alive = False
+        c.on_adopted(c.workers["w1"], import_refused(FLY_N, source="default", tag="default_restore"))
+        # The world default failed there: a live worker that may host the
+        # body and has not refused the default places it instead.
+        self.assertEqual(adopts(self.w0)[-1], {"type": "adopt", "name": FLY_N, "source": "default",
+                                               "tag": "default_restore"})
+        self.assertEqual(c.owner[FLY_N], "w0")
+        self.assertEqual(self.evs("default_restore")[0]["why"], "world default refused by w1")
+        self.assertFalse(self.evs("body_unrecoverable"))
+
+    def test_no_checkpoint_and_a_dead_refuser_place_the_default_on_a_live_worker(self) -> None:
+        c = self.c
+        c.owner[FLY_N] = "w1"
+        c.pending_adopt[FLY_N] = ("w1", time.monotonic())
+        c.workers["w1"].alive = False
+        c.on_adopted(c.workers["w1"], import_refused(FLY_N))
+        self.assertEqual(adopts(self.w0)[-1], {"type": "adopt", "name": FLY_N, "source": "default",
+                                               "tag": "default_restore"})
+        self.assertEqual(c.owner[FLY_N], "w0")
+
+    def test_older_workers_get_no_default_and_no_retry(self) -> None:
+        c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        old0 = add_worker(c, "w0", "sm00", "amd64", 2.2, proto=1)
+        w1 = add_worker(c, "w1", "qc04", "arm64", 2.2)
+        seen = record_events(c)
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.adopt_from_checkpoint(FLY_N, "w1", "restore")
+        c.on_adopted(c.workers["w1"], import_refused(FLY_N))
+        # w0 cannot say it refused, so it is not tried: dropped, and the
+        # default goes to w1, which speaks protocol 2.
+        self.assertFalse(adopts(old0))
+        self.assertEqual(adopts(w1)[-1]["source"], "default")
+        self.assertEqual([e["refused_by"] for e in seen if e["ev"] == "checkpoint_dropped"], [["w1"]])
+
+    def test_a_lone_older_worker_leaves_the_body_unhosted(self) -> None:
+        c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        add_worker(c, "w0", "sm00", "amd64", 2.2, proto=1)
+        old = c.workers["w0"]
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.adopt_from_checkpoint(FLY_N, "w0", "restore")
+        c.on_adopted(old, import_refused(FLY_N))
+        self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+        self.assertNotIn({"type": "adopt", "name": FLY_N, "source": "default", "tag": "default_restore"},
+                         old.writer.sent)  # type: ignore[attr-defined]
+
+
+class ProtocolTest(QuietTest):
+    def test_hello_names_the_protocol_and_leases_announce_it(self) -> None:
+        c = make()
+
+        async def go() -> None:
+            new, old = LiveLink(c), LiveLink(c)
+            await new.send({"type": "hello", "worker": "w0", "host": "a", "own_applied": True, "proto": 2})
+            await old.send({"type": "hello", "worker": "w1", "host": "b", "own_applied": True})
+            self.assertEqual((c.workers["w0"].proto, c.workers["w1"].proto), (2, 1))
+            workers = c.status_doc()["workers"]
+            self.assertEqual((workers["w0"]["proto"], workers["w1"]["proto"]), (2, 1))
+            for link in (new, old):
+                leases = [m for m in link.writer.sent if m["type"] == "lease"]
+                self.assertEqual(leases[-1]["proto"], co.PROTOCOL)
+            await new.close()
+            await old.close()
+
+        asyncio.run(go())
+
+
+class NonFiniteCheckpointTest(QuietTest):
+    NAN_FLY = 'DrosophilaBancRobot { translation nan 0 0.1 name "AARNN_SLOT_09" }'
+    INF_FLY = 'DrosophilaBancRobot { translation 0 -inf 0.1 name "AARNN_SLOT_09" }'
+
+    def test_finite_text_names_may_be_nan_or_inf(self) -> None:
+        self.assertTrue(co.finite_text('DEF nan Solid { translation 1 2 3 }'))
+        self.assertTrue(co.finite_text('Group { children [ USE inf ] }'))
+        self.assertTrue(co.finite_text('inf { translation 0 0 1 }'))  # a PROTO called inf
+        self.assertTrue(co.finite_text('Robot { translation 1 2 3 # nan here is a comment\n}'))
+        self.assertTrue(co.finite_text('Robot { name "nan" controllerArgs [ "inf" ] }'))
+        self.assertFalse(co.finite_text('DEF nan Solid { translation 1 nan 3 }'))
+        self.assertFalse(co.finite_text('Robot { velocity [ 0, -inf, 0 ] }'))
+        self.assertEqual(co.node_type('DEF NM_PLAY_BALL_RED Solid { }'), "Solid")
+        self.assertEqual(co.node_type(BANC_FLY), "DrosophilaBancRobot")
+        self.assertIsNone(co.node_type(None))
+
+    def test_finite_text(self) -> None:
+        self.assertTrue(co.finite_text(BANC_FLY))
+        self.assertTrue(co.finite_text('Robot { name "nan inf" controller "infinity" }'))
+        self.assertTrue(co.finite_text('Robot { translation 1e-5 2 inflate 3 }'))
+        self.assertFalse(co.finite_text(self.NAN_FLY))
+        self.assertFalse(co.finite_text(self.INF_FLY))
+        self.assertFalse(co.finite_text('Robot { rotation 0 0 1 NaN }'))
+
+    def test_finite_state(self) -> None:
+        self.assertTrue(co.finite_state(SWAP_STATE))
+        self.assertFalse(co.finite_state(dict(SWAP_STATE, t=[float("nan"), 0, 0])))
+        self.assertFalse(co.finite_state(dict(SWAP_STATE, r=[0, 0, 1])))
+        self.assertFalse(co.finite_state(None))
+
+    def test_a_non_finite_periodic_checkpoint_keeps_the_last_good_one(self) -> None:
+        c = make()
+        seen = record_events(c)
+
+        async def go() -> None:
+            link = LiveLink(c)
+            await link.send({"type": "hello", "worker": "w1", "host": "qc04", "own_applied": True})
+            c.owner[FLY_N] = "w1"
+            await link.send({"type": "checkpoint", "t_ms": 1000.0, "states": {FLY_N: BANC_FLY}})
+            for t in (2000.0, 3000.0):
+                await link.send({"type": "checkpoint", "t_ms": t, "states": {FLY_N: self.NAN_FLY}})
+            self.assertEqual(c.checkpoints[FLY_N], (1000.0, BANC_FLY))
+            await link.send({"type": "checkpoint", "t_ms": 4000.0, "states": {FLY_N: BANC_FLY}})
+            self.assertEqual(c.checkpoints[FLY_N], (4000.0, BANC_FLY))
+            await link.close()
+
+        asyncio.run(go())
+        bad = [e for e in seen if e["ev"] == "checkpoint_nonfinite"]
+        self.assertEqual(len(bad), 1)  # once per episode
+        self.assertEqual(bad[0]["kept_t_ms"], 1000.0)
+
+    def test_a_non_finite_export_is_not_imported(self) -> None:
+        c = make()
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 1.8)
+        w1 = add_worker(c, "w1", "qc04", "arm64", 1.8)
+        c.owner[FLY_N] = "w0"
+        c.checkpoints[FLY_N] = (900.0, BANC_FLY)
+        c.start_migration(FLY_N, "w0", "w1", "test")
+        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "wbt": self.NAN_FLY,
+                                        "t_ms": 1000.0})
+        self.assertEqual(adopts(w1)[-1]["wbt"], BANC_FLY)
+        self.assertEqual(c.checkpoints[FLY_N], (900.0, BANC_FLY))
+
+    def test_a_non_finite_swap_state_imports_the_checkpoint_instead(self) -> None:
+        c = make()
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 1.8)
+        w1 = add_worker(c, "w1", "qc04", "arm64", 1.8)
+        seen = record_events(c)
+        c.owner[FLY_N] = "w0"
+        c.checkpoints[FLY_N] = (900.0, BANC_FLY)
+        c.replicas["w1"] = {FLY_N}
+        c.start_migration(FLY_N, "w0", "w1", "test")
+        bad = dict(SWAP_STATE, t=[float("nan"), 5.0, 0.1])
+        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "state": bad, "t_ms": 1000.0})
+        self.assertFalse([m for m in w1.sent if m["type"] == "swap_in"])
+        last = adopts(w1)[-1]
+        self.assertEqual(last["wbt"], BANC_FLY)
+        self.assertEqual(c.migrating[FLY_N]["phase"], "import")
+        self.assertIsNone(c.migrating[FLY_N]["state"])
+        self.assertEqual([e["why"] for e in seen if e["ev"] == "state_nonfinite"], ["swap export"])
+        # It lands: the handoff completes as an import.
+        c.on_adopted(c.workers["w1"], {"type": "adopted", "name": FLY_N, "t_ms": 1032.0,
+                                       "pos": [-5.0, 5.0, 0.1], "tag": last["tag"]})
+        self.assertEqual(c.owner[FLY_N], "w1")
+        self.assertNotIn(FLY_N, c.migrating)
+
+
+
+class RetryPolicyTest(QuietTest):
+    """Reviewer's probe (retry_target.py): retries and world defaults follow
+    host policy. w0 on sm00 refuses; w1 on sm01 (disabled: Gail's cores),
+    w2 drained, w3 with a 16 ms physics step (a fly needs 8 ms)."""
+
+    FLY = 'DrosophilaMelanogaster { name "AARNN_SLOT_09" }'
+
+    def setUp(self) -> None:
+        super().setUp()
+        c = self.c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        self.writers = {wid: add_worker(c, wid, host, "amd64", 2.2)
+                        for wid, host in (("w0", "sm00"), ("w1", "sm01"), ("w2", "qc04"), ("w3", "qc03"))}
+        c.workers["w2"].drained = True
+        c.workers["w3"].basic_ms = 16
+        for n in list(c.owner):
+            if n != FLY_N:
+                c.owner[n] = "w0"  # sm01 is the least loaded
+        self.seen = record_events(c)
+
+    def evs(self, *names: str) -> list[dict]:
+        return [e for e in self.seen if e["ev"] in names]
+
+    def bad_targets(self) -> list[str]:
+        return [wid for wid in ("w1", "w2", "w3") if adopts(self.writers[wid])]
+
+    def test_no_retry_or_default_breaks_host_policy(self) -> None:
+        c = self.c
+        c.checkpoints[FLY_N] = (5000.0, self.FLY)
+        c.adopt_from_checkpoint(FLY_N, "w0", "recover")
+        c.on_adopted(c.workers["w0"], import_refused(FLY_N, tag="recover"))
+        # Nobody else may take a fly: the checkpoint is dropped, and the
+        # world default goes to w0, which has not refused the default.
+        self.assertFalse(self.evs("import_retry"))
+        self.assertEqual([e["refused_by"] for e in self.evs("checkpoint_dropped")], [["w0"]])
+        self.assertEqual([e["dst"] for e in self.evs("default_restore")], ["w0"])
+        # w0 refuses the default too: unhosted, never placed against policy.
+        c.on_adopted(c.workers["w0"], import_refused(FLY_N, source="default", tag="default_restore"))
+        self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+        self.assertEqual(len(self.evs("body_unrecoverable")), 1)
+        self.assertEqual(self.bad_targets(), [])
+
+    def test_an_eligible_worker_gets_the_retry(self) -> None:
+        c = self.c
+        w4 = add_worker(c, "w4", "qc05", "amd64", 2.2)
+        c.checkpoints[FLY_N] = (5000.0, self.FLY)
+        c.adopt_from_checkpoint(FLY_N, "w0", "recover")
+        c.on_adopted(c.workers["w0"], import_refused(FLY_N, tag="recover"))
+        self.assertEqual([e["dst"] for e in self.evs("import_retry")], ["w4"])
+        self.assertEqual(adopts(w4)[-1]["wbt"], self.FLY)
+        self.assertEqual(self.bad_targets(), [])
+
+    def test_the_handoff_source_is_first_choice_only_when_it_qualifies(self) -> None:
+        c = self.c
+        add_worker(c, "w4", "qc05", "amd64", 2.2)
+        add_worker(c, "w5", "qc06", "amd64", 2.2)
+        for src, expect in (("w5", "w5"), ("w1", "w4")):  # w1: a disabled host
+            c.owner[FLY_N] = src
+            c.checkpoints[FLY_N] = (5000.0, self.FLY)
+            c.refused.clear()
+            c.migrating[FLY_N] = {"src": src, "dst": "w0", "T": None, "phase": "import",
+                                  "wall0": time.monotonic(), "reason": "balance"}
+            c.on_adopted(c.workers["w0"], import_refused(FLY_N, tag=None))
+            self.assertEqual(self.evs("import_retry")[-1]["dst"], expect, src)
+            self.assertNotIn("last_resort", self.evs("import_retry")[-1])
+        # Round-4 review: when no worker qualifies, the source takes the
+        # body back as a last resort, drained or with a coarse step: the
+        # checkpoint is its live state. Round 6: never on a disabled host.
+        for wid in ("w4", "w5"):
+            c.workers[wid].drained = True
+        for src, last_resort in (("w1", False), ("w2", True), ("w3", True)):
+            c.owner[FLY_N] = src
+            c.checkpoints[FLY_N] = (5000.0 + int(src[1:]), self.FLY)
+            c.refused.clear()
+            c.migrating[FLY_N] = {"src": src, "dst": "w0", "T": None, "phase": "import",
+                                  "wall0": time.monotonic(), "reason": "balance"}
+            dropped = len(self.evs("checkpoint_dropped"))
+            c.on_adopted(c.workers["w0"], import_refused(FLY_N, tag=None))
+            if last_resort:
+                last = self.evs("import_retry")[-1]
+                self.assertEqual((last["dst"], last.get("last_resort")), (src, "the handoff's source"))
+                self.assertEqual(adopts(self.writers[src])[-1]["wbt"], self.FLY)
+                self.assertIn(FLY_N, c.checkpoints)
+            else:
+                self.assertEqual(adopts(self.writers[src]), [], src)
+                self.assertEqual(len(self.evs("checkpoint_dropped")), dropped + 1, src)
+
+
+class RefusalMemoryTest(QuietTest):
+    """One worker refuses a body (a mixed-engine fleet): the planner, the
+    handoff loop and the prebuilds leave that worker alone for the body."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        c = self.c = make("--handoff", "async", "--startup-grace-s", "0")
+        place(c, SPREAD)
+        self.ws = add_worker(c, "w0", "qc03", "arm64", 2.2)
+        self.wd = add_worker(c, "w1", "qc04", "arm64", 2.2)
+        c.owner[FLY_N] = "w0"
+        c.workers["w0"].last_ents = {FLY_N}
+        c.workers["w0"].webots_pid = 100
+        c.workers["w1"].webots_pid = 200
+        c.checkpoints[FLY_N] = (900.0, BANC_FLY)
+        self.seen = record_events(c)
+
+    def evs(self, name: str) -> list[dict]:
+        return [e for e in self.seen if e["ev"] == name]
+
+    def exports_to_w1(self) -> int:
+        return sum(1 for e in self.evs("migrate_start") if e["name"] == FLY_N and e["dst"] == "w1")
+
+    def refused_handoff(self) -> None:
+        """A planned move to w1: exported, refused there, back on w0."""
+        c = self.c
+        c.start_migration(FLY_N, "w0", "w1", "balance")
+        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "wbt": BANC_FLY, "t_ms": 1000.0})
+        tag = c.migrating[FLY_N]["T"]
+        c.on_adopted(c.workers["w1"], import_refused(FLY_N, tag=tag))
+        self.assertEqual(self.evs("import_retry")[-1]["dst"], "w0")
+        c.on_adopted(c.workers["w0"], {"type": "adopted", "name": FLY_N, "t_ms": 1032.0,
+                                       "pos": SPREAD[FLY_N], "tag": "import_retry"})
+        self.assertEqual(c.owner[FLY_N], "w0")
+
+    def propose_w1(self, rounds: int) -> None:
+        """A balancer that keeps proposing the move to w1."""
+        c = self.c
+        now = time.monotonic()
+        for k in range(rounds):
+            c.unit_targets[FLY_N] = ("w1", now, "balance")
+            c.start_next_handoff(now + 2.0 * k)
+
+    def test_no_more_exports_to_the_refuser_within_the_memory(self) -> None:
+        self.refused_handoff()
+        self.assertEqual(self.exports_to_w1(), 1)
+        self.assertEqual(self.c.refusers(FLY_N), {"w1"})  # the source's success cleared nothing else
+        self.propose_w1(30)
+        self.assertEqual(self.exports_to_w1(), 1)
+        self.assertEqual(self.c.migrating, {})
+        self.assertEqual(len(self.evs("handoff_skipped")), 1)  # once per refusal episode
+
+    def test_the_planner_avoids_the_refuser(self) -> None:
+        c = self.c
+        self.refused_handoff()
+        unit = next(u for u in c.build_units() if FLY_N in u.members)
+        self.assertEqual(unit.avoid, ("w1",))
+        states = c.worker_states()
+        self.assertFalse(c.balancer.step_ok(unit, states["w1"]))
+        self.assertTrue(c.balancer.step_ok(unit, states["w0"]))
+        self.assertEqual(c.status_doc()["refusals"][0]["worker"], "w1")
+        # Its owner drained: without the avoid list the planner would move
+        # the island to w1, the only other worker (round-4 review: the old
+        # assertion held with the avoid list stripped).
+        c.workers["w0"].drained = True
+        units = c.build_units()
+        bare = [dataclasses.replace(u, avoid=()) for u in units]
+        self.assertEqual(c.balancer.placement(c.worker_states(), bare).assignment.get(unit.key), "w1")
+        plan = c.balancer.placement(c.worker_states(), units)
+        self.assertIsNone(plan.assignment.get(unit.key))
+        self.assertIn(unit.key, plan.unplaced)
+
+    def test_the_memory_ends_with_time_a_restart_or_a_new_node_type(self) -> None:
+        c = self.c
+        self.refused_handoff()
+        key = ("w1", FLY_N, "checkpoint")
+        c.refused[key].at -= c.args.refusal_memory_s + 1
+        self.assertEqual(c.refusers(FLY_N), set())
+        self.propose_w1(1)
+        self.assertEqual(self.exports_to_w1(), 2)  # tried again after the memory
+        c.abort_migration(FLY_N, "test", owner="w0")
+        c.remember_refusal(c.workers["w1"], FLY_N, "checkpoint")
+        self.assertEqual(c.refusers(FLY_N), {"w1"})
+        c.workers["w1"].webots_pid = 201  # its Webots restarted
+        self.assertEqual(c.refusers(FLY_N), set())
+        c.remember_refusal(c.workers["w1"], FLY_N, "checkpoint")
+        c.checkpoints[FLY_N] = (950.0, 'DrosophilaMelanogaster { name "AARNN_SLOT_09" }')
+        self.assertEqual(c.refusers(FLY_N), set())  # it refused another node type
+
+    def test_a_refused_prebuild_cancels_the_move_and_blocks_the_handoff(self) -> None:
+        c = make("--handoff", "swap", "--prebuild-wait-s", "0")
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 2.2)
+        c.owner[FLY_N] = "w0"
+        c.workers["w0"].last_ents = {FLY_N}
+        c.checkpoints[FLY_N] = (900.0, BANC_FLY)
+        seen = record_events(c)
+
+        async def go() -> None:
+            link = LiveLink(c)
+            await link.send({"type": "hello", "worker": "w1", "host": "qc04", "own_applied": True,
+                             "proto": 2})
+            c.workers["w1"].reported = True
+            now = time.monotonic()
+            c.unit_targets[FLY_N] = ("w1", now, "balance")
+            await link.send({"type": "prebuilt", "name": FLY_N, "error": "import failed"})
+            self.assertNotIn(FLY_N, c.unit_targets)
+            self.assertEqual([e["why"] for e in seen if e["ev"] == "move_cancelled"], ["prebuild refused"])
+            for k in range(10):  # still proposed: never handed over
+                c.unit_targets[FLY_N] = ("w1", now, "balance")
+                c.start_next_handoff(now + 5.0 * k)
+            await link.close()
+
+        asyncio.run(go())
+        self.assertFalse([e for e in seen if e["ev"] == "migrate_start"])
+
+
+
+class RestartRefusalTest(QuietTest):
+    """A refusal while other workers are still starting (a fleet coming back
+    after a restart) does not condemn the checkpoint."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        c = self.c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        self.w0 = add_worker(c, "w0", "qc03", "arm64", 2.2)
+        self.w1 = add_worker(c, "w1", "qc04", "arm64", 2.2)
+        c.workers["w1"].reported = False  # still loading its world
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.adopt_from_checkpoint(FLY_N, "w0", "restore")
+        self.seen = record_events(c)
+        c.on_adopted(c.workers["w0"], import_refused(FLY_N))
+
+    def evs(self, name: str) -> list[dict]:
+        return [e for e in self.seen if e["ev"] == name]
+
+    def test_kept_and_imported_where_the_balancer_places_it_once_reported(self) -> None:
+        c = self.c
+        self.assertEqual(c.checkpoints[FLY_N], (5000.0, BANC_FLY))
+        self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+        self.assertEqual([e["waiting"] for e in self.evs("recovery_deferred")], [["w1"]])
+        self.assertFalse(self.evs("checkpoint_dropped") + self.evs("default_restore"))
+        c.retry_deferred()
+        c.adopt_unhosted(time.monotonic())
+        self.assertFalse(adopts(self.w1))  # not reported yet
+        self.assertEqual(len(adopts(self.w0)), 1)  # and never back to the refuser
+        c.workers["w1"].reported = True
+        c.retry_deferred()  # the control loop's next tick
+        self.assertEqual(adopts(self.w1)[-1]["wbt"], BANC_FLY)
+        self.assertEqual(self.evs("import_retry")[-1]["refused_by"], ["w0"])
+        self.assertEqual(len(adopts(self.w0)), 1)
+        self.assertFalse(c.deferred)
+        # w1 refuses too: now the checkpoint is dropped, and the default placed.
+        c.on_adopted(c.workers["w1"], import_refused(FLY_N, tag="import_retry"))
+        self.assertEqual([e["refused_by"] for e in self.evs("checkpoint_dropped")], [["w0", "w1"]])
+        self.assertEqual(len(self.evs("default_restore")), 1)
+
+    def test_a_starting_worker_that_dies_ends_the_wait(self) -> None:
+        c = self.c
+        c.workers["w1"].alive = False
+        c.retry_deferred()
+        self.assertFalse(c.deferred)
+        self.assertEqual([e["refused_by"] for e in self.evs("checkpoint_dropped")], [["w0"]])
+        self.assertEqual([e["dst"] for e in self.evs("default_restore")], ["w0"])
+
+
+
+class UnconnectedWorkerRefusalTest(QuietTest):
+    """Within the start-up grace, a worker the config names that has not
+    connected yet counts as starting (the 15 December trial: one Webots was
+    0.4 s behind the other)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        c = self.c = make()  # the default start-up grace
+        place(c, SPREAD)
+        self.assertIn("w1", c.expected_workers())
+        self.w0 = add_worker(c, "w0", "qc03", "arm64", 2.2)
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.adopt_from_checkpoint(FLY_N, "w0", "restore")
+        self.seen = record_events(c)
+        c.on_adopted(c.workers["w0"], import_refused(FLY_N))
+
+    def evs(self, name: str) -> list[dict]:
+        return [e for e in self.seen if e["ev"] == name]
+
+    def test_it_waits_for_the_named_worker(self) -> None:
+        c = self.c
+        self.assertEqual([e["waiting"] for e in self.evs("recovery_deferred")], [["w1"]])
+        self.assertIn(FLY_N, c.checkpoints)
+        w1 = add_worker(c, "w1", "qc04", "arm64", 2.2)
+        c.retry_deferred()
+        self.assertEqual(adopts(w1)[-1]["wbt"], BANC_FLY)
+
+    def test_after_the_grace_it_stops_waiting(self) -> None:
+        c = self.c
+        c.t0 -= c.args.startup_grace_s + 1
+        c.retry_deferred()
+        self.assertEqual([e["refused_by"] for e in self.evs("checkpoint_dropped")], [["w0"]])
+        self.assertEqual([e["dst"] for e in self.evs("default_restore")], ["w0"])
+
+    def test_a_named_worker_on_a_disabled_host_is_not_waited_for(self) -> None:
+        c = make()
+        place(c, SPREAD)
+        c.saved_clocks = {"w1": {"host": "sm01"}}  # Gail's host
+        add_worker(c, "w0", "qc03", "arm64", 2.2)
+        self.assertEqual(c.still_starting(FLY_N, {"w0"}), [])
+
+
+# Round-4 review of PR #25 (7114776..12966b8): the reviewer's probes in the
+# scratchpad (test_probes.py, test_probe_*.py) as tests. Each fails on
+# 12966b8.
+
+ISLAND = {FLY_N: [-5.0, 5.0, 0.1], NAO_A: [-5.5, 5.0, 0.3], NAO_B: [-4.5, 5.0, 0.3]}
+
+
+def reply_to_last_adopt(c: co.Coordinator, writers: dict[str, FakeWriter]) -> str | None:
+    """The pending import's worker refuses it, with the source it was sent
+    (a checkpoint or the world default). Returns that worker, or None."""
+    pend = c.pending_adopt.get(FLY_N)
+    if pend is None:
+        return None
+    sent = [m for m in adopts(writers[pend[0]]) if m["name"] == FLY_N][-1]
+    source = sent.get("source") or "checkpoint"
+    c.on_adopted(c.workers[pend[0]], import_refused(FLY_N, source=source, tag=sent["tag"]))
+    return pend[0]
+
+
+class IslandRefusalTest(QuietTest):
+    """Probe A (avoid across members): a worker that refused one body of an
+    island while it holds another is avoided for the whole island."""
+
+    def test_the_island_joins_up_away_from_the_refuser(self) -> None:
+        c = make("--handoff", "async", "--startup-grace-s", "0")
+        place(c, dict(SPREAD, **ISLAND))
+        add_worker(c, "w0", "qc03", "arm64", 2.2)
+        add_worker(c, "w1", "qc04", "arm64", 2.2)
+        for n in c.owner:
+            c.owner[n] = "w0"
+        c.owner[NAO_A] = c.owner[NAO_B] = "w1"
+        c.workers["w0"].last_ents = {n for n, o in c.owner.items() if o == "w0"}
+        c.workers["w1"].last_ents = {NAO_A, NAO_B}
+        c.checkpoints[FLY_N] = (900.0, BANC_FLY)
+        seen = record_events(c)
+        c.remember_refusal(c.workers["w1"], FLY_N, "checkpoint")  # a prebuild as the fly came near
+        unit = next(u for u in c.build_units() if FLY_N in u.members)
+        self.assertEqual(set(unit.members), set(ISLAND))
+        self.assertEqual(unit.owner, "w1")  # it holds most of the island
+        self.assertIn("w1", unit.avoid)
+        c.balance_round(time.monotonic())
+        self.assertEqual({c.unit_targets[m][0] for m in (NAO_A, NAO_B)}, {"w0"})
+        moved = c.start_next_handoff(time.monotonic())
+        self.assertIn(moved, (NAO_A, NAO_B))
+        self.assertEqual(c.migrating[moved]["dst"], "w0")
+        self.assertFalse([e for e in seen if e["ev"] == "handoff_skipped"])
+
+    def test_a_lost_body_is_never_recovered_onto_a_refuser_holding_its_island(self) -> None:
+        # Probe test_probe_group_recovery.py: the island's plan kept its
+        # owner, a refuser, and recovery sent the body there on every tick.
+        c = make("--startup-grace-s", "0")
+        place(c, dict(SPREAD, **{FLY_N: ISLAND[FLY_N], NAO_A: ISLAND[NAO_A]}))
+        writers = {wid: add_worker(c, wid, host, "arm64", 2.2)
+                   for wid, host in (("w0", "qc03"), ("w1", "qc04"), ("w2", "qc05"))}
+        c.workers["w2"].reported = False  # still starting
+        for n in c.owner:
+            c.owner[n] = "w0"
+        c.owner[NAO_A] = "w1"
+        c.workers["w1"].last_ents = {NAO_A}
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.remember_refusal(c.workers["w1"], FLY_N, "checkpoint")
+        c.remember_refusal(c.workers["w0"], FLY_N, "checkpoint")
+        c.owner[FLY_N] = co.UNHOSTED
+        self.assertEqual(c.recovery_targets([FLY_N]), {})
+        for _ in range(5):  # control-loop ticks
+            c.adopt_unhosted(time.monotonic())
+            reply_to_last_adopt(c, writers)
+            c.retry_deferred()
+        self.assertEqual((adopts(writers["w0"]), adopts(writers["w1"])), ([], []))
+        self.assertEqual(c.deferred[FLY_N].source, "checkpoint")
+        c.workers["w2"].reported = True
+        c.retry_deferred()
+        self.assertEqual(adopts(writers["w2"])[-1]["wbt"], BANC_FLY)
+        self.assertNotIn(FLY_N, c.deferred)
+
+
+class DeferredProtocolTest(QuietTest):
+    """Probe B: a deferred body never reaches a protocol 1 worker, which
+    would not say if it refused it too."""
+
+    def test_a_deferred_body_waits_for_a_protocol_2_worker(self) -> None:
+        c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 2.2)
+        wp = add_worker(c, "wp", "qc05", "arm64", 2.2, proto=1)
+        w2 = add_worker(c, "w2", "qc04", "arm64", 2.2)
+        c.workers["w2"].reported = False  # restarted Webots, still loading
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.adopt_from_checkpoint(FLY_N, "w0", "restore")
+        c.on_adopted(c.workers["w0"], import_refused(FLY_N))
+        self.assertIn(FLY_N, c.deferred)
+        for k in range(3):  # adopt_unhosted runs before retry_deferred
+            c.adopt_unhosted(time.monotonic() + k)
+            c.retry_deferred()
+        self.assertEqual(adopts(wp), [])
+        self.assertIn(FLY_N, c.deferred)
+        c.workers["w2"].reported = True
+        c.retry_deferred()
+        self.assertEqual(adopts(w2)[-1]["wbt"], BANC_FLY)
+
+    def test_recovery_targets_are_protocol_2_workers(self) -> None:
+        c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        add_worker(c, "w1", "qc04", "arm64", 2.2)
+        add_worker(c, "wp", "qc05", "arm64", 2.2, proto=1)  # idle, so the planner's first choice
+        for n in c.owner:
+            c.owner[n] = "w1"
+        c.owner[FLY_N] = co.UNHOSTED
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        self.assertEqual(c.recovery_targets([FLY_N]), {FLY_N: "w1"})
+
+
+class DefaultDeferralTest(QuietTest):
+    """Probe C: a refused world default waits like a refused checkpoint."""
+
+    def test_it_waits_for_a_starting_worker(self) -> None:
+        c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 2.2)
+        w1 = add_worker(c, "w1", "qc04", "arm64", 2.2)
+        c.workers["w1"].reported = False
+        c.checkpoints.pop(FLY_N, None)
+        c.default_restore(FLY_N, c.workers["w0"], why="test")
+        seen = record_events(c)
+        c.on_adopted(c.workers["w0"], import_refused(FLY_N, source="default", tag="default_restore"))
+        self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+        self.assertEqual([(e["source"], e["waiting"]) for e in seen if e["ev"] == "recovery_deferred"],
+                         [("default", ["w1"])])
+        self.assertFalse([e for e in seen if e["ev"] in ("body_unrecoverable", "unhosted")])
+        c.workers["w1"].reported = True
+        c.adopt_unhosted(time.monotonic())
+        c.retry_deferred()
+        self.assertEqual([m.get("source") for m in adopts(w1)], ["default"])
+        self.assertEqual(c.owner[FLY_N], "w1")
+        self.assertNotIn(FLY_N, c.deferred)
+
+    def test_it_waits_while_no_worker_is_eligible(self) -> None:
+        c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 2.2)
+        w1 = add_worker(c, "w1", "qc04", "arm64", 2.2)
+        c.checkpoints.pop(FLY_N, None)
+        c.default_restore(FLY_N, c.workers["w0"], why="test")
+        c.workers["w0"].drained = c.workers["w1"].drained = True  # the operator drains both
+        seen = record_events(c)
+        c.on_adopted(c.workers["w0"], import_refused(FLY_N, source="default", tag="default_restore"))
+        self.assertEqual([e["why"] for e in seen if e["ev"] == "recovery_deferred"], ["no eligible worker"])
+        c.retry_deferred()
+        self.assertEqual(adopts(w1), [])
+        c.workers["w1"].drained = False
+        c.retry_deferred()
+        self.assertEqual([m.get("source") for m in adopts(w1)], ["default"])
+
+
+class DrainedSourceTest(QuietTest):
+    """Probe D (and test_old_drain.py): a body moved off a worker whose
+    destination refuses it goes back to that worker with its state, even if
+    the worker is drained or its physics step is too coarse for it, rather
+    than losing the checkpoint. Decided in round 6 (design call 7): a drain
+    is a soft request and is waived for the last resort; a disabled host
+    never is (Round6Test)."""
+
+    def handoff_refused(self, **source: object) -> tuple[co.Coordinator, FakeWriter, list[dict], str]:
+        c = make("--handoff", "async", "--startup-grace-s", "0")
+        place(c, SPREAD)
+        w0 = add_worker(c, "w0", "qc03", "arm64", 2.2)
+        add_worker(c, "w1", "qc04", "arm64", 2.2)
+        for k, v in source.items():
+            setattr(c.workers["w0"], k, v)
+        c.owner[FLY_N] = "w0"
+        c.workers["w0"].last_ents = {FLY_N}
+        seen = record_events(c)
+        c.start_migration(FLY_N, "w0", "w1", "balance")
+        live = 'DrosophilaBancRobot { translation -4 6 0.1 name "AARNN_SLOT_09" }'
+        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "wbt": live, "t_ms": 1000.0})
+        c.workers["w0"].last_ents = set()  # its next report: the body has left
+        c.on_adopted(c.workers["w1"], import_refused(FLY_N, tag=c.migrating[FLY_N]["T"]))
+        return c, w0, seen, live
+
+    def test_a_coarse_step_source_takes_the_body_back(self) -> None:
+        c, w0, seen, live = self.handoff_refused(basic_ms=16)  # the fly needs 8 ms
+        evs = [(e["ev"], e.get("dst")) for e in seen
+               if e["ev"] in ("import_retry", "checkpoint_dropped", "default_restore")]
+        self.assertEqual(evs, [("import_retry", "w0")])
+        self.assertEqual(c.checkpoints[FLY_N][1], live)
+        self.assertEqual(adopts(w0)[-1]["wbt"], live)
+
+    def test_a_drained_source_takes_the_body_back(self) -> None:
+        c, w0, seen, live = self.handoff_refused(drained=True)
+        evs = [(e["ev"], e.get("dst"), e.get("last_resort")) for e in seen
+               if e["ev"] in ("import_retry", "checkpoint_dropped", "default_restore")]
+        self.assertEqual(evs, [("import_retry", "w0", "the handoff's source")])
+        self.assertEqual(c.checkpoints[FLY_N][1], live)
+        self.assertEqual(adopts(w0)[-1]["wbt"], live)
+        # It lands: the recovery is over, w1's refusal is still remembered.
+        c.on_adopted(c.workers["w0"], {"type": "adopted", "name": FLY_N, "mode": "import", "t_ms": 1100.0,
+                                       "tag": adopts(w0)[-1]["tag"]})
+        c.workers["w0"].last_ents = {FLY_N}
+        self.assertEqual(c.owner[FLY_N], "w0")
+        self.assertEqual(c.recovery_src, {})
+        self.assertEqual(c.refusers(FLY_N), {"w1"})
+        # The drain wants it off w0, but never straight back to the refuser.
+        before = len(seen)
+        now = time.monotonic()
+        for k in range(5):
+            c.balance_round(now + k)
+            c.start_next_handoff(now + k)
+        self.assertNotEqual(c.unit_targets.get(FLY_N, (None,))[0], "w1")
+        self.assertNotIn(FLY_N, c.migrating)
+        self.assertFalse([e for e in seen[before:] if e["ev"] == "migrate_start" and e["name"] == FLY_N])
+        # The refusal memory is what holds it: once it has passed, the drain
+        # tries w1 again (its Webots may import the body by then).
+        for r in c.refused.values():
+            r.at -= c.args.refusal_memory_s + 1
+        for k in range(5, 10):
+            c.balance_round(now + k)
+            if c.start_next_handoff(now + k) == FLY_N:
+                break
+        self.assertEqual(c.migrating[FLY_N]["dst"], "w1")
+
+
+class ShortMemoryLadderTest(QuietTest):
+    """Probe test_probe_memory0.py: a refusal memory shorter than an import
+    round trip made the ladder retry for ever; the ladder now keeps its own
+    refusers, and the memory has a floor."""
+
+    def test_the_ladder_ends_however_short_the_memory(self) -> None:
+        for memory in ("0", "0.05", "900"):
+            with self.subTest(memory=memory):
+                c = make("--startup-grace-s", "0", "--refusal-memory-s", memory)
+                place(c, SPREAD)
+                writers = {wid: add_worker(c, wid, host, "arm64", 2.2)
+                           for wid, host in (("w0", "qc03"), ("w1", "qc04"))}
+                c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+                c.adopt_from_checkpoint(FLY_N, "w0", "recover")
+                seen = record_events(c)
+                for _ in range(20):
+                    for r in c.refused.values():
+                        r.at -= 1.0  # the import's round trip outlasts a short memory
+                    if reply_to_last_adopt(c, writers) is None:
+                        break
+                self.assertIsNone(c.pending_adopt.get(FLY_N))
+                self.assertEqual([e["dst"] for e in seen if e["ev"] == "import_retry"], ["w1"])
+                self.assertEqual(len([e for e in seen if e["ev"] == "checkpoint_dropped"]), 1)
+                self.assertEqual(sorted(e["dst"] for e in seen if e["ev"] == "default_restore"),
+                                 ["w0", "w1"])
+                self.assertEqual(len([e for e in seen if e["ev"] == "body_unrecoverable"]), 1)
+                self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+
+    def test_the_memory_has_a_floor(self) -> None:
+        for bad in ("0", "30", "59.9"):
+            args = co.build_parser().parse_args(["--config", "x", "--refusal-memory-s", bad])
+            with self.assertRaises(SystemExit):
+                co.validate_args(args)
+        co.validate_args(co.build_parser().parse_args(["--config", "x", "--refusal-memory-s", "60"]))
+
+
+class UnplacedLogTest(QuietTest):
+    """Probe test_probe_unplaced.py: balance_unplaced was logged every
+    round (every 2 s) for an unrecoverable body."""
+
+    def test_logged_once_per_change(self) -> None:
+        c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        writers = {wid: add_worker(c, wid, host, "arm64", 2.2)
+                   for wid, host in (("w0", "qc03"), ("w1", "qc04"))}
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.adopt_from_checkpoint(FLY_N, "w0", "recover")
+        while reply_to_last_adopt(c, writers) is not None:
+            pass
+        self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+        seen = record_events(c)
+        now = time.monotonic()
+        for k in range(10):
+            c.balance_round(now + 2.0 * k)
+        self.assertEqual(len([e for e in seen if e["ev"] == "balance_unplaced"]), 1)
+        c.forget_refusals("w0", FLY_N)  # placeable again: logged once, empty (round 5)
+        c.balance_round(now + 30.0)
+        c.balance_round(now + 31.0)
+        c.remember_refusal(c.workers["w0"], FLY_N, "checkpoint")
+        c.balance_round(now + 32.0)
+        logged = [e for e in seen if e["ev"] == "balance_unplaced"]
+        self.assertEqual([bool(e["unplaced"]) for e in logged], [True, False, True])
+
+
+class ReapFallbackTest(QuietTest):
+    """Probe test_probe_reap.py (pre-existing): the recovery fallback took
+    the least loaded live worker, whatever its refusals, drain, host policy
+    or protocol."""
+
+    def world(self, *argv: str) -> tuple[co.Coordinator, dict[str, FakeWriter], list[dict]]:
+        c = make("--startup-grace-s", "0", *argv)
+        place(c, SPREAD)
+        writers = {wid: add_worker(c, wid, host, "arm64", 2.2)
+                   for wid, host in (("w0", "qc03"), ("w1", "sm01"), ("w2", "qc04"))}  # w1: disabled
+        for n in c.owner:
+            c.owner[n] = "w0"
+        c.owner[FLY_N] = "w2"
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.remember_refusal(c.workers["w0"], FLY_N, "checkpoint")
+        c.workers["w2"].alive = False
+        c.workers["w2"].fenced = True
+        return c, writers, record_events(c)
+
+    def test_no_recovery_against_policy_or_refusals(self) -> None:
+        for placement in ("balanced", "static"):
+            with self.subTest(placement=placement):
+                c, writers, seen = self.world("--placement", placement)
+                c.reap()
+                self.assertFalse([e for e in seen if e["ev"] == "recover"])
+                self.assertEqual(adopts(writers["w1"]), [])
+                self.assertEqual(adopts(writers["w0"]), [])
+                # It waits for the dead worker's Webots to restart (round 5).
+                self.assertEqual([e["waiting"] for e in seen if e["ev"] == "recovery_deferred"], [["w2"]])
+                # It never does: the one eligible worker refused the
+                # checkpoint, so its world default goes there instead.
+                c.deferred[FLY_N].since -= c.deferral_limit_s() + 1
+                c.retry_deferred()
+                self.assertEqual([e["refused_by"] for e in seen if e["ev"] == "checkpoint_dropped"], [["w0"]])
+                self.assertEqual([m.get("source") for m in adopts(writers["w0"])], ["default"])
+                self.assertEqual(adopts(writers["w1"]), [])
+
+    def test_it_recovers_onto_an_eligible_worker(self) -> None:
+        c, writers, seen = self.world("--placement", "static")
+        w3 = add_worker(c, "w3", "qc05", "arm64", 2.2)
+        c.reap()
+        self.assertEqual([e["dst"] for e in seen if e["ev"] == "recover"], ["w3"])
+        self.assertEqual(adopts(w3)[-1]["wbt"], BANC_FLY)
+
+    def test_it_waits_when_no_worker_is_eligible(self) -> None:
+        c, writers, seen = self.world()
+        c.workers["w0"].drained = True
+        c.workers["w2"].seen -= c.deferral_limit_s() + 1  # dead long ago: not restarting
+        c.reap()
+        self.assertEqual(c.owner[FLY_N], co.UNHOSTED)
+        self.assertIn(FLY_N, c.checkpoints)
+        self.assertEqual([e["why"] for e in seen if e["ev"] == "recovery_deferred"], ["no eligible worker"])
+        w3 = add_worker(c, "w3", "qc05", "arm64", 2.2)
+        c.retry_deferred()
+        self.assertEqual(adopts(w3)[-1]["wbt"], BANC_FLY)
+
+
+class Round4NitTest(QuietTest):
+    def setUp(self) -> None:
+        super().setUp()
+        c = self.c = make("--handoff", "async", "--startup-grace-s", "0")
+        place(c, SPREAD)
+        self.w0 = add_worker(c, "w0", "qc03", "arm64", 2.2)
+        self.w1 = add_worker(c, "w1", "qc04", "arm64", 2.2)
+        c.owner[FLY_N] = "w0"
+        c.workers["w0"].last_ents = {FLY_N}
+        c.checkpoints[FLY_N] = (900.0, BANC_FLY)
+        self.seen = record_events(c)
+
+    def evs(self, name: str) -> list[dict]:
+        return [e for e in self.seen if e["ev"] == name]
+
+    def test_a_non_finite_swap_never_sends_a_refused_default(self) -> None:
+        c = make()  # swap handoffs
+        place(c, SPREAD)
+        w0 = add_worker(c, "w0", "qc03", "arm64", 1.8)
+        w1 = add_worker(c, "w1", "qc04", "arm64", 1.8)
+        seen = record_events(c)
+        c.owner[FLY_N] = "w0"
+        c.checkpoints.pop(FLY_N, None)
+        c.replicas["w1"] = {FLY_N}
+        c.remember_refusal(c.workers["w1"], FLY_N, "default")
+        c.start_migration(FLY_N, "w0", "w1", "test")
+        bad = dict(SWAP_STATE, t=[float("nan"), 5.0, 0.1])
+        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "state": bad, "t_ms": 1000.0})
+        self.assertEqual(adopts(w1), [])
+        self.assertNotIn(FLY_N, c.migrating)
+        self.assertEqual([e["dst"] for e in seen if e["ev"] == "default_restore"], ["w0"])
+        self.assertEqual([m.get("source") for m in adopts(w0)], ["default"])
+
+    def test_a_successful_prebuild_ends_the_refusal(self) -> None:
+        c = make("--handoff", "swap")
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 2.2)
+        c.checkpoints[FLY_N] = (900.0, BANC_FLY)
+
+        async def go() -> None:
+            link = LiveLink(c)
+            await link.send({"type": "hello", "worker": "w1", "host": "qc04", "own_applied": True,
+                             "proto": 2})
+            c.remember_refusal(c.workers["w1"], FLY_N, "checkpoint")
+            self.assertEqual(c.refusers(FLY_N), {"w1"})
+            await link.send({"type": "prebuilt", "name": FLY_N, "import_ms": 5.0, "busy_ms": 9.0})
+            self.assertEqual(c.refusers(FLY_N), set())
+            await link.close()
+
+        asyncio.run(go())
+
+    def test_a_skipped_handoff_is_logged_again_after_a_node_type_flip(self) -> None:
+        c = self.c
+        c.remember_refusal(c.workers["w1"], FLY_N, "checkpoint")
+        now = time.monotonic()
+        c.unit_targets[FLY_N] = ("w1", now, "balance")
+        c.start_next_handoff(now)
+        self.assertEqual(len(self.evs("handoff_skipped")), 1)
+        c.checkpoints[FLY_N] = (950.0, 'DrosophilaMelanogaster { name "AARNN_SLOT_09" }')
+        self.assertEqual(c.refusers(FLY_N), set())  # another node type: the planner looks
+        c.checkpoints[FLY_N] = (990.0, BANC_FLY)  # and back
+        c.unit_targets[FLY_N] = ("w1", now, "balance")
+        c.start_next_handoff(now + 2.0)
+        self.assertEqual(len(self.evs("handoff_skipped")), 2)
+        self.assertEqual(c.migrating, {})
+
+    def test_nothing_to_import_is_not_a_refusal(self) -> None:
+        c = self.c
+        c.owner[FLY_N] = co.UNHOSTED
+        c.workers["w0"].last_ents = set()
+        c.adopt_from_checkpoint(FLY_N, "w0", "recover")
+        c.on_adopted(c.workers["w0"], {"type": "adopted", "name": FLY_N, "mode": "import",
+                                       "source": "checkpoint", "error": "nothing to import",
+                                       "tag": "recover"})
+        self.assertEqual(c.refused, {})
+        self.assertEqual([e["dst"] for e in self.evs("import_retry")], ["w1"])  # the ladder moves on
+        c.on_adopted(c.workers["w1"], {"type": "adopted", "name": FLY_N, "mode": "import",
+                                       "source": "checkpoint", "error": "nothing to import",
+                                       "tag": "import_retry"})
+        self.assertEqual(c.refused, {})
+        self.assertEqual(len(self.evs("checkpoint_dropped")), 1)
+
+    def test_a_deferral_ends_after_its_limit(self) -> None:
+        c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        w0 = add_worker(c, "w0", "qc03", "arm64", 2.2)
+        add_worker(c, "w1", "qc04", "arm64", 2.2)
+        c.workers["w1"].reported = False  # connected, but it never reports
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.adopt_from_checkpoint(FLY_N, "w0", "restore")
+        seen = record_events(c)
+        c.on_adopted(c.workers["w0"], import_refused(FLY_N))
+        self.assertIn(FLY_N, c.deferred)
+        c.retry_deferred()
+        self.assertIn(FLY_N, c.deferred)
+        c.deferred[FLY_N].since -= c.deferral_limit_s() + 1
+        c.retry_deferred()
+        self.assertNotIn(FLY_N, c.deferred)
+        self.assertEqual([e["refused_by"] for e in seen if e["ev"] == "checkpoint_dropped"], [["w0"]])
+        self.assertEqual([m.get("source") for m in adopts(w0)][-1], "default")
+
+
+# Round-5 review of PR #25 (12966b8..87d8b35): the reviewer's probes
+# (r5/tests/test_r5_probes.py) as tests. Each fails on 87d8b35.
+
+class Round5RecoveryTest(QuietTest):
+    def test_the_source_stays_the_last_resort_for_the_whole_recovery(self) -> None:
+        # R1: w0 (a coarse physics step since round 6, which kept host policy
+        # for the last resort) holds the fly; w1 and w2 lack its PROTO.
+        c = make("--handoff", "async", "--startup-grace-s", "0")
+        place(c, SPREAD)
+        w0 = add_worker(c, "w0", "qc03", "arm64", 2.2)
+        add_worker(c, "w1", "qc04", "arm64", 2.2)
+        add_worker(c, "w2", "qc05", "arm64", 2.2)
+        c.owner[FLY_N] = "w0"
+        c.workers["w0"].last_ents = {FLY_N}
+        c.workers["w0"].basic_ms = 16  # the fly needs 8 ms
+        seen = record_events(c)
+        c.start_migration(FLY_N, "w0", "w1", "balance")
+        live = 'DrosophilaBancRobot { translation -4 6 0.1 name "AARNN_SLOT_09" }'
+        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "wbt": live, "t_ms": 1000.0})
+        # w0's last report predates its export: it still lists the fly.
+        c.on_adopted(c.workers["w1"], import_refused(FLY_N, tag=c.migrating[FLY_N]["T"]))
+        c.workers["w0"].last_ents = set()  # its next report: the body has left
+        c.on_adopted(c.workers["w2"], import_refused(FLY_N, tag="import_retry"))
+        self.assertEqual([(e["dst"], e.get("last_resort")) for e in seen if e["ev"] == "import_retry"],
+                         [("w2", None), ("w0", "the handoff's source")])
+        self.assertFalse([e for e in seen if e["ev"] in ("checkpoint_dropped", "default_restore")])
+        self.assertEqual(adopts(w0)[-1]["wbt"], live)
+        c.on_adopted(c.workers["w0"], {"type": "adopted", "name": FLY_N, "t_ms": 1100.0,
+                                       "pos": SPREAD[FLY_N], "tag": "import_retry"})
+        self.assertEqual(c.owner[FLY_N], "w0")
+        self.assertNotIn(FLY_N, c.recovery_src)
+
+    def test_the_default_ladder_ends_when_the_body_is_found(self) -> None:
+        # R2: reconcile (no adopted reply) makes w1 the owner.
+        c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        w0 = add_worker(c, "w0", "qc03", "arm64", 2.2)
+        add_worker(c, "w1", "qc04", "arm64", 2.2)
+        c.workers["w1"].reported = False
+        c.checkpoints.pop(FLY_N, None)
+        c.default_restore(FLY_N, c.workers["w0"], why="test")
+        c.on_adopted(c.workers["w0"], import_refused(FLY_N, source="default", tag="default_restore"))
+        self.assertIn(FLY_N, c.deferred)
+        c.workers["w1"].reported = True
+        c.reconcile(c.workers["w1"], {FLY_N})
+        self.assertEqual(c.owner[FLY_N], "w1")
+        self.assertEqual(c.ladder, {})
+        c.retry_deferred()
+        self.assertNotIn(FLY_N, c.deferred)
+        c.checkpoints[FLY_N] = (9000.0, BANC_FLY)
+        for r in c.refused.values():
+            r.at -= c.args.refusal_memory_s + 1
+        self.assertEqual(c.refusers(FLY_N, "default"), set())
+        c.checkpoints.pop(FLY_N)
+        c.owner[FLY_N] = "w0"
+        seen = record_events(c)
+        c.restore_on(FLY_N, c.workers["w0"], "drop_restore")
+        self.assertEqual([e.get("dst") for e in seen if e["ev"] == "default_restore"], ["w0"])
+        self.assertEqual(adopts(w0)[-1].get("source"), "default")
+
+    def test_status_shows_ladder_exclusions_coherently(self) -> None:
+        c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 2.2)
+        add_worker(c, "w1", "qc04", "arm64", 2.2)
+        c.workers["w1"].reported = False  # starting: the recovery waits
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.adopt_from_checkpoint(FLY_N, "w0", "restore")
+        c.on_adopted(c.workers["w0"], import_refused(FLY_N))
+        row = {"worker": "w0", "name": FLY_N, "source": "checkpoint"}
+        rows = c.status_doc()["refusals"]
+        self.assertLess(rows[0].pop("age_s"), 5.0)
+        self.assertEqual(rows, [dict(row, node_type="DrosophilaBancRobot", remembered=True, ladder=True)])
+        c.refused[("w0", FLY_N, "checkpoint")].at -= c.args.refusal_memory_s + 1
+        # The memory has run out; the ladder still holds w0, once.
+        self.assertEqual(c.status_doc()["refusals"],
+                         [dict(row, node_type=None, age_s=None, remembered=False, ladder=True)])
+        deferred = c.status_doc()["deferred"][FLY_N]
+        self.assertEqual((deferred["source"], deferred["why"], deferred["reason"], deferred["waiting"]),
+                         ("checkpoint", "import failed", "workers still starting", ["w1"]))
+        self.assertIn("since", deferred)
+
+    def test_a_protocol_1_fleet_recovers_a_dead_workers_bodies(self) -> None:
+        # R3: the coordinator deployed first; every worker still protocol 1.
+        c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        w0 = add_worker(c, "w0", "qc03", "arm64", 2.2, proto=1)
+        add_worker(c, "w1", "qc04", "arm64", 2.2, proto=1)
+        for n in c.owner:
+            c.owner[n] = "w1"
+            c.checkpoints[n] = (1000.0, f'Robot {{ name "{n}" }}')
+        c.workers["w1"].alive = False
+        c.workers["w1"].fenced = True
+        seen = record_events(c)
+        c.reap()
+        recovered = [e for e in seen if e["ev"] == "recover"]
+        self.assertEqual(sorted(e["name"] for e in recovered), sorted(c.owner))
+        self.assertEqual({(e["dst"], e.get("protocol")) for e in recovered}, {("w0", 1)})
+        self.assertEqual(len(adopts(w0)), len(c.owner))
+        self.assertEqual(c.deferred, {})
+        # One import fails silently (protocol 1): it times out, and the body
+        # is lost again. No second try on w0 within the refusal memory.
+        c.pending_adopt.pop(FLY_N)
+        c.owner[FLY_N] = co.UNHOSTED
+        for k in range(5):
+            c.adopt_unhosted(time.monotonic() + k)
+            c.retry_deferred()
+        self.assertEqual(len(adopts(w0)), len(c.owner))
+        self.assertEqual(c.deferred[FLY_N].reason, "no eligible worker")
+        self.assertEqual(c.status_doc()["deferred"][FLY_N]["reason"], "no eligible worker")
+        c.p1_tried[("w0", FLY_N)] -= c.args.refusal_memory_s + 1
+        c.retry_deferred()
+        self.assertEqual(adopts(w0)[-1]["name"], FLY_N)
+        self.assertEqual([e["outcome"] for e in seen if e["ev"] == "deferral_end"], ["import_sent"])
+
+    def test_a_checkpoint_waits_for_the_only_capable_worker_to_restart(self) -> None:
+        # R4: only w2 has the PROTO; w0 and w1 refused it earlier.
+        c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 2.2)
+        add_worker(c, "w1", "qc04", "arm64", 2.2)
+        add_worker(c, "w2", "qc05", "arm64", 2.2)
+        for n in c.owner:
+            c.owner[n] = "w0"
+        c.owner[FLY_N] = "w2"
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.remember_refusal(c.workers["w0"], FLY_N, "checkpoint")
+        c.remember_refusal(c.workers["w1"], FLY_N, "checkpoint")
+        c.workers["w2"].alive = False
+        c.workers["w2"].fenced = True
+        seen = record_events(c)
+        c.reap()
+        self.assertIn(FLY_N, c.checkpoints)
+        self.assertEqual([e["waiting"] for e in seen if e["ev"] == "recovery_deferred"], [["w2"]])
+        w2 = add_worker(c, "w2", "qc05", "arm64", 2.2)  # its Webots restarted and reported
+        c.retry_deferred()
+        self.assertEqual(adopts(w2)[-1]["wbt"], BANC_FLY)
+        self.assertFalse([e for e in seen if e["ev"] == "checkpoint_dropped"])
+
+
+class Round5NitTest(QuietTest):
+    def test_a_starting_worker_holds_a_deferral_for_its_hosts_dead_limit(self) -> None:
+        cfg = json.loads(json.dumps(CFG))
+        cfg["hosts"]["qc05"] = {"dead_s": 300}  # a shared host, slow to report
+        c = make("--startup-grace-s", "0", cfg=cfg)
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 2.2)
+        add_worker(c, "w1", "qc05", "arm64", 2.2)
+        c.workers["w1"].reported = False
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.adopt_from_checkpoint(FLY_N, "w0", "restore")
+        c.on_adopted(c.workers["w0"], import_refused(FLY_N))
+        self.assertEqual(c.deferral_limit_s(c.workers["w1"]), 300.0)
+        c.deferred[FLY_N].since -= 100.0  # past --busy-dead-s (30 s), within the host's 300 s
+        c.retry_deferred()
+        self.assertIn(FLY_N, c.deferred)
+        c.deferred[FLY_N].since -= 201.0
+        c.retry_deferred()
+        self.assertNotIn(FLY_N, c.deferred)
+        self.assertNotIn(FLY_N, c.checkpoints)
+
+    def test_a_refusal_while_stopping_logs_source_and_waiting(self) -> None:
+        c = make("--startup-grace-s", "0")
+        place(c, SPREAD)
+        add_worker(c, "w0", "qc03", "arm64", 2.2)
+        c.checkpoints[FLY_N] = (5000.0, BANC_FLY)
+        c.adopt_from_checkpoint(FLY_N, "w0", "restore")
+        seen = record_events(c)
+        c.stopping = True
+        c.on_adopted(c.workers["w0"], import_refused(FLY_N))
+        ev = [e for e in seen if e["ev"] == "recovery_deferred"][-1]
+        self.assertEqual((ev["why"], ev["source"], ev["waiting"]), ("stopping", "checkpoint", []))
+
+    def test_a_non_finite_swap_state_never_goes_to_a_protocol_1_worker(self) -> None:
+        c = make()  # swap handoffs
+        place(c, SPREAD)
+        w0 = add_worker(c, "w0", "qc03", "arm64", 1.8)
+        w1 = add_worker(c, "w1", "qc04", "arm64", 1.8, proto=1)
+        c.owner[FLY_N] = "w0"
+        c.checkpoints.pop(FLY_N, None)
+        c.replicas["w1"] = {FLY_N}
+        c.start_migration(FLY_N, "w0", "w1", "test")
+        bad = dict(SWAP_STATE, t=[float("nan"), 5.0, 0.1])
+        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "state": bad, "t_ms": 1000.0})
+        self.assertFalse([m for m in w1.sent if m["type"] in ("swap_in", "adopt")])
+        self.assertNotIn(FLY_N, c.migrating)
+        self.assertEqual([m.get("source") for m in adopts(w0)], ["default"])
+
+
+class Round6Test(QuietTest):
+    """Round-6 review (B1, r6/tests/test_r6_probes.py StaleRecoverySrc): a
+    recovery left open by a lost adopted reply kept its handoff source, and
+    a later recovery sent the body to that source on a disabled host."""
+
+    def world(self, src_host: str = "qc03") -> tuple[co.Coordinator, FakeWriter, list[dict]]:
+        c = make("--handoff", "async", "--startup-grace-s", "0")
+        place(c, SPREAD)
+        w0 = add_worker(c, "w0", src_host, "arm64", 2.2)  # the handoff's source
+        add_worker(c, "w1", "qc04", "arm64", 2.2)  # the destination, refuses
+        add_worker(c, "w2", "qc05", "arm64", 2.2)
+        c.owner[FLY_N] = "w0"
+        c.workers["w0"].last_ents = {FLY_N}
+        seen = record_events(c)
+        c.start_migration(FLY_N, "w0", "w1", "orphan")
+        c.on_exported(c.workers["w0"], {"type": "exported", "name": FLY_N, "wbt": BANC_FLY, "t_ms": 1000.0})
+        c.workers["w0"].last_ents = set()
+        c.on_adopted(c.workers["w1"], import_refused(FLY_N, tag=c.migrating[FLY_N]["T"]))
+        self.assertEqual(c.pending_adopt[FLY_N][0], "w2")
+        self.assertEqual(c.recovery_src, {FLY_N: "w0"})
+        return c, w0, seen
+
+    def test_a_lost_adopted_reply_still_ends_the_recovery(self) -> None:
+        for path in ("report", "timeout"):
+            with self.subTest(path=path):
+                c, w0, seen = self.world(src_host="sm01")  # Gail's host: disabled
+                c.pending_adopt[FLY_N] = ("w2", time.monotonic() - c.args.adopt_timeout_s - 1)
+                if path == "timeout":
+                    c.workers["w2"].last_ents = {FLY_N}  # it reported the body before the timeout
+                    c.expire_adopts(time.monotonic())
+                else:
+                    c.expire_adopts(time.monotonic())
+                    c.workers["w2"].last_ents = {FLY_N}
+                    c.reconcile(c.workers["w2"], {FLY_N})  # its owner reports holding it
+                self.assertEqual(c.owner[FLY_N], "w2")
+                self.assertEqual((c.recovery_src, c.ladder), ({}, {}))
+                # Much later w1 and w2 die: the old source never gets the body.
+                c.checkpoints[FLY_N] = (60000.0, BANC_FLY)
+                for wid in ("w1", "w2"):
+                    c.workers[wid].alive = False
+                    c.workers[wid].fenced = True
+                    c.workers[wid].seen -= c.deferral_limit_s() + 1
+                c.reap()
+                self.assertEqual(adopts(w0), [])
+
+    def test_the_last_resort_never_breaks_host_policy(self) -> None:
+        # The planner moves the fly off Gail's host; w1 and then w2 refuse it.
+        c, w0, seen = self.world(src_host="sm01")
+        c.on_adopted(c.workers["w2"], import_refused(FLY_N, tag="import_retry"))
+        self.assertEqual(adopts(w0), [])
+        self.assertFalse([e for e in seen if e.get("last_resort")])
+        self.assertEqual([e["refused_by"] for e in seen if e["ev"] == "checkpoint_dropped"], [["w1", "w2"]])
 
 
 if __name__ == "__main__":

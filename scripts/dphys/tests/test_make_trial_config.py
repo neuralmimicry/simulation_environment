@@ -84,5 +84,67 @@ class MakeTrialConfigTest(unittest.TestCase):
                           "--extra", self.write("clash.json", {"initial_owner": {}}))
 
 
+    def test_config_names_the_world(self) -> None:
+        # The worker world as a deployment lays it out: worlds/ beside protos/
+        # (its local PROTOs are declared as "../protos/<name>.proto").
+        def layout(where: str, protos: bool = True) -> Path:
+            top = self.dir / where
+            (top / "worlds").mkdir(parents=True)
+            if protos:
+                (top / "protos").symlink_to(ROOT / "webots_world/protos")
+            return top / "worlds/dphys_soak.wbt"
+
+        world = layout("a")
+        world.write_bytes(Path(self.soak_world()).read_bytes())
+        cfg = self.run_main("--world", str(world), "--layout", "3", "--exclude", "AARNN_NETWORK_SHARED_SNN")
+        ident = cfg["world"]
+        self.assertEqual(ident["file"], "dphys_soak.wbt")
+        self.assertRegex(ident["id"], r"^[0-9a-f]{64}$")
+        # The worker world marks the robot PROTOs importable (adoption by import).
+        for proto in ("NaoPlus", "DrosophilaMelanogaster", "DrosophilaMelanogasterMale"):
+            self.assertIn(proto, ident["importable"])
+            self.assertIn(proto, ident["protos"])
+        self.assertNotIn("DrosophilaBancRobot", ident["protos"])
+        # Stable, and the same wherever the project lies.
+        self.assertEqual(mtc.world_identity(str(world)), ident)
+        moved = layout("b")
+        moved.write_bytes(world.read_bytes())
+        self.assertEqual(mtc.world_identity(str(moved))["id"], ident["id"])
+        # Without its PROTO files, or derived from another base, it is another world.
+        bare = layout("c", protos=False)
+        bare.write_bytes(world.read_bytes())
+        self.assertNotEqual(mtc.world_identity(str(bare))["id"], ident["id"])
+        self.assertNotEqual(mtc.world_identity(str(BASE_WORLD))["id"], ident["id"])
+
+    def test_identity_follows_the_world_and_its_protos(self) -> None:
+        protos = self.dir / "protos"
+        protos.mkdir()
+        (protos / "Leaf.proto").write_text("PROTO Leaf [] { Solid { } }\n")
+        (protos / "Bug.proto").write_text('EXTERNPROTO "Leaf.proto"\nPROTO Bug [] { Robot { } }\n')
+        world = self.dir / "w.wbt"
+        text = ('#VRML_SIM R2025a utf8\n'
+                'EXTERNPROTO "https://example.org/protos/RectangleArena.proto"\n'
+                'IMPORTABLE EXTERNPROTO "protos/Bug.proto"\n'
+                'Bug { }\n')
+        world.write_text(text)
+        a = mtc.world_identity(str(world))
+        self.assertEqual(a["protos"], ["Bug", "RectangleArena"])
+        self.assertEqual(a["importable"], ["Bug"])
+        self.assertEqual(mtc.world_identity(str(world)), a)
+        # A PROTO declared by a local PROTO, edited: another world.
+        (protos / "Leaf.proto").write_text("PROTO Leaf [] { Solid { name \"leaf\" } }\n")
+        b = mtc.world_identity(str(world))
+        self.assertNotEqual(b["id"], a["id"])
+        # No longer importable: another world.
+        world.write_text(text.replace("IMPORTABLE EXTERNPROTO", "EXTERNPROTO"))
+        c = mtc.world_identity(str(world))
+        self.assertNotEqual(c["id"], b["id"])
+        self.assertEqual(c["importable"], [])
+        # A declared PROTO file gone: another world, not a crash.
+        world.write_text(text)
+        (protos / "Bug.proto").unlink()
+        self.assertNotIn(mtc.world_identity(str(world))["id"], (a["id"], b["id"], c["id"]))
+
+
 if __name__ == "__main__":
     unittest.main()

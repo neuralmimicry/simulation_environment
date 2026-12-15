@@ -23,7 +23,17 @@ assigns to it. The agent:
 - registers its architecture, CPUs, memory and calibrated step rate
   (NM_DPHYS_STEP_RATE, from calibration/calibrate_worker.sh), and reports
   the wall time its steps take, for the coordinator's load balancer;
-- applies test drives and reports robot-to-robot contacts for the trials.
+- applies test drives and reports robot-to-robot contacts for the trials;
+- names its Webots mode in its hello. In fast mode it runs as fast as it
+  can up to the coordinator's wall cap (sent with each gate), so it catches
+  up after a stall and never runs ahead of real time; with no coordinator
+  cap it paces itself to real time (dphys_runtime.RealTimeGuard);
+- never owns a node it cannot see: an import Webots refuses is reported
+  (``adopted`` with an error) instead of taking the root's last node, and a
+  body whose node handle goes invalid is dropped and reported (``lost``),
+  not polled; ghosts are never given a non-finite position, and such
+  errors are logged at most once per NM_DPHYS_LOG_EVERY_S (default 10 s)
+  per body, with counts in the state reports (``faults``).
 
 Protocol: JSON lines over TCP (NM_DPHYS_COORD=host:port).
 """
@@ -69,6 +79,9 @@ try:
     STEP_RATE = float(os.environ.get("NM_DPHYS_STEP_RATE", "") or 0.0) or None
 except ValueError:
     STEP_RATE = None
+# Webots' simulation mode: in fast mode the agent paces the world (above).
+MODE = dphys_runtime.mode_name(sup.simulationGetMode())
+FAST = MODE == "fast"
 GHOST_STYLE = {
     "nao": (0.16, 0.34, "0.9 0.5 0.1"),
     "fly": (0.02, 0.02, "0.2 0.2 0.2"),
@@ -90,6 +103,20 @@ def trace(msg):
 
 def log(msg):
     print(f"[nm_dphys {worker}] {msg}", flush=True)
+
+
+# Errors that can repeat every step (a lost node, a NaN pose) are logged at
+# most once per key and interval, with the count held back; the 15 December
+# soak's workers logged about 150 lines/s of Webots errors from polling a
+# node that was gone, and the log handling cost much of the main thread.
+_quiet = dphys_runtime.RateLimit(float(os.environ.get("NM_DPHYS_LOG_EVERY_S", "10") or 10))
+faults = collections.Counter()  # reported to the coordinator with each state
+
+
+def log_limited(key, msg):
+    held = _quiet.allow(key, time.monotonic())
+    if held is not None:
+        log(msg + (f" ({held} more since the last such line)" if held else ""))
 
 
 def entity_name(node):
@@ -118,6 +145,18 @@ def scan_entities():
         if name:
             found[name] = node
     return found
+
+
+def import_root(wbt):
+    """Append a node to the root's children: the new node, or None if
+    Webots refused the import (a PROTO the world does not declare
+    IMPORTABLE, a syntax error). Webots then adds nothing, and
+    getMFNode(-1) would answer the root's previous last node (scenery, a
+    ghost, this agent's own robot): in the 15 December soak every restore
+    of a renamed fly PROTO failed that way, and the worker took the wrong
+    node for the fly, then polled it after it was gone. The new node is told
+    by its id (dphys_runtime.import_last)."""
+    return dphys_runtime.import_last(root_children, wbt)
 
 
 # Lease (fencing). The coordinator declares a worker dead after dead_s of
@@ -216,6 +255,7 @@ class Link:
             self.sock = s
             self.generation += 1
             self.last_rx = time.monotonic()
+            clock_gate.new_link()  # no wall cap, no protocol known until this coordinator says
             # The coordinator fences a dead worker by these: Webots is this
             # agent's parent, and the launcher gives each worker its own
             # process group.
@@ -224,7 +264,7 @@ class Link:
                        "pgid": os.getpgid(0), "slurm_job": os.environ.get("SLURM_JOB_ID"),
                        "arch": ARCH, "cores": CPUS, "mem_mb": MEM_MB, "step_rate": STEP_RATE,
                        "webots": WEBOTS_VERSION, "ghost_removal": GHOST_REMOVAL,
-                       "world_host": world_host,
+                       "world_host": world_host, "mode": MODE, "proto": dphys_runtime.PROTOCOL,
                        # A worker that has applied an ownership before is
                        # resuming (its coordinator restarted): it keeps its
                        # bodies rather than restoring them from checkpoints.
@@ -308,10 +348,27 @@ class Link:
 link = Link(coord_addr)
 threading.Thread(target=lease_watchdog, name="lease", daemon=True).start()
 owned = scan_entities()
+# Each owned node's id when it was taken: a handle whose id no longer
+# matches (or is -1) names a node that is gone, and is dropped, not polled.
+owned_ids = {name: node.getId() for name, node in owned.items()}
+# The world file's own copy of every body, exported before the first step
+# and before start-up placement removes any: the coordinator places a body
+# again from it (adopt with source "default") when its checkpoint cannot be
+# imported.
+world_defaults = {}
+for _name, _node in owned.items():
+    try:
+        world_defaults[_name] = _node.exportString()
+    except Exception as _e:  # a body without a default is unhosted if its checkpoint fails
+        log(f"no world default for {_name}: {_e}")
 ghosts = {}
 parked = set()
 drives = {}
-gate_ms = float("inf")
+# The coordinator's clock gate, its wall cap (fast mode: a step may start
+# only while sim time < cap_ms, in this worker's clock; inf when the
+# coordinator does not pace the world) and the protocol it announced.
+clock_gate = dphys_runtime.Gate()
+rt_guard = dphys_runtime.RealTimeGuard(float(os.environ.get("NM_DPHYS_MAX_DEBT_MS", "500") or 500))
 watch_contacts = set()
 pending_own = None
 # Scene-tree changes (imports, removals) are applied one per simulation step.
@@ -342,6 +399,23 @@ def garage_slot(name, height=1.0):
     """
     k = garage_slots.setdefault(name, len(garage_slots))
     return [-150.0 + 4.0 * (k % 50), -150.0 - 4.0 * (k // 50), GARAGE_Z + min(max(height, 0.0), 1.0) + 0.002]
+
+
+def own_node(name, node):
+    owned[name] = node
+    owned_ids[name] = node.getId()
+
+
+def drop_lost(name, why):
+    """A body whose node this worker can no longer see: drop it, tell the
+    coordinator (which re-creates it), never poll the handle again."""
+    owned.pop(name, None)
+    owned_ids.pop(name, None)
+    layouts.pop(name, None)
+    drives.pop(name, None)
+    faults["lost_node"] += 1
+    log_limited(f"lost:{name}", f"{name}: {why}; dropped and reported to the coordinator")
+    link.send({"type": "lost", "name": name, "why": why})
 
 
 def busy(on, why="", ms=None):
@@ -435,12 +509,34 @@ def start_controller(node, ctrl):
         cf.setSFString(ctrl)
 
 
+# A parked replica still runs physics: a props-only worker spent 43 % of its
+# CPU on an awake NAO replica (15 December profile). Where the engine has the
+# Webots fork's supervisor call to pause a body's physics, a replica is
+# paused while parked and resumed when it is taken over, before its
+# velocities are set (resuming zeroes them). Elsewhere nothing changes.
+# NM_DPHYS_PAUSE_REPLICAS=0 turns it off.
+REPLICA_PAUSE = (os.environ.get("NM_DPHYS_PAUSE_REPLICAS", "1") != "0"
+                 and hasattr(webots_controller.Node, "pausePhysics")
+                 and hasattr(webots_controller.Node, "resumePhysics"))
+
+
+def replica_physics(name, node, on):
+    """Resume (on) or pause a replica's physics, if the engine can."""
+    if not REPLICA_PAUSE:
+        return
+    try:
+        node.resumePhysics() if on else node.pausePhysics()
+    except Exception as e:
+        log_limited(f"replica_physics:{name}", f"{name}: {'resume' if on else 'pause'} physics failed: {e}")
+
+
 def park(name, node):
     """Move a body to its garage slot, out of reach of the world."""
     tf = node.getField("translation")
     slot = garage_slot(name, tf.getSFVec3f()[2])
     tf.setSFVec3f(slot)
     node.resetPhysics()
+    replica_physics(name, node, False)
 
 
 # Robots whose real controller starts only on the owning worker (the world
@@ -476,20 +572,33 @@ def apply_ownership(names):
     log(f"owns {sorted(owned)}")
 
 
+def refuse_ghost(name, pos):
+    """A ghost pose that is not finite is never written: Webots logs every
+    NaN set (about 15 lines/s per worker in the 15 December soak)."""
+    faults["ghost_nonfinite"] += 1
+    log_limited(f"ghost:{name}", f"ghost {name}: non-finite position {pos} not written")
+
+
 def set_ghost(name, kind, pos):
+    p = dphys_runtime.finite_vec(pos)
+    if p is None:
+        refuse_ghost(name, pos)
+        return
     node = ghosts.get(name)
     if node is None:
         r, h, colour = GHOST_STYLE.get(kind, GHOST_STYLE["prop"])
         geom = f"Capsule {{ radius {r} height {h} }}"
-        root_children.importMFNodeFromString(
-            -1,
-            f'DEF NMG_{name} Solid {{ name "NM_GHOST_{name}" translation {pos[0]} {pos[1]} {pos[2]} '
+        node = import_root(
+            f'DEF NMG_{name} Solid {{ name "NM_GHOST_{name}" translation {p[0]} {p[1]} {p[2]} '
             f"children [ Shape {{ appearance PBRAppearance {{ baseColor {colour} roughness 1 metalness 0 }} "
             f"geometry {geom} }} ] boundingObject {geom} }}",
         )
-        node = root_children.getMFNode(-1)
+        if node is None:
+            faults["ghost_import_failed"] += 1
+            log_limited(f"ghost_import:{name}", f"ghost {name}: import refused")
+            return
         ghosts[name] = node
-    move_ghost(name, node, pos)
+    move_ghost(name, node, p)
 
 
 PARK_Z = -100.0
@@ -502,9 +611,13 @@ wanted_ghosts = set()  # ghosts the coordinator's last ghost list asks for
 
 
 def move_ghost(name, node, pos):
+    p = dphys_runtime.finite_vec(pos)
+    if p is None:
+        refuse_ghost(name, pos)
+        return
     parked.discard(name)
     ghost_touched[name] = agent_steps
-    node.getField("translation").setSFVec3f([float(pos[0]), float(pos[1]), float(pos[2])])
+    node.getField("translation").setSFVec3f(p)
 
 
 def drop_ghost(name):
@@ -596,13 +709,25 @@ def _run_one_op(deferred):
             trace(f"import prebuild {name} {len(wbt)} bytes")
             busy(True, f"prebuild {name}")
             t0 = time.monotonic()
-            root_children.importMFNodeFromString(-1, wbt)
+            node = import_root(wbt)
             imp = (time.monotonic() - t0) * 1000.0
-            node = root_children.getMFNode(-1)
+            if node is None:
+                faults["import_failed"] += 1
+                trace(f"prebuild {name} refused")
+                log_limited(f"import:{name}", f"prebuild {name}: Webots refused the import")
+                busy(False, ms=imp)
+                if clock_gate.reports_errors():
+                    link.send({"type": "prebuilt", "name": name, "error": "import failed",
+                               "import_ms": imp})
+                # An older coordinator took any prebuilt for a replica, and
+                # would swap onto one that is not there: it gets no answer,
+                # and its prebuild slot expires.
+                return True
             replicas[name] = {"node": node, "layout": None, "controller": ctrl}
 
             def reply(name=name, node=node, t0=t0, imp=imp):
                 replicas[name]["layout"] = body_layout(node)
+                replica_physics(name, node, False)
                 ms = (time.monotonic() - t0) * 1000.0
                 busy(False, ms=ms)
                 link.send({"type": "prebuilt", "name": name, "import_ms": imp, "busy_ms": ms})
@@ -621,9 +746,10 @@ def _run_one_op(deferred):
             t_sim = sup.getTime() * 1000.0
             t0 = time.monotonic()
             layout = r["layout"] or body_layout(node)
+            replica_physics(name, node, True)  # before apply_state sets its velocities
             apply_state(node, msg["state"], layout=layout)
             calls = (time.monotonic() - t0) * 1000.0
-            owned[name] = node
+            own_node(name, node)
             layouts[name] = layout
             drop_ghost(name)
 
@@ -679,17 +805,40 @@ def _run_one_op(deferred):
                 stale["node"].remove()
                 ops.appendleft(op)  # import on the next step
                 return True
-            trace(f"import adopt {name} {len(msg['wbt'])} bytes")
+            # A checkpoint, or (source "default") the world file's own copy.
+            source = msg.get("source") or "checkpoint"
+            wbt = world_defaults.get(name) if source == "default" else msg.get("wbt")
+            if not wbt:
+                link.send({"type": "adopted", "name": name, "mode": "import", "source": source,
+                           "error": "no world default" if source == "default" else "nothing to import",
+                           "tag": msg.get("tag")})
+                continue
+            trace(f"import adopt {name} {len(wbt)} bytes from {source}")
             # The import, and the controller start on the next step, block this
             # worker's Webots; the coordinator leaves it out of the clock window
             # meanwhile, so the rest of the world keeps stepping.
             link.send({"type": "busy", "on": True, "why": f"import {name}"})
             t_sim = sup.getTime() * 1000.0
             t0 = time.monotonic()
-            root_children.importMFNodeFromString(-1, msg["wbt"])
+            node = import_root(wbt)
             imp = (time.monotonic() - t0) * 1000.0
-            node = root_children.getMFNode(-1)
-            owned[name] = node
+            if node is None:
+                # Nothing was created: say so, never take another node for it.
+                faults["import_failed"] += 1
+                trace(f"import adopt {name} refused")
+                log_limited(f"import:{name}", f"import of {name} ({source}) refused by Webots")
+                link.send({"type": "busy", "on": False, "ms": imp})
+                if clock_gate.reports_errors():
+                    link.send({"type": "adopted", "name": name, "mode": "import", "source": source,
+                               "error": "import failed", "tag": msg.get("tag")})
+                # An older coordinator answered the error by resending the
+                # same import for ever: it gets no answer, and its adopt
+                # times out.
+                return True
+            got = entity_name(node)
+            if got != name:
+                log_limited(f"rename:{name}", f"imported {name} is named {got!r} in this world")
+            own_node(name, node)
 
             def reply(name=name, node=node, msg=msg, t0=t0, imp=imp, t_sim=t_sim):
                 def finish():
@@ -862,7 +1011,9 @@ def write_ownership(msg):
         _own_epoch[1] = mine
     pos, yaw = msg.get("pos", {}), msg.get("yaw", {})
     for name, node in owned.items():
-        pos[name] = node.getPosition()
+        p = dphys_runtime.finite_vec(node.getPosition())
+        if p is not None:
+            pos[name] = p
     doc = {"worker": worker, "world_host": world_host, "epoch": _own_epoch[0],
            "t_ms": sup.getTime() * 1000.0, "owned": mine,
            "entities": {n: {"owner": o, "p": pos.get(n), "yaw": yaw.get(n)}
@@ -885,7 +1036,7 @@ def start_hold(msg, ack=True):
 
 
 def handle(msg):
-    global gate_ms, pending_own
+    global pending_own
     kind = msg.get("type")
     if kind == "own":
         pending_own = msg["names"]
@@ -893,6 +1044,7 @@ def handle(msg):
         for k in ("fence", "dead_s", "busy_dead_s", "margin_s"):
             if k in msg:
                 lease[k] = msg[k]
+        clock_gate.on_lease(msg)
         if hold.on_lease(link.generation):
             log("coordinator is back; lease hold over")
     elif kind == "hold":
@@ -900,7 +1052,9 @@ def handle(msg):
     elif kind == "fenced":
         fence_self("the coordinator has declared this worker dead")
     elif kind == "gate":
-        gate_ms = float(msg["t_ms"])
+        # A paced world's gate carries the wall cap (fast mode); none: the
+        # world is not paced, and a fast worker paces itself (pace_alone).
+        clock_gate.on_gate(msg)
     elif kind == "release" and msg.get("mode") == "swap":
         # Hand over by state: keep this copy as a parked replica.
         name = msg["name"]
@@ -1001,6 +1155,9 @@ def handle(msg):
         wanted_ghosts.update(n for n in msg["items"] if n not in owned)
         for name, (gkind, pos) in msg["items"].items():
             if name in owned or name in queued:
+                continue
+            if dphys_runtime.finite_vec(pos) is None:
+                refuse_ghost(name, pos)
                 continue
             node = ghosts.get(name)
             if node is None:
@@ -1197,17 +1354,62 @@ if selftest:
         log(f"selftest import requested {name}")
         if selftest_mode != "nostep":
             sup.step(agent_step)
-        owned[name] = root_children.getMFNode(-1)
+        own_node(name, root_children.getMFNode(-1))
         log(f"selftest imported {name} at {owned[name].getPosition()}")
         sup.step(agent_step * 10)
         log(f"selftest survived 10 steps after {name}")
+
+
+def coordinator_paces():
+    """The gates in force carry a coordinator's wall cap."""
+    return clock_gate.coordinator_paces(link.connected())
+
+
+def pace_alone(sim_ms):
+    """Fast mode with no coordinator capping the world (none yet, the link
+    lost without a lease, a gate released after a silence, a coordinator too
+    old to pace): never run ahead of real time on its own. During a lease
+    hold the last gate bounds the worker instead."""
+    def wait(s):
+        if not link.connected():
+            time.sleep(s)
+            return
+        for msg in link.poll(s):
+            handle(msg)
+
+    dphys_runtime.self_pace(rt_guard, sim_ms, agent_step, time.monotonic,
+                            lambda: coordinator_paces() or hold.active(time.monotonic()), wait)
+
+
+def entity_report(name, node):
+    """The pose report of one owned body; None if its node is gone (then
+    it is dropped and reported lost)."""
+    nid = node.getId()  # -1 (one Webots error line) once the node is gone
+    if nid < 0 or nid != owned_ids.get(name, nid):
+        drop_lost(name, f"its node handle is invalid (id {nid}, was {owned_ids.get(name)})")
+        return None
+    owned_ids.setdefault(name, nid)
+    p = dphys_runtime.finite_vec(node.getPosition())
+    if p is None:
+        # Broken physics, not a lost node: still reported as held, with no
+        # pose, so the coordinator keeps its last finite one.
+        faults["pose_nonfinite"] += 1
+        log_limited(f"pose:{name}", f"{name}: non-finite pose, not reported")
+        return {"p": None, "v": None}
+    v = dphys_runtime.finite_vec(node.getVelocity())
+    o = node.getOrientation()
+    yaw = math.atan2(o[3], o[0])
+    return {"p": p, "v": v, "yaw": yaw if math.isfinite(yaw) else None}
+
+
 last_wall = time.monotonic()
 last_sim = sup.getTime()
 pace = 0.0
 step_ms = dphys_runtime.Ewma(alpha=0.05)
 log(f"start basic={basic}ms agent={agent_step}ms coord={coord_addr or '-'} owned={sorted(owned)} "
     f"webots={WEBOTS_VERSION or '?'} ghost_removal={'remove' if GHOST_REMOVAL else 'park'} "
-    f"arch={ARCH} cpus={CPUS} mem_mb={MEM_MB} step_rate={STEP_RATE}")
+    f"arch={ARCH} cpus={CPUS} mem_mb={MEM_MB} step_rate={STEP_RATE} mode={MODE} "
+    f"replica_pause={REPLICA_PAUSE}")
 while True:
     link.ensure()
     for msg in link.poll(0):
@@ -1245,10 +1447,10 @@ while True:
             log(f"pace sim={sim:.3f}s pace={pace:.4f} owned={len(owned)}")
     if link.connected():
         ents = {}
-        for name, node in owned.items():
-            o = node.getOrientation()
-            ents[name] = {"p": node.getPosition(), "v": node.getVelocity()[:3],
-                          "yaw": math.atan2(o[3], o[0])}
+        for name, node in list(owned.items()):
+            e = entity_report(name, node)
+            if e is not None:
+                ents[name] = e
         state = {"type": "state", "worker": worker, "t_ms": sim * 1000.0, "pace": pace,
                  "wall": time.time(), "ents": ents, "replicas": sorted(replicas),
                  "own_applied": _own_applied,
@@ -1256,6 +1458,8 @@ while True:
                  # controllers), not waiting at the gate: the worker's load.
                  "step_ms": round(step_ms.value, 3) if step_ms.value is not None else None,
                  "agent_ms": agent_step}
+        if faults:
+            state["faults"] = dict(faults)
         if watch_contacts:
             cache = {}
             state["contacts"] = {n: robot_contacts(n, cache) for n in watch_contacts if n in owned}
@@ -1264,7 +1468,7 @@ while True:
     # worker past the gate. A silent coordinator releases the gate, except
     # during a lease hold: then the worker waits at its gate, reconnecting,
     # until the restarted coordinator answers (or the hold runs out).
-    while (link.connected() or hold.active(time.monotonic())) and sim * 1000.0 >= gate_ms:
+    while (link.connected() or hold.active(time.monotonic())) and clock_gate.blocks(sim * 1000.0):
         if not link.connected():
             link.ensure()
             if not link.connected():
@@ -1272,15 +1476,19 @@ while True:
             continue
         for msg in link.poll(0.05):
             handle(msg)
-        if (after_step or pending_own is not None
-                or any(op[0] in ("adopt", "swap_in", "prebuild") for op in ops)):
+        if ((after_step or pending_own is not None
+                or any(op[0] in ("adopt", "swap_in", "prebuild") for op in ops))
+                and clock_gate.scene_step_ok(sim * 1000.0)):
             # A scene change needs one step to take effect, and a busy worker
             # must take that step to finish: waiting at the gate here would
             # hold it busy until the other workers' gates move, and when they
             # are busy too the whole world stops. The overshoot is a single
-            # agent step per change.
+            # agent step per change. The wall cap is never overshot: it moves
+            # with the wall clock alone, so waiting for it stops nothing.
             break
         if not lease["fence"] and time.monotonic() - link.last_rx > 2.0:
             log("coordinator silent for 2 s; releasing the clock gate")
-            gate_ms = float("inf")
+            clock_gate.release()
             break
+    if FAST:
+        pace_alone(sim * 1000.0)

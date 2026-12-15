@@ -53,11 +53,32 @@ import math
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Mapping
 
-# Reference wall ms per physics step for each kind of body (sm01, stock
-# R2025a, 8 ms step, no cameras): one NAO 4.4 ms, one Drosophila 20 ms; the
-# worm, the fish and the ten props make up most of the rest of the fleet's
-# 55 ms. Override per kind or per body in the coordinator config.
-DEFAULT_COSTS_MS: dict[str, float] = {"nao": 4.4, "fly": 20.0, "worm": 4.0, "fish": 1.5, "prop": 0.05}
+# Reference wall ms per physics step for each kind of body (sm01, 8 ms
+# step, no cameras). Override per kind or per body in the coordinator config
+# (kind_costs_ms, entity_costs_ms).
+#
+# Units: CPU ms per 8 ms physics step on the reference core (sm01, step
+# rate 2.2). Profiles give CPU ms per 32 ms agent step on a host: subtract
+# the empty-worker floor (base_ms below), divide by the 4 physics steps and
+# by the host's cost ratio to sm01 (qc03, aarch64: 1.27 for a whole fly
+# worker, 1.23 for the LCP alone). From the 15 December profile (R2027a):
+# - fly: the bio flies the worlds place now (DrosophilaMelanogaster and
+#   DrosophilaMelanogasterMale, slots 06 and 09) take 31.2 ms per agent
+#   step on sm01 and 39.6 ms on qc03, about 6.5 ms per physics step once the
+#   floor is taken off. The legacy connectome flies (DrosophilaBancRobot,
+#   DrosophilaFafbRobot) cost 20 ms: a world that still places them sets
+#   kind_costs_ms {"fly": 20}. At 20 ms the bio flies drove every loaded
+#   worker's speed correction to its 2.0 ceiling, and the balancer then
+#   planned no moves.
+# - worm: 35.6 ms per agent step on qc03, about 5.8 ms (it was 4.0); part of
+#   it is the scene-graph cost the Webots fork is removing.
+# - NAO: 4.4 ms, measured on sm01; the qc03 profile (NAO and three props,
+#   27.2 ms per agent step) gives about 4.0, within the speed correction's
+#   reach, so it stays.
+# Step times measured in real-time mode cannot show these: each physics
+# step there costs whole 8 ms timer ticks (a fly 16 ms of wall time for
+# 9.9 ms of CPU). Fast mode (wall pacing) measures CPU.
+DEFAULT_COSTS_MS: dict[str, float] = {"nao": 4.4, "fly": 6.5, "worm": 5.8, "fish": 1.5, "prop": 0.05}
 # The coarsest physics step each kind may run at: flies, the worm and the
 # fish need 8 ms; a NAO-only worker may run at 16 ms (docs: "Time step").
 DEFAULT_MAX_STEP_MS: dict[str, int] = {"nao": 16, "fly": 8, "worm": 8, "fish": 8, "prop": 32}
@@ -109,6 +130,10 @@ class WorkerState:
     # Reference ms per step of bodies the worker steps without owning them:
     # replicas parked in its garage still run physics (14 December soak).
     extra_ms: float = 0.0
+    # Webots in real-time mode: a step never takes less than basic_ms of wall
+    # time, so a step that short says nothing about the worker's speed. In
+    # fast mode it is the step's own cost, and is measured like any other.
+    realtime: bool = True
 
 
 @dataclass(frozen=True)
@@ -123,6 +148,9 @@ class Unit:
     max_step_ms: int = REFERENCE_STEP_MS
     movable: bool = True
     pinned: str | None = None
+    # Workers that refused to import one of its bodies recently (a PROTO
+    # their engine or world lacks): never planned there.
+    avoid: tuple[str, ...] = ()
 
 
 @dataclass
@@ -134,7 +162,10 @@ class BalancerConfig:
     min_gain_ms: float = 0.5
     cooldown_s: float = 30.0
     max_moves: int = 1
-    base_ms: float = 0.1
+    # A worker's own cost per physics step with no body: the agent, the
+    # ecology supervisor, Webots. 6.4 ms CPU per agent step on qc03 (15
+    # December profile), 1.3 ms per physics step on the reference core.
+    base_ms: float = 1.3
     world_host_ms: float = 0.5
     affinity_ms: float = 0.25
     correction_alpha: float = 0.2
@@ -235,7 +266,9 @@ class Balancer:
 
     @staticmethod
     def step_ok(unit: Unit, w: WorkerState) -> bool:
-        return w.basic_ms <= unit.max_step_ms
+        """The worker can host the island: its physics step is fine enough,
+        and it has not refused one of the island's bodies."""
+        return w.basic_ms <= unit.max_step_ms and w.wid not in unit.avoid
 
     def observe(self, w: WorkerState, cost_ms: float, measured_ms_per_step: float) -> float:
         """Learn a worker's speed correction from a measured step time.
@@ -251,8 +284,8 @@ class Balancer:
         target = (self.overhead_ms(w) + cost_ms) / (rate * share * measured_ms_per_step)
         target = min(max(target, self.cfg.correction_min), self.cfg.correction_max)
         old = self.correction.get(w.wid, 1.0)
-        if measured_ms_per_step <= max(w.basic_ms, 1) * self.cfg.realtime_floor:
-            # Paced, not loaded: real time (or the world's pace) bounds the
+        if w.realtime and measured_ms_per_step <= max(w.basic_ms, 1) * self.cfg.realtime_floor:
+            # Paced by Webots' real-time mode, not loaded: real time bounds the
             # step from below, so it can show the worker faster, never slower.
             target = max(target, old)
         new = old + self.cfg.correction_alpha * (target - old)
