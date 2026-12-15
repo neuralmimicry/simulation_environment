@@ -1274,6 +1274,11 @@ void test_fly_body_selection() {
   FLY_CHECK(!bio_body_selected("legacy", true, "DrosophilaMelanogaster"));
   FLY_CHECK(!bio_body_selected("", false, "DrosophilaMelanogaster"));
   FLY_CHECK(bio_body_selected("bio", true, "DrosophilaTest"));
+  // either sex of the new body
+  FLY_CHECK(bio_body_selected("", true, "DrosophilaMelanogasterMale"));
+  FLY_CHECK(!bio_body_selected("", false, "DrosophilaMelanogasterMale"));
+  FLY_CHECK(flyt::fly_body_is_male("DrosophilaMelanogasterMale") &&
+            !flyt::fly_body_is_male("DrosophilaMelanogaster") && !flyt::fly_body_is_male(""));
   // legacy fly PROTOs keep FlyEffectors
   for (const char *legacy : {"Drosophila", "BancDrosophila", "FruitFly", ""})
     FLY_CHECK(!bio_body_selected("", false, legacy) && !bio_body_selected("", true, legacy));
@@ -1824,7 +1829,6 @@ void test_fly_senses_selectivity() {
   in.beating = true;
   in.wing_power = 1.0;
   in.wing_amplitude = {1.0, 1.0};
-  in.wing_extended = {true, true};
   const auto flying = [&] {
     flyt::FlySenseInput still = in;
     still.omega_body = {0.0, 0.0, 0.0};
@@ -1916,6 +1920,346 @@ void test_fly_substance_parsing() {
             flyt::grn_activation(K::ppk23_male_chc, s("nm_substances: chc_711hd=1")) == 0.0);
   FLY_CHECK(flyt::grn_activation(K::ppk25_female_chc, s("nm_substances: chc_711hd=1")) > 0.8 &&
             flyt::grn_activation(K::ppk25_female_chc, s("nm_substances: chc_7t=1")) == 0.0);
+}
+
+// Review fixes (M3): mirror symmetry, joint signs, per-sex bodies, ingestion, input checks
+// and adaptation start-up.
+namespace {
+
+// Spike counts of the channels whose labels start with `prefix`, keyed by the rest of the
+// label ("dros_s_jo_lant_c_0" -> "lant_c_0" for the prefix "dros_s_jo_").
+std::map<std::string, std::uint64_t> counts_by_label(const flyt::FlySenses &senses,
+                                                     const std::vector<std::uint64_t> &counts,
+                                                     const std::string &prefix) {
+  std::map<std::string, std::uint64_t> out;
+  for (std::size_t i = 0; i < counts.size(); ++i) {
+    const auto &l = senses.channels()[i].label;
+    if (l.rfind(prefix, 0) == 0)
+      out[l.substr(prefix.size())] = counts[i];
+  }
+  return out;
+}
+
+std::uint64_t count_diff(std::uint64_t a, std::uint64_t b) { return a > b ? a - b : b - a; }
+
+std::uint64_t sum_prefix(const flyt::FlySenses &senses, const std::vector<std::uint64_t> &counts,
+                         const std::string &prefix) {
+  std::uint64_t n = 0;
+  for (std::size_t i = 0; i < counts.size(); ++i)
+    if (senses.channels()[i].label.rfind(prefix, 0) == 0)
+      n += counts[i];
+  return n;
+}
+
+bool same_relative(double a, double b) { return std::fabs(a - b) <= 1e-12 * std::fabs(b); }
+
+}  // namespace
+
+void test_fly_jo_mirror() {
+  flyt::FlySenses senses;
+  senses.configure(flyt::all_sense_labels(false), false);
+  std::vector<double> q = neutral_q(), qdot(flyt::kDofCount, 0.0), tau(flyt::kDofCount, 0.0);
+  flyt::FlySenseInput rest;
+  rest.q = q.data();
+  rest.qdot = qdot.data();
+  rest.torque = tau.data();
+  const auto jo = [&](const flyt::FlySenseInput &in) {
+    sense_run(senses, in, 100);
+    return counts_by_label(senses, sense_run(senses, in, 250), "dros_s_jo_");
+  };
+  // mirror-symmetric stimuli drive the two organs alike, zone by zone and member by member:
+  // still air with the head upright, air from the front, the head pitched, the own wingbeat
+  std::vector<flyt::FlySenseInput> symmetric(4, rest);
+  symmetric[1].air_head = {-1.0, 0.0, 0.0};
+  symmetric[2].gravity_head = {0.5, 0.0, -0.8660254037844386};
+  symmetric[3].beating = true;
+  symmetric[3].wing_power = 1.0;
+  for (const auto &in : symmetric) {
+    const auto c = jo(in);
+    FLY_CHECK(c.size() == 20u);
+    std::uint64_t static_zones = 0;
+    for (const auto &[key, n] : c) {
+      if (key.rfind("lant_", 0) != 0)
+        continue;
+      const auto twin = c.find("rant_" + key.substr(5));
+      FLY_CHECK(twin != c.end());
+      FLY_CHECK(count_diff(n, twin->second) <= 1);  // label-seeded spike phases differ
+      if (key[5] == 'c' || key[5] == 'e')
+        static_zones += n;
+    }
+    FLY_CHECK(static_zones > 20);  // the stimulus does deflect the funiculi
+  }
+  // a head roll (gravity along the head's y axis) drives them oppositely: zone C of one
+  // antenna and zone E of the other, and the opposite roll the mirror image
+  flyt::FlySenseInput roll_a = rest, roll_b = rest;
+  roll_a.gravity_head = {0.0, 1.0, 0.0};
+  roll_b.gravity_head = {0.0, -1.0, 0.0};
+  const auto a = jo(roll_a), b = jo(roll_b);
+  for (const auto &[key, n] : a) {
+    const std::string twin = (key[0] == 'l' ? "rant_" : "lant_") + key.substr(5);
+    FLY_CHECK(count_diff(n, b.at(twin)) <= 1);
+  }
+  const auto d = [&](const char *key) {
+    return static_cast<long long>(a.at(key)) - static_cast<long long>(b.at(key));
+  };
+  FLY_CHECK(d("lant_c_0") * d("rant_c_0") < 0 && d("lant_e_0") * d("rant_e_0") < 0);
+  // the geometry behind it: the right antenna is the left's mirror image, and its push (a
+  // force direction) mirrors as a polar vector (x, -y, z)
+  const auto l = flyt::antenna_geometry(0), r = flyt::antenna_geometry(1);
+  FLY_CHECK(near(r.push[0], l.push[0], 1e-12) && near(r.push[1], -l.push[1], 1e-12) &&
+            near(r.push[2], l.push[2], 1e-12));
+}
+
+void test_fly_tita_sign() {
+  // TiTa: + = flexion, as at the FTi (the PROTO's tita and fti hinges share the axis 0 1 0 on
+  // segments along -z): flexing the tarsus drives the flexion-tuned chordotonal neuron only,
+  // extending it the extension-tuned one
+  flyt::FlySenses senses;
+  senses.configure(flyt::all_sense_labels(false), false);
+  const auto q0 = neutral_q();
+  std::vector<double> q = q0, qdot(flyt::kDofCount, 0.0), tau(flyt::kDofCount, 0.0);
+  flyt::FlySenseInput in;
+  in.q = q.data();
+  in.qdot = qdot.data();
+  in.torque = tau.data();
+  sense_run(senses, in, 400);
+  const auto base = sense_run(senses, in, 250);
+  for (const char *leg : {"lf", "rh"}) {
+    const std::size_t tita = dof(std::string(leg) + "_tita");
+    const std::string co = std::string("dros_s_co_") + leg + "_tita_";
+    for (const double dq : {0.6, -0.6}) {
+      q[tita] = q0[tita] + dq;
+      const auto test = sense_run(senses, in, 250);
+      const auto changed = sense_changed(senses, base, test);
+      FLY_CHECK(changed.count(co + (dq > 0 ? "flex" : "ext")) &&
+                !changed.count(co + (dq > 0 ? "ext" : "flex")));
+      FLY_CHECK(all_start_with(changed, {co.c_str()}));
+      q[tita] = q0[tita];
+      sense_run(senses, in, 400);
+    }
+  }
+}
+
+void test_fly_senses_per_sex() {
+  // the sense tables carry each sex's body (body_spec.json, body_spec_male.json)
+  const char *specs[2] = {"../../protos/meshes/drosophila_melanogaster/body_spec.json",
+                          "../../protos/meshes/drosophila_melanogaster/body_spec_male.json"};
+  for (int male = 0; male < 2; ++male) {
+    std::ifstream f(specs[male]);
+    const auto spec = nlohmann::json::parse(f);
+    const auto &body = flyt::sense_body(male == 1);
+    FLY_CHECK(spec["sex"].get<std::string>() == body.sex);
+    FLY_CHECK(same_relative(body.mass_real_g, spec["total_mass_real_g"].get<double>()));
+    FLY_CHECK(same_relative(body.length_ratio, spec["length_ratio_to_female"].get<double>()));
+    int n = 0;
+    for (const auto &d : spec["dofs"]) {
+      if (d["motor"].is_null())
+        continue;
+      const auto &j = body.dofs[dof(d["motor"].get<std::string>())];
+      FLY_CHECK(same_relative(j.stiffness_model, d["stiffness_model"].get<double>()));
+      FLY_CHECK(same_relative(j.damping_model, d["damping_model"].get<double>()));
+      FLY_CHECK(same_relative(j.max_torque_model, d["max_torque_model"].get<double>()));
+      ++n;
+    }
+    FLY_CHECK(n == flyt::kDofCount);
+  }
+  // weight in proportion to mass; the male's abdomen in proportion to his length
+  const auto &fb = flyt::sense_body(false), &mb = flyt::sense_body(true);
+  FLY_CHECK(near(flyt::body_weight_model_n(true) / flyt::body_weight_model_n(false),
+                 mb.mass_real_g / fb.mass_real_g, 1e-12));
+  FLY_CHECK(mb.mass_real_g < 0.75 * fb.mass_real_g);
+  FLY_CHECK(near(mb.abdomen_capsule_half_length / fb.abdomen_capsule_half_length,
+                 mb.length_ratio, 2e-3));
+  // the terminalia: the last 15 % of each sex's abdomen
+  for (const bool male : {false, true}) {
+    const auto &b = flyt::sense_body(male);
+    const auto at = [&](double s) {
+      double p[3];
+      for (int i = 0; i < 3; ++i)
+        p[i] = b.abdomen_capsule_centre[i] +
+               s * b.abdomen_capsule_half_length * b.abdomen_capsule_axis[i];
+      return flyt::terminalia_point(p, male);
+    };
+    FLY_CHECK(at(0.98) && at(0.72) && !at(0.68) && !at(0.0) && !at(-0.98));
+  }
+  // the male's joints: a CTr angle held by his own spring loads no campaniform sensillum;
+  // held by the female's (stiffer) spring, the extra moment is felt as body load
+  flyt::FlySenses senses;
+  senses.configure(flyt::all_sense_labels(true), true);
+  const auto q0 = neutral_q();
+  std::vector<double> q = q0, qdot(flyt::kDofCount, 0.0), tau(flyt::kDofCount, 0.0);
+  flyt::FlySenseInput in;
+  in.q = q.data();
+  in.qdot = qdot.data();
+  in.torque = tau.data();
+  sense_run(senses, in, 400);
+  const auto base = sense_run(senses, in, 250);
+  const std::size_t ctr = dof("lm_ctr_pitch");
+  const double qw = 0.5;
+  q[ctr] = q0[ctr] + qw;
+  tau[ctr] = mb.dofs[ctr].stiffness_model * qw;
+  sense_run(senses, in, 100);
+  auto changed = sense_changed(senses, base, sense_run(senses, in, 250));
+  for (const auto &label : changed)
+    FLY_CHECK(label.rfind("dros_s_cs_", 0) != 0);
+  tau[ctr] = fb.dofs[ctr].stiffness_model * qw;
+  sense_run(senses, in, 100);
+  changed = sense_changed(senses, base, sense_run(senses, in, 250));
+  FLY_CHECK(changed.count("dros_s_cs_lm_trd_0") && !changed.count("dros_s_cs_lm_trv_0"));
+  FLY_CHECK(all_start_with(changed, {"dros_s_cs_lm_", "dros_s_hp_lm_"}));
+}
+
+void test_fly_ingestion_lobe() {
+  // the pharynx tastes the fluid the labellum drinks: only from a lobe that is open on a wet
+  // surface, never from the other lobe's dry cuticle or a closed lobe
+  flyt::FlySenses senses;
+  senses.configure(flyt::all_sense_labels(true), true);
+  std::vector<double> q = neutral_q(), qdot(flyt::kDofCount, 0.0), tau(flyt::kDofCount, 0.0);
+  flyt::FlySenseInput in;
+  in.q = q.data();
+  in.qdot = qdot.data();
+  in.torque = tau.data();
+  const auto water = flyt::parse_substances("nm_substances: water=1");
+  const auto sugar = flyt::parse_substances("nm_substances: sucrose=0.1 water=1");
+  const auto cuticle = flyt::parse_substances("nm_substances: chc_711hd=1");
+  const std::size_t open_l = dof("labellum_l_open"), open_r = dof("labellum_r_open");
+  in.lobe_contact = {true, true};
+  in.pump = 1.0;
+  const auto window = [&] {
+    sense_run(senses, in, 400);
+    return sense_run(senses, in, 250);
+  };
+  // 1. left lobe on a female's cuticle, right lobe drinking: the pharynx tastes the right
+  in.lobe_substance = {&cuticle, &water};
+  q[open_l] = q[open_r] = 0.6;
+  const auto plain = window();
+  in.lobe_substance = {&cuticle, &sugar};
+  auto changed = sense_changed(senses, plain, window());
+  FLY_CHECK(changed.count("dros_s_grn_lphx_lso_sugar") &&
+            changed.count("dros_s_grn_rphx_lso_sugar"));
+  FLY_CHECK(all_start_with(changed, {"dros_s_grn_rlab_", "dros_s_grn_lphx_", "dros_s_grn_rphx_"}));
+  // 2. sugar water at the closed left lobe, the open right lobe drinking water: no
+  // pharyngeal sugar
+  q[open_l] = 0.0;
+  in.lobe_substance = {&water, &water};
+  const auto closed = window();
+  in.lobe_substance = {&sugar, &water};
+  changed = sense_changed(senses, closed, window());
+  FLY_CHECK(!changed.count("dros_s_grn_lphx_lso_sugar") &&
+            !changed.count("dros_s_grn_rphx_lso_sugar"));
+  FLY_CHECK(changed.count("dros_s_grn_llab_l_sugar"));
+  FLY_CHECK(all_start_with(changed, {"dros_s_grn_llab_"}));
+  // 3. both lobes drinking: the two fluids mix
+  q[open_l] = 0.6;
+  in.lobe_substance = {&water, &water};
+  const auto both = window();
+  in.lobe_substance = {&sugar, &water};
+  changed = sense_changed(senses, both, window());
+  FLY_CHECK(changed.count("dros_s_grn_lphx_lso_sugar"));
+}
+
+void test_fly_sense_input_checks() {
+  // descriptions: case and whitespace tolerant; unknown names and bad entries reported
+  std::vector<std::string> unknown;
+  const auto t = flyt::parse_substances("NM_Substances:\tSucrose = 0.1\nWATER=1, bogus=2 nacl=x",
+                                        &unknown);
+  FLY_CHECK(t.any && near(t.c[flyt::kSucrose], 0.1) && near(t.c[flyt::kWater], 1.0) &&
+            near(t.c[flyt::kNaCl], 0.0));
+  FLY_CHECK(unknown == (std::vector<std::string>{"nacl=x", "bogus"}));
+  unknown.clear();
+  const auto o = flyt::parse_odours("nm_substances: water=1; Nm_Odours:  CO2 =2 , musk=1",
+                                    &unknown);
+  FLY_CHECK(o.any && near(o.c[flyt::kCo2Gas], 2.0));
+  FLY_CHECK(unknown == (std::vector<std::string>{"musk"}));
+  FLY_CHECK(flyt::parse_tagged("nm_substances: a= 1 b =2", "nm_substances") ==
+            (std::map<std::string, double>{{"a", 1.0}, {"b", 2.0}}));
+  // taste classes this model does not know stay unmapped (reported by configure)
+  using flyt::Organ;
+  FLY_CHECK(flyt::FlySenses::organ_of_group("grn_lf_ta25_bogus") == Organ::none);
+  FLY_CHECK(flyt::FlySenses::organ_of_group("grn_llab_l_bogus") == Organ::none);
+  FLY_CHECK(flyt::FlySenses::organ_of_group("grn_lf_ta25_ir52cd") == Organ::grn);
+  FLY_CHECK(flyt::FlySenses::organ_of_group("grn_lphx_dcso_ir76b") == Organ::grn);
+  // sensory channel_index: 0..n-1, each once
+  const auto doc = [](const char *channels) {
+    return nlohmann::json::parse(std::string(R"({"sensory_channels":)") + channels + "}");
+  };
+  const auto ok = flyt::parse_fly_sensory_labels(doc(
+      R"([{"channel_index":1,"sensor_name":"b"},{"channel_index":0,"sensor_name":"a"}])"));
+  FLY_CHECK(ok == (std::vector<std::string>{"a", "b"}));
+  const auto rejects = [&](const char *channels, const char *message) {
+    try {
+      flyt::parse_fly_sensory_labels(doc(channels));
+    } catch (const std::runtime_error &e) {
+      return std::string(e.what()).find(message) != std::string::npos;
+    }
+    return false;
+  };
+  FLY_CHECK(rejects(R"([{"channel_index":0,"sensor_name":"a"},)"
+                    R"({"channel_index":2,"sensor_name":"c"}])",
+                    "channel_index 1 is missing"));
+  FLY_CHECK(rejects(R"([{"channel_index":1,"sensor_name":"b"},)"
+                    R"({"channel_index":2,"sensor_name":"c"}])",
+                    "channel_index 0 is missing"));
+  FLY_CHECK(rejects(R"([{"channel_index":0,"sensor_name":"a"},)"
+                    R"({"channel_index":0,"sensor_name":"b"}])",
+                    "appears twice"));
+}
+
+void test_fly_senses_dynamics() {
+  std::vector<double> q = neutral_q(), qdot(flyt::kDofCount, 0.0), tau(flyt::kDofCount, 0.0);
+  flyt::FlySenseInput in;
+  in.q = q.data();
+  in.qdot = qdot.data();
+  in.torque = tau.data();
+  // 1. photoreceptors start adapted to the first image the eye sees, also when it arrives
+  // after the first steps (the eye cameras' first frame): no start-up burst
+  {
+    flyt::FlySenses senses;
+    senses.configure(flyt::all_sense_labels(false), false);
+    sense_run(senses, in, 50);  // no image yet
+    std::vector<float> lit(3 * flyt::kOmmatidiumCount, 0.8f);
+    flyt::FlySenseInput eyes = in;
+    eyes.eye_rgb = {lit.data(), lit.data()};
+    eyes.eye_frame = true;
+    const int window = 106;  // 0.3 s real, the adaptation time constant
+    const auto first = sum_prefix(senses, sense_run(senses, eyes, window), "dros_s_eye_");
+    sense_run(senses, eyes, 800);
+    const auto later = sum_prefix(senses, sense_run(senses, eyes, window), "dros_s_eye_");
+    FLY_CHECK(later > 1000);
+    FLY_CHECK(static_cast<double>(first) < 1.05 * static_cast<double>(later) &&
+              static_cast<double>(first) > 0.95 * static_cast<double>(later));
+  }
+  flyt::FlySenses senses;
+  senses.configure(flyt::all_sense_labels(true), true);
+  sense_run(senses, in, 400);
+  const auto base = sense_run(senses, in, 250);
+  // 2. substrate vibration through the tarsus (TaTa velocity) drives that leg's club neurons
+  for (int s = 0; s < 250; ++s) {
+    in.tata_dot[2] = (s % 2 ? 1.0 : -1.0) * 3.0;  // lh, real rad/s
+    senses.update(in);
+  }
+  const auto before = senses.counts();
+  for (int s = 0; s < 250; ++s) {
+    in.tata_dot[2] = (s % 2 ? 1.0 : -1.0) * 3.0;
+    senses.update(in);
+  }
+  auto test = senses.counts();
+  for (std::size_t i = 0; i < test.size(); ++i)
+    test[i] -= before[i];
+  auto changed = sense_changed(senses, base, test);
+  FLY_CHECK(changed.count("dros_s_feco_lh_club_0"));
+  FLY_CHECK(all_start_with(changed, {"dros_s_feco_lh_club_"}));
+  in.tata_dot[2] = 0.0;
+  sense_run(senses, in, 400);
+  // 3. the tegula hair plate reads the wing out of its rest fold, from the wing's pose
+  const std::size_t stroke = dof("lw_stroke");
+  q[stroke] = 0.0;  // swept forward out of the fold
+  changed = sense_changed(senses, base, sense_run(senses, in, 250));
+  FLY_CHECK(changed.count("dros_s_teg_l_hp") && !changed.count("dros_s_teg_r_hp"));
+  FLY_CHECK(all_start_with(changed, {"dros_s_teg_l_hp"}));
+  q[stroke] = flyt::kDofs[stroke].neutral_rad;
+  changed = sense_changed(senses, base, sense_run(senses, in, 250));
+  FLY_CHECK(changed.empty());
 }
 
 int main() {
@@ -2037,6 +2381,12 @@ int main() {
   test_fly_substance_parsing();
   test_fly_senses_resolve();
   test_fly_senses_selectivity();
+  test_fly_jo_mirror();
+  test_fly_tita_sign();
+  test_fly_senses_per_sex();
+  test_fly_ingestion_lobe();
+  test_fly_sense_input_checks();
+  test_fly_senses_dynamics();
   std::cout << "fly muscle layer and senses: " << g_fly_checks << " checks passed" << std::endl;
   std::cout << "nm_api_robot_controller tests passed" << std::endl;
 }

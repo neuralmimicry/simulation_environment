@@ -939,7 +939,7 @@ int main() {
                                    " needs the network's sensory labels in " + path);
         const webots::Node *self = robot.getSelf();
         const std::string type = self ? self->getTypeName() : "";
-        const bool male = type.size() >= 4 && type.compare(type.size() - 4, 4, "Male") == 0;
+        const bool male = nm_webots::fly::fly_body_is_male(type);
         fly_senses.configure(sensor_names, male);
         for (std::size_t i = 0; i < sensor_names.size(); ++i)
           sensor_indices.push_back(static_cast<int>(i));

@@ -260,13 +260,14 @@ inline int dof_index(const std::string &motor) {
 }
 
 // Body selection: NM_FLY_BODY=legacy never selects the new body; it needs the signature
-// motors; then NM_FLY_BODY=bio or the PROTO type name selects it. Legacy PROTOs keep
-// FlyEffectors.
+// motors; then NM_FLY_BODY=bio or the PROTO type name (either sex: DrosophilaMelanogaster or
+// DrosophilaMelanogasterMale) selects it. Legacy PROTOs keep FlyEffectors.
 inline bool bio_body_selected(const std::string &mode, bool signature_motors,
                               const std::string &proto_type) {
   if (mode == "legacy" || !signature_motors)
     return false;
-  return mode == "bio" || proto_type == kFlyBioProtoName;
+  return mode == "bio" || proto_type == kFlyBioProtoName ||
+         proto_type == std::string(kFlyBioProtoName) + "Male";
 }
 
 // NM_FLY_AERO: "0", "off" or "false" turns the aerodynamic force off (tethered limb probes).

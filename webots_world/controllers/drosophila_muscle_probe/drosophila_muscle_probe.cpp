@@ -692,7 +692,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   const std::string type = self->getTypeName();
-  const bool male = type.size() >= 4 && type.compare(type.size() - 4, 4, "Male") == 0;
+  const bool male = fly_body_is_male(type);
   FlySensesIoConfig sense_cfg = senses_io_config_from_env();
   if (args.count("eyes"))
     sense_cfg.eyes = arg(args, "eyes", 1.0) > 0.0;

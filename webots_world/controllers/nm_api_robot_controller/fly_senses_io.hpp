@@ -28,6 +28,13 @@
 //                 thorax and front coxae are hidden from the eyes as in NeuroMechFly v2.
 // Poses come from Supervisor pose tracking (getPose), and contact points from contact-point
 // tracking, so gathering costs no extra round trip to Webots per step.
+//
+// The sex comes from the PROTO type (DrosophilaMelanogasterMale): its mass, joint springs,
+// abdomen length and head size (fly_sense_tables.hpp) scale the body-relative quantities.
+// The world's substance and odour sources are scanned at construction and again whenever
+// the number of top-level nodes changes (checked once per model second); a source added or
+// removed deeper in the scene tree, or a description edited in place, needs rescan().
+// Unknown substance names and malformed entries are reported once per surface.
 // Environment:
 //   NM_FLY_EYES=0            eye cameras off (photoreceptors silent)
 //   NM_FLY_EYE_PERIOD_MS     eye camera period in model ms (default 32)
@@ -43,7 +50,9 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <iostream>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -76,7 +85,11 @@ inline FlySensesIoConfig senses_io_config_from_env() {
 class FlySensesIo {
  public:
   FlySensesIo(webots::Supervisor &robot, int timestep_ms, FlySensesIoConfig config = {})
-      : robot_(robot), timestep_ms_(timestep_ms), config_(config), self_(robot.getSelf()) {
+      : robot_(robot),
+        timestep_ms_(timestep_ms),
+        config_(config),
+        self_(robot.getSelf()),
+        male_(self_ && fly_body_is_male(self_->getTypeName())) {
     for (int i = 0; i < kTarsalJointCount; ++i) {
       tata_[i] = dynamic_cast<webots::PositionSensor *>(robot.getDevice(kTarsalJoints[i].sensor));
       if (tata_[i])
@@ -118,6 +131,7 @@ class FlySensesIo {
   std::size_t surfaces() const { return surfaces_.size(); }
   std::size_t odour_sources() const { return odours_.size(); }
   bool eyes_on() const { return eye_cam_[0] && eye_cam_[1]; }
+  bool male() const { return male_; }
   const FlySenseInput &input() const { return in_; }
   // Re-scan the world for substance and odour sources (after the world changed).
   void rescan() { scan_world(); }
@@ -152,6 +166,13 @@ class FlySensesIo {
     }
     poses();
     started_ = true;
+    if (++rescan_clock_ * timestep_ms_ >= 1000) {
+      rescan_clock_ = 0;
+      webots::Node *root = robot_.getRoot();
+      webots::Field *children = root ? root->getField("children") : nullptr;
+      if (children && children->getCount() != root_children_)
+        scan_world();
+    }
     contacts(body);
     motion();
     flight(body);
@@ -246,10 +267,13 @@ class FlySensesIo {
     surfaces_.clear();
     odours_.clear();
     wet_.clear();
+    part_ids_.clear();
     webots::Node *root = robot_.getRoot();
     if (!root)
       return;
-    walk(root->getField("children"), 0);
+    webots::Field *children = root->getField("children");
+    root_children_ = children ? children->getCount() : 0;
+    walk(children, 0);
   }
 
   void walk(webots::Field *children, int depth) {
@@ -267,9 +291,17 @@ class FlySensesIo {
       webots::Field *desc = solid ? node->getField("description") : nullptr;
       if (desc && desc->getType() == webots::Field::SF_STRING) {
         const std::string d = desc->getSFString();
-        const SubstanceTable t = parse_substances(d);
+        std::vector<std::string> unknown;
+        const SubstanceTable t = parse_substances(d, &unknown);
         const bool robot = base == "Robot";
-        const OdourTable o = parse_odours(d);
+        const OdourTable o = parse_odours(d, &unknown);
+        if (!unknown.empty() && reported_.insert(node).second) {
+          std::cerr << "[fly_senses] surface '" << node->getTypeName() << "' (id "
+                    << node->getId() << "): ignored in its description:";
+          for (const auto &u : unknown)
+            std::cerr << " " << u;
+          std::cerr << std::endl;
+        }
         if (t.c[kWater] >= 0.5 || o.any)
           node->enablePoseTracking(timestep_ms_);
         if (t.any) {
@@ -328,8 +360,9 @@ class FlySensesIo {
           // real mm
           const double y = local_y(head_pose_.r, head_pose_.p, cp.point) / kBodyScale * 1e3;
           const std::size_t side = y < 0.0 ? 1 : 0;
-          // the compound eyes cover the head's sides beyond about 0.25 mm from the midline
-          if (std::abs(y) > 0.25)
+          // the compound eyes cover the head's sides beyond about 0.25 mm (female) from the
+          // midline
+          if (std::abs(y) > 0.25 * sense_body(male_).length_ratio)
             in_.eye_contact[side] = true;
           else
             in_.head_contact[side] = true;
@@ -347,10 +380,11 @@ class FlySensesIo {
           break;
         }
         case Part::abdomen: {
-          const double *pa = abdomen_pose_.p;
-          const double dx = cp.point[0] - pa[0], dy = cp.point[1] - pa[1], dz = cp.point[2] - pa[2];
-          const double r_real = std::sqrt(dx * dx + dy * dy + dz * dz) / kBodyScale * 1e3;
-          if (r_real > 1.0)  // the tip: terminalia
+          const double *ra = abdomen_pose_.r, *pa = abdomen_pose_.p;
+          const double d[3] = {cp.point[0] - pa[0], cp.point[1] - pa[1], cp.point[2] - pa[2]};
+          double local[3];
+          to_local(ra, d, local);
+          if (terminalia_point(local, male_))  // the tip of this sex's abdomen
             in_.terminalia_contact = true;
           else
             in_.abdomen_contact[local_y(rt, pt, cp.point) < 0.0 ? 1 : 0] = true;
@@ -416,7 +450,7 @@ class FlySensesIo {
     const auto &wings = body.wings();
     in_.beating = wings.flying();
     in_.wing_power = std::clamp(wings.power(), 0.0, 1.0);
-    const double weight = kBodyMassRealG * 1e-3 * std::pow(kBodyScale, 3.0) * 9.81;
+    const double weight = body_weight_model_n(male_);
     const double amp = wings.hover().amplitude_deg * kSensePi / 180.0;
     for (int side = 0; side < 2; ++side) {
       const WingEnvelope env = wings.envelope(side == 1);
@@ -424,7 +458,6 @@ class FlySensesIo {
         in_.wingbeat_hz = env.frequency_hz;
       in_.wing_amplitude[static_cast<std::size_t>(side)] =
           env.powered ? (env.ventral_rad + env.dorsal_rad) / std::max(1e-6, amp) : 0.0;
-      in_.wing_extended[static_cast<std::size_t>(side)] = env.powered;
       const auto &f = side == 0 ? body.left_force().force : body.right_force().force;
       in_.wing_load_bw[static_cast<std::size_t>(side)] =
           std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]) / weight;
@@ -437,8 +470,9 @@ class FlySensesIo {
     if (!head_ || (odours_.empty() && wet_.empty()))
       return;
     const double *rh = head_pose_.r, *ph = head_pose_.p;
-    // funiculus in the head frame (NeuroMechFly rigging, real mm)
-    const double ant[3] = {0.48, 0.09, 0.04};
+    // funiculus in the head frame (NeuroMechFly rigging, real mm; the female's, scaled)
+    const double lr = sense_body(male_).length_ratio;
+    const double ant[3] = {0.48 * lr, 0.09 * lr, 0.04 * lr};
     std::array<std::array<double, 3>, 2> antenna{}, palp{};
     for (int side = 0; side < 2; ++side) {
       const double local[3] = {ant[0], side == 0 ? ant[1] : -ant[1], ant[2]};
@@ -451,7 +485,7 @@ class FlySensesIo {
       const double *pr = rostrum_pose_.p;
       for (int i = 0; i < 3; ++i)
         palp[static_cast<std::size_t>(side)][static_cast<std::size_t>(i)] =
-            pr[i] + (side == 0 ? 1.0 : -1.0) * rh[i * 3 + 1] * 0.08 * kBodyScale * 1e-3;
+            pr[i] + (side == 0 ? 1.0 : -1.0) * rh[i * 3 + 1] * 0.08 * lr * kBodyScale * 1e-3;
     }
     auto real_mm = [](const std::array<double, 3> &a, const double *b) {
       const double dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
@@ -608,7 +642,11 @@ class FlySensesIo {
   int timestep_ms_;
   FlySensesIoConfig config_;
   webots::Node *self_ = nullptr;
+  bool male_ = false;
   int self_id_ = -1;
+  int root_children_ = 0;
+  int rescan_clock_ = 0;
+  std::set<const webots::Node *> reported_;
   webots::Node *head_ = nullptr;
   webots::Node *rostrum_ = nullptr;
   webots::Node *abdomen_ = nullptr;

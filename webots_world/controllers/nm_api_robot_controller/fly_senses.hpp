@@ -21,8 +21,17 @@
 //     -> a deterministic spike train (phase accumulator, phase seeded by the label).
 // The AARNN API takes one value per channel per frame and spikes the input when the value is
 // >= input_spike_threshold (0.5), so take() returns 1 for every channel that fired since the
-// previous frame and 0 otherwise. Range-fractionated members (_0, _1, ...; 0 = lowest
-// threshold) carry magnitude, as the receptor populations do.
+// previous take and 0 otherwise: at most one spike per channel per frame, however many the
+// afferent fired. Range-fractionated members (_0, _1, ...; 0 = lowest threshold) carry
+// magnitude, as the receptor populations do.
+//
+// Frames and determinism: update() runs every basic step on simulated time, so spike counts
+// are a function of the simulation alone. Where take() is called sets the frame: the senses
+// probe takes a frame every 32 ms of simulated time, so its frames, like its counts, repeat
+// exactly from run to run. The fleet controller (nm_api_robot_controller) submits a frame
+// whenever its steady_clock inference_interval_ms has passed, so there a frame spans a
+// varying amount of simulated time (with the real-time factor) and the frame contents are not
+// reproducible run to run, although the spike trains behind them are.
 //
 // Time: the body is Froude-scaled (S = 8): model time = real time x sqrt(S). Rates, time
 // constants and velocity thresholds below are real-fly values; FlySenseInput carries real
@@ -106,54 +115,106 @@ struct OdourTable {
   bool any = false;
 };
 
-// Parses one "<tag>: a=1 b=2" section of a description (sections separated by ';').
+inline std::string lower_ascii(std::string text) {
+  for (char &c : text)
+    if (c >= 'A' && c <= 'Z')
+      c = static_cast<char>(c - 'A' + 'a');
+  return text;
+}
+inline bool tag_space(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' || c == ',';
+}
+
+// Parses one "<tag>: a=1 b=2" section of a description (sections separated by ';'). Tag and
+// names are case-insensitive; entries are separated by whitespace or commas, and spaces may
+// surround '=' ("sucrose = 0.1"). Entries that do not parse (no value, a negative or
+// non-numeric value) go to `rejected` when it is given.
 inline std::map<std::string, double> parse_tagged(const std::string &description,
-                                                  const std::string &tag) {
+                                                  const std::string &tag,
+                                                  std::vector<std::string> *rejected = nullptr) {
   std::map<std::string, double> out;
-  std::size_t at = description.find(tag + ":");
+  const std::string text = lower_ascii(description);
+  std::size_t at = text.find(lower_ascii(tag) + ":");
   if (at == std::string::npos)
     return out;
   at += tag.size() + 1;
-  const std::size_t end = std::min(description.find(';', at), description.size());
-  std::size_t i = at;
-  while (i < end) {
-    while (i < end && (description[i] == ' ' || description[i] == ','))
+  const std::size_t end = std::min(text.find(';', at), text.size());
+  // join "name = value" into "name=value"
+  std::string body;
+  for (std::size_t i = at; i < end; ++i) {
+    if (tag_space(text[i])) {
+      std::size_t j = i;
+      while (j < end && tag_space(text[j]))
+        ++j;
+      const bool before_eq = j < end && text[j] == '=';
+      const bool after_eq = !body.empty() && body.back() == '=';
+      if (!before_eq && !after_eq)
+        body.push_back(' ');
+      i = j - 1;
+      continue;
+    }
+    body.push_back(text[i]);
+  }
+  std::size_t i = 0;
+  while (i < body.size()) {
+    while (i < body.size() && body[i] == ' ')
       ++i;
     std::size_t j = i;
-    while (j < end && description[j] != ' ' && description[j] != ',')
+    while (j < body.size() && body[j] != ' ')
       ++j;
-    const std::string item = description.substr(i, j - i);
-    const std::size_t eq = item.find('=');
-    if (eq != std::string::npos && eq > 0) {
-      char *stop = nullptr;
-      const double v = std::strtod(item.c_str() + eq + 1, &stop);
-      if (stop && *stop == '\0' && std::isfinite(v) && v >= 0.0)
-        out[item.substr(0, eq)] = v;
+    if (j > i) {
+      const std::string item = body.substr(i, j - i);
+      const std::size_t eq = item.find('=');
+      bool ok = false;
+      if (eq != std::string::npos && eq > 0 && eq + 1 < item.size()) {
+        char *stop = nullptr;
+        const double v = std::strtod(item.c_str() + eq + 1, &stop);
+        if (stop && *stop == '\0' && std::isfinite(v) && v >= 0.0) {
+          out[item.substr(0, eq)] = v;
+          ok = true;
+        }
+      }
+      if (!ok && rejected)
+        rejected->push_back(item);
     }
     i = j;
   }
   return out;
 }
 
-inline SubstanceTable parse_substances(const std::string &description) {
+// Substance and odour tables of a description. Names the table does not know, and entries
+// that do not parse, go to `unknown` (the caller reports them once per surface).
+inline SubstanceTable parse_substances(const std::string &description,
+                                       std::vector<std::string> *unknown = nullptr) {
   SubstanceTable t;
-  for (const auto &[name, v] : parse_tagged(description, "nm_substances"))
+  for (const auto &[name, v] : parse_tagged(description, "nm_substances", unknown)) {
+    bool known = false;
     for (int s = 0; s < kSubstanceCount; ++s)
       if (name == kSubstanceNames[static_cast<std::size_t>(s)]) {
         t.c[static_cast<std::size_t>(s)] = v;
         t.any = true;
+        known = true;
       }
+    if (!known && unknown)
+      unknown->push_back(name);
+  }
   return t;
 }
 
-inline OdourTable parse_odours(const std::string &description) {
+inline OdourTable parse_odours(const std::string &description,
+                               std::vector<std::string> *unknown = nullptr) {
   OdourTable t;
-  for (const auto &[name, v] : parse_tagged(description, "nm_odours"))
+  for (const auto &[name, v] : parse_tagged(description, "nm_odours", unknown)) {
+    bool known = false;
     for (int s = 0; s < kOdourCount; ++s)
       if (name == kOdourNames[static_cast<std::size_t>(s)]) {
         t.c[static_cast<std::size_t>(s)] = v;
         t.any = true;
+        known = true;
       }
+    if (!known && unknown)
+      unknown->push_back(name);
+  }
   return t;
 }
 
@@ -248,7 +309,6 @@ struct FlySenseInput {
   double wingbeat_hz = 218.0;   // real
   std::array<double, 2> wing_load_bw{};  // aerodynamic force per wing / body weight
   std::array<double, 2> wing_amplitude{};  // stroke amplitude / hover amplitude
-  std::array<bool, 2> wing_extended{};
   // chemistry at the antennae and maxillary palps; relative humidity at the antennae
   std::array<OdourTable, 2> antenna_odour{};
   std::array<OdourTable, 2> palp_odour{};
@@ -277,6 +337,29 @@ inline double relax(double state, double target, double dt_s, double tau_s) {
 }
 inline constexpr double kSensePi = 3.14159265358979323846;
 inline constexpr double kDegToRad = kSensePi / 180.0;
+
+// ---------------------------------------------------------------------------------------
+// Per-sex body constants (fly_sense_tables.hpp, from body_spec*.json and the PROTOs).
+// The male PROTO's type name is the female's plus "Male".
+inline bool fly_body_is_male(const std::string &proto_type) {
+  return proto_type.size() >= 4 && proto_type.compare(proto_type.size() - 4, 4, "Male") == 0;
+}
+inline const SenseBody &sense_body(bool male) { return kSenseBodies[male ? 1 : 0]; }
+// The body's weight in the model (N): real mass x S^3 (D3: real density) x g.
+inline double body_weight_model_n(bool male) {
+  return sense_body(male).mass_real_g * 1e-3 * std::pow(kBodyScale, 3.0) * 9.81;
+}
+// The terminalia: the last kTerminaliaFraction of the abdomen collider's length (estimate,
+// D51: the female's ovipositor taste site lies 10 % of the length from the tip).
+inline constexpr double kTerminaliaFraction = 0.15;
+// True if a point on the abdomen (abdomen frame, model m) lies on the terminalia.
+inline bool terminalia_point(const double local[3], bool male) {
+  const SenseBody &b = sense_body(male);
+  double s = 0.0;
+  for (int i = 0; i < 3; ++i)
+    s += (local[i] - b.abdomen_capsule_centre[i]) * b.abdomen_capsule_axis[i];
+  return s > b.abdomen_capsule_half_length * (1.0 - 2.0 * kTerminaliaFraction);
+}
 
 // Taste dose-responses (normalised activation 0..1) per GRN class. Concentrations mol/L.
 // Sources: Dahanukar et al. 2007 (sugar sensitivity, Gr5a/Gr64f); Jiao et al. 2008; Moon et
@@ -523,9 +606,14 @@ inline AntennaGeometry antenna_geometry(int side) {
   std::array<double, 3> p{a[1] * u[2] - a[2] * u[1], a[2] * u[0] - a[0] * u[2],
                           a[0] * u[1] - a[1] * u[0]};
   p = unit(p);
-  if (side == 1) {  // mirror in the sagittal plane (y -> -y); the turn sense flips
+  if (side == 1) {
+    // mirror in the sagittal plane (y -> -y). The push is a force direction (a polar
+    // vector): the right antenna's push toward the head is the mirror image of the left's,
+    // so a mirror-symmetric stimulus (gravity, air from the front) deflects both funiculi
+    // the same way and a head roll deflects them oppositely. The axis is mirrored as a
+    // line only (its sign is not used).
     a[1] = -a[1];
-    p = {-p[0], p[1], -p[2]};
+    p = {p[0], -p[1], p[2]};
   }
   return {a, p};
 }
@@ -543,8 +631,6 @@ class FlySenses {
     channels_.reserve(labels.size());
     unknown_.clear();
     absent_.clear();
-    eye_index_[0].assign(kOmmatidiumCount * 3, -1);
-    eye_index_[1].assign(kOmmatidiumCount * 3, -1);
     for (const auto &label : labels) {
       channels_.push_back(resolve(label));
       auto &ch = channels_.back();
@@ -552,10 +638,10 @@ class FlySenses {
         unknown_.push_back(label);
       else if (ch.organ == Organ::absent)
         absent_.push_back(label);
-      else if (ch.organ == Organ::photoreceptor)
-        eye_index_[ch.side][static_cast<std::size_t>(ch.ommatidium * 3 + ch.receptor)] =
-            static_cast<int>(channels_.size() - 1);
     }
+    primed_ = false;
+    eye_primed_ = {false, false};
+    eye_prime_now_ = {false, false};
     lum_[0].assign(kOmmatidiumCount * 3, 0.0f);
     lum_[1].assign(kOmmatidiumCount * 3, 0.0f);
   }
@@ -580,7 +666,13 @@ class FlySenses {
   // One basic step: transduce, then integrate each channel's spike train.
   void update(const FlySenseInput &in) {
     const double dt = real_seconds(in.dt_model_ms);
+    eye_prime_now_ = {false, false};
     if (in.eye_frame) {
+      for (int s = 0; s < 2; ++s)
+        if (in.eye_rgb[s]) {
+          eye_prime_now_[static_cast<std::size_t>(s)] = !eye_primed_[static_cast<std::size_t>(s)];
+          eye_primed_[static_cast<std::size_t>(s)] = true;
+        }
       for (int s = 0; s < 2; ++s)
         if (in.eye_rgb[s])
           for (int i = 0; i < kOmmatidiumCount; ++i) {
@@ -593,8 +685,11 @@ class FlySenses {
             lum_[s][static_cast<std::size_t>(3 * i + 2)] = pale ? rgb[2] : rgb[1];
           }
     }
+    // the first update relaxes every adaptation state to its target (long time step)
+    const double dt_adapt = primed_ ? dt : 1e3;
+    primed_ = true;
     for (auto &ch : channels_) {
-      const double rate = std::max(0.0, transduce(ch, in, dt));
+      const double rate = std::max(0.0, transduce(ch, in, dt_adapt));
       ch.phase += rate * dt;
       if (ch.phase >= 1.0) {
         const double spikes = std::floor(ch.phase);
@@ -621,6 +716,14 @@ class FlySenses {
     for (std::size_t i = 0; i < channels_.size(); ++i)
       c[i] = channels_[i].count;
     return c;
+  }
+
+  // The organ a channel group (CSV `group`) resolves to; Organ::none for a class this model
+  // does not know (public for tests).
+  static Organ organ_of_group(const std::string &group) {
+    SenseChannel ch;
+    classify(ch, group);
+    return ch.organ;
   }
 
   // Resolve one label (public for tests).
@@ -713,7 +816,9 @@ class FlySenses {
     if (organ == "co" && leg >= 0) {
       ch.organ = Organ::leg_co;
       ch.dof = leg_dof("lf_tita");
-      ch.sign = t[3] == "flex" ? -1 : 1;  // tarsal flexion = negative (check, D47)
+      // TiTa: + = flexion, as at the FTi (the PROTO gives both the axis 0 1 0 on a segment
+      // along -z, and the musculoskeletal moment arms make + FTi flexion)
+      ch.sign = t[3] == "flex" ? 1 : -1;
       ch.lo = 0.4;
       ch.r_max = 100.0;
       return;
@@ -809,8 +914,10 @@ class FlySenses {
           ch.grn = GrnKind::ppk25_female_chc;
         else if (cls == "ir52")
           ch.grn = GrnKind::ir52;
-        else
+        else if (cls == "ir52cd")
           ch.grn = GrnKind::ir52cd;
+        else
+          ch.organ = Organ::none;  // a class this model does not know: unmapped, reported
         return;
       }
       const std::string site = side_site(t[1]);
@@ -834,8 +941,10 @@ class FlySenses {
         ch.grn = GrnKind::ir47a;
       else if (last == "fatty")
         ch.grn = GrnKind::fatty;
-      else
+      else if (last == "ir76b")
         ch.grn = GrnKind::ir76b;
+      else
+        ch.organ = Organ::none;  // a class this model does not know: unmapped, reported
       return;
     }
     if (organ == "hp") {  // prosternal hair plates
@@ -939,6 +1048,8 @@ class FlySenses {
       ch.organ = t[2] == "cs"   ? Organ::tegula_cs
                  : t[2] == "co" ? Organ::tegula_co
                                 : Organ::tegula_hp;
+      if (ch.organ == Organ::tegula_hp)
+        ch.r_max = 100.0;  // tonic, the wing out of its rest fold
       return;
     }
     if (organ == "abdpp") {
@@ -1016,9 +1127,13 @@ class FlySenses {
       }
       case Organ::feco_club: {
         const double v = in.qdot ? in.qdot[ch.dof] : 0.0;
-        // high-pass of the velocity (tau 20 ms): fast movement and vibration
+        // high-pass of the velocity (tau 20 ms): fast movement and vibration of the tibia,
+        // and substrate vibration reaching the leg through the tarsus (the passive TaTa
+        // joint's velocity, high-passed the same way; D51)
         ch.a = relax(ch.a, v, dt, 0.02);
-        const double hp = std::abs(v - ch.a);
+        const double vt = ch.leg >= 0 ? in.tata_dot[static_cast<std::size_t>(ch.leg)] : 0.0;
+        ch.b = relax(ch.b, vt, dt, 0.02);
+        const double hp = std::max(std::abs(v - ch.a), std::abs(vt - ch.b));
         return ch.r_max * above(hp, ch.lo);
       }
       case Organ::hair_plate:
@@ -1037,10 +1152,10 @@ class FlySenses {
         const double qw = in.q[i] - joint_zero(i);
         const double qd_model = in.qdot ? in.qdot[i] / time_stretch() : 0.0;
         // the moment the joint's passive elements leave to the cuticle: external load
-        // (and inertia), not free movement (Zill et al. 2004)
-        const double m = in.torque[i] - kDofPassive[i].stiffness_model * qw -
-                         kDofPassive[i].damping_model * qd_model;
-        const double s = m / std::max(1e-12, kDofs[i].max_torque_model);
+        // (and inertia), not free movement (Zill et al. 2004); this sex's joints
+        const DofPassive &j = sense_body(male_).dofs[i];
+        const double m = in.torque[i] - j.stiffness_model * qw - j.damping_model * qd_model;
+        const double s = m / std::max(1e-12, j.max_torque_model);
         const double x = ch.sign == 0 ? std::abs(s) : ch.sign * s;
         return cs_rate(ch, x, dt);
       }
@@ -1112,7 +1227,7 @@ class FlySenses {
       case Organ::tegula_co:
         return in.beating ? ch.r_max * std::clamp(in.wing_power, 0.0, 1.0) : 0.0;
       case Organ::tegula_hp:
-        return in.wing_extended[static_cast<std::size_t>(ch.side)] ? 100.0 : 0.0;
+        return ch.r_max * above(wing_out_of_fold(in, ch.side), 0.1, 4.0);
       case Organ::notum_cs:
         return in.beating ? in.wingbeat_hz : 0.0;
       case Organ::orn: {
@@ -1138,8 +1253,9 @@ class FlySenses {
         const double i = lum_[static_cast<std::size_t>(ch.side)]
                              [static_cast<std::size_t>(3 * ch.ommatidium + ch.receptor)];
         // Weber-adapting graded response: the semi-saturation tracks the recent intensity
-        // (tau 0.3 s), with a partial plateau (Juusola & Hardie 2001)
-        ch.a = relax(ch.a, i, dt, 0.3);
+        // (tau 0.3 s), with a partial plateau (Juusola & Hardie 2001); adapted to the first
+        // image the eye sees
+        ch.a = eye_prime_now_[static_cast<std::size_t>(ch.side)] ? i : relax(ch.a, i, dt, 0.3);
         const double sigma = std::pow(std::max(1e-4, ch.a), 0.85);
         return ch.r_max * (i / (i + sigma));
       }
@@ -1154,6 +1270,27 @@ class FlySenses {
     return ch.r_max * std::max(0.0, 0.6 * drive + 0.8 * (drive - ch.a));
   }
 
+  // How far a wing is out of its folded rest (rad, the largest of stroke, deviation and
+  // pitch off the fold; the folded pose is each wing DOF's neutral angle).
+  static double wing_out_of_fold(const FlySenseInput &in, int side) {
+    static const std::array<std::array<int, 3>, 2> dofs = [] {
+      std::array<std::array<int, 3>, 2> d{};
+      for (int s = 0; s < 2; ++s) {
+        const std::string p = s == 0 ? "lw_" : "rw_";
+        d[static_cast<std::size_t>(s)] = {dof_index(p + "stroke"), dof_index(p + "deviation"),
+                                          dof_index(p + "pitch")};
+      }
+      return d;
+    }();
+    if (!in.q)
+      return 0.0;
+    double x = 0.0;
+    for (const int i : dofs[static_cast<std::size_t>(side)])
+      if (i >= 0)
+        x = std::max(x, std::abs(in.q[i] - kDofs[i].neutral_rad));
+    return x;
+  }
+
   static double lobe_open(const FlySenseInput &in, int lobe) {
     if (!in.q)
       return 0.0;
@@ -1161,28 +1298,43 @@ class FlySenses {
     return i >= 0 ? in.q[i] : 0.0;
   }
 
+  // A lobe that can feed the food canal: open, touching a wet (aqueous) surface.
+  static bool drinking_lobe(const FlySenseInput &in, int lobe) {
+    const auto *s = in.lobe_substance[static_cast<std::size_t>(lobe)];
+    return in.lobe_contact[static_cast<std::size_t>(lobe)] && s && s->c[kWater] >= 0.5 &&
+           lobe_open(in, lobe) > 0.3;
+  }
+
   // Fluid drawn into the pharynx: a wet surface at an open labellum while the cibarial pump
   // runs (M3b refines the pump into a flow model).
   static double ingestion(const FlySenseInput &in) {
-    double wet = 0.0;
-    for (int lobe = 0; lobe < 2; ++lobe) {
-      const auto *s = in.lobe_substance[static_cast<std::size_t>(lobe)];
-      if (in.lobe_contact[static_cast<std::size_t>(lobe)] && s && s->c[kWater] >= 0.5 &&
-          lobe_open(in, lobe) > 0.3)
-        wet = 1.0;
-    }
-    return wet * std::clamp(in.pump, 0.0, 1.0);
+    const bool wet = drinking_lobe(in, 0) || drinking_lobe(in, 1);
+    return wet ? std::clamp(in.pump, 0.0, 1.0) : 0.0;
   }
 
-  static const SubstanceTable *ingested(const FlySenseInput &in) {
-    for (std::size_t side = 0; side < 2; ++side)
-      if (in.lobe_contact[side] && in.lobe_substance[side])
-        return in.lobe_substance[side];
-    return nullptr;
+  // What the pharynx tastes: the fluid of the drinking lobes, the two mixed equally when
+  // both drink; nothing from a lobe that is not drinking (dry cuticle, a closed lobe).
+  static bool ingested(const FlySenseInput &in, SubstanceTable &out) {
+    out = SubstanceTable{};
+    int n = 0;
+    for (int lobe = 0; lobe < 2; ++lobe)
+      if (drinking_lobe(in, lobe)) {
+        const auto &s = *in.lobe_substance[static_cast<std::size_t>(lobe)];
+        for (std::size_t i = 0; i < out.c.size(); ++i)
+          out.c[i] += s.c[i];
+        ++n;
+      }
+    if (n == 0)
+      return false;
+    for (auto &c : out.c)
+      c /= n;
+    out.any = true;
+    return true;
   }
 
   static double grn_drive(const SenseChannel &ch, const FlySenseInput &in) {
     const SubstanceTable *s = nullptr;
+    SubstanceTable fluid;
     double gate = 1.0;
     switch (ch.taste_site) {
       case 0:
@@ -1207,9 +1359,9 @@ class FlySenses {
       }
       default:
         gate = ingestion(in);
-        if (gate <= 0.0)
+        if (gate <= 0.0 || !ingested(in, fluid))
           return 0.0;
-        s = ingested(in);
+        s = &fluid;
     }
     return s ? gate * grn_activation(ch.grn, *s, ch.lo) : 0.0;
   }
@@ -1296,9 +1448,12 @@ class FlySenses {
   }
 
   bool male_ = false;
+  // adaptation states start at their steady state: on the first update, and for the
+  // photoreceptors on each eye's first frame (no start-up burst)
+  bool primed_ = false;
+  std::array<bool, 2> eye_primed_{}, eye_prime_now_{};
   std::vector<SenseChannel> channels_;
   std::vector<std::string> unknown_, absent_;
-  std::array<std::vector<int>, 2> eye_index_;
   std::array<std::vector<float>, 2> lum_;
   std::array<AntennaGeometry, 2> antenna_{antenna_geometry(0), antenna_geometry(1)};
 };
