@@ -19,7 +19,20 @@
 //   reports contact and prints one CONTACT_JSON line. Run it with and without a surface
 //   under the head.
 //
-// controllerArgs: mode=probe|cost|contact  set=csv|proboscis  warm_s=5  on_s=3  off_s=6
+// mode=senses (M3): the sense organs (fly_senses_io.hpp) read every channel of the
+//   drosophila_senses_v1 table (the male rows too on the male body) while scripted stimuli
+//   touch one organ at a time on the tethered body: a null control (two unstimulated
+//   windows), a probe torque on single joints, a block raised under one foot (contact and
+//   load), the same block wet (water agar), with sugar and with caffeine (each against
+//   water), 7,11-HD under a fore foot, a block raised to the labellum until a lobe touches it
+//   (water against dry, sugar against water), a light in the left visual field. Each
+//   stimulus window is compared with the window before it; one SENSEPROBE_JSON line per
+//   stimulus lists the channels that changed and whether all of them belong to the
+//   stimulated organ. Use the tethered PROTO, NM_FLY_AERO=0 and a dark world (no lights, no
+//   unlit white shapes) so the eyes see nothing but the light stimulus.
+//   senses=1 in mode=cost runs the sense organs (all channels) every step as well; pd=1 in
+//   mode=cost holds the pose by PD torque (muscles silent) as drosophila_hold_neutral mode=pd.
+// controllerArgs: mode=probe|cost|contact|senses  set=csv|proboscis  warm_s=5  on_s=3  off_s=6
 //   level=1
 //   set=proboscis  probe mode over the proboscis MN classes (labels MN:<class>:<L|R>, one
 //                  MN each) instead of the mn_joint_map.csv leg MNs
@@ -32,12 +45,17 @@
 #include <webots/Supervisor.hpp>
 
 #include "fly_body_io.hpp"
+#include "fly_senses_io.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -97,6 +115,454 @@ LegShape leg_shape(webots::Node *self, const Anatomy &a) {
   const V t = to_robot(self, a.tibia->getPosition());
   const V s = to_robot(self, a.tarsus->getPosition());
   return {f, interior(c, f, t), interior(f, t, s)};
+}
+
+std::string join(const std::vector<std::string> &items) {
+  std::string out;
+  for (const auto &i : items)
+    out += (out.empty() ? "" : ",") + i;
+  return out;
+}
+
+// Channel label without its member index and class: the organ/site it belongs to.
+std::string organ_site(const std::string &label) {
+  // dros_s_<organ>_<site>_... -> first three tokens
+  std::size_t n = 0, at = 0;
+  while (n < 4 && (at = label.find('_', at + 1)) != std::string::npos)
+    ++n;
+  return at == std::string::npos ? label : label.substr(0, at);
+}
+
+struct SenseRig {
+  webots::Supervisor &robot;
+  FlyBioBody &body;
+  FlySensesIo &io;
+  FlySenses &senses;
+  std::vector<double> &excitation;
+  int timestep;
+  // `each` (optional) runs after every step, for per-step tallies
+  void run(double seconds, const std::function<void()> &each = {}) {
+    double s = 0.0;
+    while (s < seconds && robot.step(timestep) != -1) {
+      s += timestep * 1e-3;
+      body.step(excitation);
+      io.step(body, senses);
+      if (each)
+        each();
+    }
+  }
+  std::vector<std::uint64_t> window(double seconds, const std::function<void()> &each = {}) {
+    const auto before = senses.counts();
+    run(seconds, each);
+    auto after = senses.counts();
+    for (std::size_t i = 0; i < after.size(); ++i)
+      after[i] -= before[i];
+    return after;
+  }
+};
+
+// Spawns a static block (a Solid with a substance table in its description) at `pos`.
+webots::Node *spawn_block(webots::Supervisor &robot, const std::string &def, const V &pos,
+                          const V &size, const std::string &description, bool emissive) {
+  webots::Field *children = robot.getRoot()->getField("children");
+  std::ostringstream n;
+  n.precision(9);
+  n << "DEF " << def << " Solid { translation " << pos[0] << " " << pos[1] << " " << pos[2]
+    << " name \"" << def << "\" description \"" << description << "\" children [ Shape { "
+    << "appearance PBRAppearance { baseColor 1 1 1 emissiveColor "
+    << (emissive ? "1 1 1" : "0 0 0") << " } geometry Box { size " << size[0] << " "
+    << size[1] << " " << size[2] << " } } ]";
+  if (!emissive)
+    n << " boundingObject Box { size " << size[0] << " " << size[1] << " " << size[2] << " }";
+  n << " }";
+  children->importMFNodeFromString(-1, n.str());
+  return robot.getFromDef(def);
+}
+
+void move_block(webots::Node *block, const V &pos) {
+  if (!block)
+    return;
+  const double p[3] = {pos[0], pos[1], pos[2]};
+  block->getField("translation")->setSFVec3f(p);
+}
+
+// One stimulus: the channels whose counts changed between the window before and the window
+// with the stimulus, and whether all of them start with one of `expect`.
+void report(const FlySenses &senses, const std::string &name,
+            const std::vector<std::uint64_t> &base, const std::vector<std::uint64_t> &test,
+            const std::vector<std::string> &expect, const std::string &extra = "") {
+  std::map<std::string, int> groups;
+  int changed = 0, outside = 0;
+  std::vector<std::string> stray, labels;
+  std::uint64_t spikes_base = 0, spikes_test = 0;
+  for (std::size_t i = 0; i < base.size(); ++i) {
+    spikes_base += base[i];
+    spikes_test += test[i];
+    const double b = static_cast<double>(base[i]), t = static_cast<double>(test[i]);
+    if (std::abs(t - b) <= std::max(3.0, 0.25 * b))
+      continue;
+    const std::string &l = senses.channels()[i].label;
+    ++changed;
+    ++groups[organ_site(l)];
+    if (labels.size() < 40)
+      labels.push_back(l);
+    bool ok = false;
+    for (const auto &e : expect)
+      ok = ok || l.rfind(e, 0) == 0;
+    if (!ok) {
+      ++outside;
+      if (stray.size() < 12)
+        stray.push_back(l);
+    }
+  }
+  std::ostringstream js;
+  js << "SENSEPROBE_JSON {\"stimulus\":\"" << name << "\",\"changed\":" << changed
+     << ",\"outside_expected\":" << outside << ",\"spikes_base\":" << spikes_base
+     << ",\"spikes_stim\":" << spikes_test << ",\"expected\":[";
+  for (std::size_t i = 0; i < expect.size(); ++i)
+    js << (i ? "," : "") << "\"" << expect[i] << "\"";
+  js << "],\"groups\":{";
+  bool first = true;
+  for (const auto &[g, n] : groups) {
+    js << (first ? "" : ",") << "\"" << g << "\":" << n;
+    first = false;
+  }
+  js << "},\"stray\":[";
+  for (std::size_t i = 0; i < stray.size(); ++i)
+    js << (i ? "," : "") << "\"" << stray[i] << "\"";
+  js << "],\"changed_labels\":[";
+  for (std::size_t i = 0; i < labels.size(); ++i)
+    js << (i ? "," : "") << "\"" << labels[i] << "\"";
+  js << "]" << extra << "}";
+  std::cout << js.str() << std::endl;
+}
+
+// Mean of one DOF's angle over a window's steps is not kept; the angle at the window's end
+// relative to a reference is enough to show that the probe torque deflected the joint.
+std::string dq_json(const FlyBioBody &body, const std::vector<double> &q_ref,
+                    const std::vector<std::string> &dofs) {
+  std::ostringstream o;
+  o.precision(4);
+  o << ",\"dq_rad\":{";
+  for (std::size_t k = 0; k < dofs.size(); ++k) {
+    const auto i = static_cast<std::size_t>(dof_index(dofs[k]));
+    o << (k ? "," : "") << "\"" << dofs[k] << "\":" << body.q()[i] - q_ref[i];
+  }
+  o << "}";
+  return o.str();
+}
+
+int run_senses(webots::Supervisor &robot, FlyBioBody &body, std::vector<double> &excitation,
+               int timestep, bool male, const FlySensesIoConfig &cfg,
+               const std::map<std::string, std::string> &args) {
+  webots::Node *self = robot.getSelf();
+  FlySensesIo io(robot, timestep, cfg);
+  FlySenses senses;
+  senses.configure(all_sense_labels(male), male);
+  SenseRig rig{robot, body, io, senses, excitation, timestep};
+  const double warm_s = arg(args, "warm_s", 6.0);
+  const double win = arg(args, "win_s", 1.0);
+  const double rec = arg(args, "rec_s", 2.0);
+  // a deflected passive joint returns with tau = c/k of about 2.8 s model, so the joint
+  // stimuli are spaced 12 s apart (as the M2 probe) to keep each baseline clean
+  const double joint_rec = arg(args, "joint_rec_s", 12.0);
+  std::cout << "SENSEPROBE_INFO {\"channels\":" << senses.size() << ",\"mapped\":"
+            << senses.mapped() << ",\"male\":" << (male ? "true" : "false")
+            << ",\"eyes\":" << (io.eyes_on() ? "true" : "false") << ",\"missing\":\""
+            << join(io.missing()) << "\",\"modalities\":{";
+  {
+    bool first = true;
+    for (const auto &[m, n] : senses.modality_counts()) {
+      std::cout << (first ? "" : ",") << "\"" << m << "\":" << n;
+      first = false;
+    }
+  }
+  std::cout << "}}" << std::endl;
+  rig.run(warm_s);
+  const auto total0 = senses.counts();
+  // 0. null control: two windows without any stimulus (the noise floor of the comparison)
+  {
+    const auto a = rig.window(win);
+    const auto b = rig.window(win);
+    report(senses, "null", a, b, {});
+  }
+  // 1. probe torques on single joints (fraction of the joint's maxTorque)
+  struct JointStim {
+    const char *dof;
+    double frac;
+    std::vector<std::string> expect;
+  };
+  const std::vector<JointStim> joints = {
+      {"lf_fti", 0.5, {"dros_s_feco_lf_", "dros_s_cs_lf_", "dros_s_co_lf_"}},
+      {"rm_ctr_pitch", -0.5, {"dros_s_hp_rm_", "dros_s_cs_rm_", "dros_s_feco_rm_", "dros_s_co_rm_"}},
+      {"lh_thc_pitch", 0.5, {"dros_s_hp_lh_", "dros_s_cs_lh_", "dros_s_feco_lh_", "dros_s_co_lh_"}},
+      {"neck_yaw", 0.6, {"dros_s_hp_lprost", "dros_s_hp_rprost", "dros_s_co_lneck", "dros_s_co_rneck", "dros_s_jo_"}},
+      // + lifts the abdomen: at rest it hangs on its ventral stop (the passive spring does
+      // not carry its weight), so a flexing probe would not move it
+      {"abdomen_pitch", 0.6, {"dros_s_abdpp_"}},
+  };
+  for (const auto &j : joints) {
+    const int i = dof_index(j.dof);
+    const auto base = rig.window(win);
+    const std::vector<double> q_ref = body.q();
+    body.set_probe_torque(i, j.frac * kDofs[i].max_torque_model);
+    const auto test = rig.window(win);
+    std::string dq = dq_json(body, q_ref, {j.dof});
+    {  // the largest change of any other joint (mechanical coupling through the body)
+      int worst = -1;
+      double big = 0.0;
+      for (int k = 0; k < kDofCount; ++k) {
+        const double d = std::fabs(body.q()[static_cast<std::size_t>(k)] - q_ref[static_cast<std::size_t>(k)]);
+        if (k != i && !kDofs[k].kinematic && d > big) {
+          big = d;
+          worst = k;
+        }
+      }
+      if (worst >= 0)
+        dq += ",\"largest_other\":{\"" + std::string(kDofs[worst].motor) + "\":" + std::to_string(big) + "}";
+    }
+    body.set_probe_torque(i, 0.0);
+    report(senses, std::string("joint_") + j.dof, base, test, j.expect, dq);
+    rig.run(joint_rec);
+  }
+  // 2. a block raised under the left hind foot: contact and load of that leg
+  webots::Node *foot = self->getFromProtoDef("LH_TARSUS_DISTAL");
+  const double *fp = foot->getPosition();
+  const double edge = 0.004, thick = 0.004;
+  V above{fp[0], fp[1], fp[2] - 0.5 * thick - 0.0015};
+  webots::Node *block = spawn_block(robot, "STIM_FOOT", above, {edge, edge, thick}, "", false);
+  io.rescan();
+  auto raise = [&](double lift) {
+    // 0.4 s ramp up into the tarsus, then hold
+    for (int k = 1; k <= 10; ++k) {
+      move_block(block, {above[0], above[1], above[2] + lift * k / 10.0});
+      rig.run(0.04);
+    }
+  };
+  auto lower = [&] { move_block(block, above); };
+  // a tastant is compared with its solvent (water agar) under the same foot, as in
+  // tip-recording and proboscis-extension assays; the water block with the dry block
+  auto foot_trial = [&](const std::string &name, const std::string &desc,
+                        const std::vector<std::string> &expect, const char *control) {
+    std::vector<std::uint64_t> base;
+    if (control) {
+      block->getField("description")->setSFString(control);
+      io.rescan();
+      raise(0.0025);
+      base = rig.window(win);
+      lower();
+      rig.run(rec);
+    } else {
+      base = rig.window(win);
+    }
+    block->getField("description")->setSFString(desc);
+    io.rescan();
+    raise(0.0025);
+    const auto test = rig.window(win);
+    lower();
+    report(senses, name, base, test, expect);
+    rig.run(rec);
+  };
+  const char *water = "nm_substances: water=1";
+  foot_trial("foot_lh_dry", "",
+             {"dros_s_brs_lh_", "dros_s_tbt_lh_", "dros_s_cs_lh_", "dros_s_feco_lh_",
+              "dros_s_co_lh_", "dros_s_hp_lh_"},
+             nullptr);
+  // water: the tarsi carry no water (ppk28) GRN class, so only the hygroreceptors (a wet
+  // surface near the fly) may change
+  foot_trial("foot_lh_water", water, {"dros_s_hrn_"}, "");
+  foot_trial("foot_lh_sucrose", "nm_substances: sucrose=0.1 water=1",
+             {"dros_s_grn_lh_ta1_sugar", "dros_s_grn_lh_ta25_sugar"}, water);
+  foot_trial("foot_lh_caffeine", "nm_substances: caffeine=0.01 water=1",
+             {"dros_s_grn_lh_ta1_bitter", "dros_s_grn_lh_ta25_bitter"}, water);
+  // the female cuticular pheromone (7,11-HD, as on a female's cuticle) under the left fore
+  // foot against the dry block: the F cells (ppk23+ ppk25+) and Ir52 cells of that tarsus
+  // (Ir52c/d on the male only), not the 7-T (M) cells
+  if (webots::Node *fore = self->getFromProtoDef("LF_TARSUS_DISTAL")) {
+    move_block(block, {0.0, 0.0, -1.0});
+    rig.run(rec);
+    const double *p = fore->getPosition();
+    above = {p[0], p[1], p[2] - 0.5 * thick - 0.0015};
+    move_block(block, above);
+    rig.run(rec);
+    foot_trial("foot_lf_711hd", "nm_substances: chc_711hd=1",
+               {"dros_s_grn_lf_ta1_ppk23_ppk25", "dros_s_grn_lf_ta25_ppk23_ppk25",
+                "dros_s_grn_lf_ta1_ir52", "dros_s_grn_lf_ta25_ir52"},
+               "");
+  }
+  move_block(block, {0.0, 0.0, -1.0});
+  // 3. the labellum. At rest the proboscis lies folded in the head's ventral groove and the
+  //    head capsule meets a surface before the lobes do, so the probe extends the proboscis
+  //    with probe torques and then clamps it there (proboscis waxed in the extended pose,
+  //    as for tip recordings), then raises a block under the lobes' colliders until a lobe
+  //    touches it and 0.1 mm model further: a mechanical null (water against water) first,
+  //    then water against dry and sucrose against water, the substance swapped on the
+  //    block while it stays in contact.
+  webots::Node *lobe_node[2] = {self->getFromProtoDef("LABELLUM_L"),
+                                self->getFromProtoDef("LABELLUM_R")};
+  if (lobe_node[0] && lobe_node[1]) {
+    const std::vector<std::pair<const char *, double>> extend = {
+        {"rostrum_pitch", 0.8}, {"haustellum_pitch", 0.8}, {"labellum_pitch", 0.5}};
+    for (const auto &[dof, frac] : extend)
+      body.set_probe_torque(dof_index(dof), frac * kDofs[dof_index(dof)].max_torque_model);
+    rig.run(1.0);
+    // then clamp the reached pose by position control (an explicit stiff PD at the 8 ms step
+    // is unstable on these light segments, and so is clamping the lobes and the neck as well)
+    std::vector<std::string> clamped;
+    for (const auto &[dof, frac] : extend)
+      clamped.push_back(dof);
+    for (const auto &dof : clamped) {
+      const int i = dof_index(dof);
+      body.set_probe_torque(i, 0.0);
+      body.set_probe_hold(i, body.q()[static_cast<std::size_t>(i)]);
+    }
+    // centre of each lobe's capsule collider (PROTO boundingObject, lobe frame, model m)
+    const double cap[2][3] = {{9.44e-4, 3.27e-4, -7.99e-4}, {9.46e-4, -3.64e-4, -7.96e-4}};
+    V mid{0.0, 0.0, 1e9};
+    for (int k = 0; k < 2; ++k) {
+      const double *p = lobe_node[k]->getPosition(), *r = lobe_node[k]->getOrientation();
+      for (int i = 0; i < 3; ++i) {
+        const double w = p[i] + r[3 * i] * cap[k][0] + r[3 * i + 1] * cap[k][1] + r[3 * i + 2] * cap[k][2];
+        if (i < 2)
+          mid[static_cast<std::size_t>(i)] += 0.5 * w;
+        else
+          mid[2] = std::min(mid[2], w - 7e-4);  // capsule radius about 0.7 mm model
+      }
+    }
+    const double w = 0.002;
+    const V under{mid[0], mid[1], mid[2] - 0.5 * w - 0.0015};
+    webots::Node *lab = spawn_block(robot, "STIM_LAB", under, {w, 1.5 * w, w}, "", false);
+    io.rescan();
+    double touch_lift = -1.0;
+    auto lobe_touch = [&] { return io.input().lobe_contact[0] || io.input().lobe_contact[1]; };
+    auto lift_lab = [&] {
+      double lift = 0.0;
+      if (touch_lift < 0.0) {  // first approach: 0.05 mm model per step until touch
+        while (lift < 0.003 && !lobe_touch()) {
+          lift += 0.00005;
+          move_block(lab, {under[0], under[1], under[2] + lift});
+          rig.run(timestep * 1e-3);
+        }
+        touch_lift = lobe_touch() ? lift : 0.0;  // no touch: stay below (reported as 0)
+        const auto &in = io.input();
+        std::cout << "LABPROBE_INFO {\"approach_mm\":" << lift * 1e3 << ",\"lobe_touch\":["
+                  << body.labellum_contact(0) << "," << body.labellum_contact(1)
+                  << "],\"haustellum_contact\":" << in.haustellum_contact << ",\"head_contact\":"
+                  << (in.head_contact[0] || in.head_contact[1] || in.eye_contact[0] ||
+                      in.eye_contact[1])
+                  << "}" << std::endl;
+      }
+      if (touch_lift <= 0.0) {
+        move_block(lab, under);
+        rig.run(0.4);
+        return;
+      }
+      for (int k = 1; k <= 10; ++k) {
+        move_block(lab, {under[0], under[1], under[2] + (touch_lift + 0.0001) * k / 10.0});
+        rig.run(0.04);
+      }
+    };
+    const std::vector<std::string> pose = {"neck_pitch", "rostrum_pitch", "haustellum_pitch",
+                                           "labellum_pitch"};
+    auto lab_trial = [&](const std::string &name, const char *control, const char *desc,
+                         const std::vector<std::string> &expect) {
+      // the block stays on the lobes and only its substance table changes, so the contact
+      // mechanics are identical in both windows
+      lab->getField("description")->setSFString(control);
+      io.rescan();
+      lift_lab();
+      rig.run(1.5);  // let the lobes settle on the block
+      const std::vector<double> q_ref = body.q();
+      // share of each window's steps on which each lobe touched the block (and, in the test
+      // window, tasted it)
+      int base_steps = 0, base_touched[2] = {0, 0};
+      const auto base = rig.window(win, [&] {
+        ++base_steps;
+        for (int k = 0; k < 2; ++k)
+          base_touched[k] += io.input().lobe_contact[static_cast<std::size_t>(k)] ? 1 : 0;
+      });
+      lab->getField("description")->setSFString(desc);
+      io.rescan();
+      int steps = 0, touched[2] = {0, 0}, tasted[2] = {0, 0};
+      const auto test = rig.window(win, [&] {
+        ++steps;
+        for (int k = 0; k < 2; ++k) {
+          touched[k] += io.input().lobe_contact[static_cast<std::size_t>(k)] ? 1 : 0;
+          tasted[k] += io.input().lobe_substance[static_cast<std::size_t>(k)] ? 1 : 0;
+        }
+      });
+      auto share = [](int n, int of) { return n / std::max(1.0, 1.0 * of); };
+      std::ostringstream extra;
+      extra.precision(3);
+      extra << ",\"touch_lift_model_mm\":" << touch_lift * 1e3 << ",\"lobe_touch_share_base\":["
+            << share(base_touched[0], base_steps) << "," << share(base_touched[1], base_steps)
+            << "],\"lobe_touch_share\":[" << share(touched[0], steps) << ","
+            << share(touched[1], steps) << "],\"lobe_taste_share\":[" << share(tasted[0], steps)
+            << "," << share(tasted[1], steps) << "]" << dq_json(body, q_ref, pose);
+      move_block(lab, under);
+      report(senses, name, base, test, expect, extra.str());
+      rig.run(rec);
+    };
+    // mechanical null first (the same contact, the substance unchanged), so the first
+    // approach and its settling fall outside the tastant trials
+    lab_trial("labellum_null", "nm_substances: water=1", "nm_substances: water=1", {});
+    lab_trial("labellum_water", "", "nm_substances: water=1",
+              {"dros_s_grn_llab_l_water", "dros_s_grn_llab_s_water", "dros_s_grn_rlab_l_water",
+               "dros_s_grn_rlab_s_water", "dros_s_hrn_"});
+    // sucrose excites the sugar cells; its osmolarity inhibits the water cells (ppk28)
+    std::vector<std::string> sweet;
+    for (const char *site : {"dros_s_grn_llab_", "dros_s_grn_rlab_"})
+      for (const char *cls : {"l_sugar", "i_sugar", "s_sugar", "peg_sugar", "l_water", "s_water"})
+        sweet.push_back(std::string(site) + cls);
+    lab_trial("labellum_sucrose", "nm_substances: water=1", "nm_substances: sucrose=0.1 water=1",
+              sweet);
+    move_block(lab, {0.0, 0.0, -1.0});
+    for (const auto &dof : clamped)
+      body.set_probe_hold(dof_index(dof), std::nan(""));
+    rig.run(rec);
+  }
+  // 4. light in the left visual field (the world has no lights: dark eyes otherwise)
+  if (io.eyes_on()) {
+    webots::Node *head = self->getFromProtoDef("HEAD");
+    const double *ph = head->getPosition(), *rh = head->getOrientation();
+    const double d = 0.06;  // 60 mm model to the left of the head
+    const V pos{ph[0] + rh[1] * d, ph[1] + rh[4] * d, ph[2] + rh[7] * d};
+    const auto base = rig.window(win);
+    webots::Node *lamp = spawn_block(robot, "STIM_LIGHT", pos, {0.03, 0.002, 0.03}, "", true);
+    const auto test = rig.window(win);
+    report(senses, "light_left", base, test, {"dros_s_eye_l_"});
+    if (lamp)
+      lamp->remove();
+    rig.run(rec);
+  }
+  // every channel read: spikes per modality over the whole probe, and silent channels
+  const auto total1 = senses.counts();
+  std::map<std::string, std::uint64_t> per_mod;
+  std::map<std::string, int> silent;
+  for (std::size_t i = 0; i < total1.size(); ++i) {
+    const auto &ch = senses.channels()[i];
+    std::string mod = kSenseGroups[ch.group].modality;
+    mod = mod.substr(0, mod.find(':'));
+    per_mod[mod] += total1[i] - total0[i];
+    if (total1[i] == total0[i])
+      ++silent[mod];
+  }
+  std::cout << "SENSEPROBE_DONE {\"channels_read\":" << total1.size() << ",\"spikes\":{";
+  bool first = true;
+  for (const auto &[m, n] : per_mod) {
+    std::cout << (first ? "" : ",") << "\"" << m << "\":" << n;
+    first = false;
+  }
+  std::cout << "},\"silent_channels\":{";
+  first = true;
+  for (const auto &[m, n] : silent) {
+    std::cout << (first ? "" : ",") << "\"" << m << "\":" << n;
+    first = false;
+  }
+  std::cout << "},\"surfaces\":" << io.surfaces() << "}" << std::endl;
+  robot.simulationQuit(0);
+  robot.step(timestep);
+  return 0;
 }
 
 }  // namespace
@@ -225,22 +691,87 @@ int main(int argc, char **argv) {
     robot.step(timestep);
     return 0;
   }
+  const std::string type = self->getTypeName();
+  const bool male = fly_body_is_male(type);
+  FlySensesIoConfig sense_cfg = senses_io_config_from_env();
+  if (args.count("eyes"))
+    sense_cfg.eyes = arg(args, "eyes", 1.0) > 0.0;
   if (mode == "cost") {
     // one MN after another, 0.5 s each, plus a slow common ramp (ramp=0 and level=0 give
-    // the silent body: passive torque-mode cost)
+    // the silent body: passive torque-mode cost); senses=1 adds the sense organs
     const double ramp = arg(args, "ramp", 0.2);
+    std::unique_ptr<FlySensesIo> io;
+    FlySenses senses;
+    std::vector<float> frame;
+    if (arg(args, "senses", 0.0) > 0.0) {
+      io = std::make_unique<FlySensesIo>(robot, timestep, sense_cfg);
+      senses.configure(all_sense_labels(male), male);
+      std::cout << "SENSE_COST_INFO {\"channels\":" << senses.size() << ",\"eyes\":"
+                << (io->eyes_on() ? "true" : "false") << "}" << std::endl;
+    }
+    // pd=1: the muscles silent and the C++ twin of drosophila_hold_neutral mode=pd on every
+    // physical joint (tau = -pd_gain maxTorque (q - q0), capped at torque_frac maxTorque),
+    // so the sense organs can be timed on the PD stand as well
+    const bool pd = arg(args, "pd", 0.0) > 0.0;
+    const double pd_gain = arg(args, "pd_gain", 2.0), pd_frac = arg(args, "torque_frac", 0.25);
+    std::vector<double> q0;
+    std::array<double, 5> touch_tally{};
     double t = 0.0;
+    int step = 0;
     while (robot.step(timestep) != -1) {
       t += dt;
       std::fill(excitation.begin(), excitation.end(), 0.0);
-      const auto slot = static_cast<std::size_t>(t / 0.5) % excitation.size();
-      excitation[slot] = level;
-      for (auto &e : excitation)
-        e = std::max(e, ramp * (0.5 + 0.5 * std::sin(t)));
+      if (pd) {
+        if (q0.empty() && step > 0)
+          q0 = body.q();
+        for (int i = 0; i < kDofCount && !q0.empty(); ++i) {
+          if (kDofs[i].kinematic)
+            continue;
+          const double cap = pd_frac * kDofs[i].max_torque_model;
+          const double tau = -pd_gain * kDofs[i].max_torque_model *
+                             (body.q()[static_cast<std::size_t>(i)] - q0[static_cast<std::size_t>(i)]);
+          body.set_probe_torque(i, std::clamp(tau, -cap, cap));
+        }
+      } else {
+        const auto slot = static_cast<std::size_t>(t / 0.5) % excitation.size();
+        excitation[slot] = level;
+        for (auto &e : excitation)
+          e = std::max(e, ramp * (0.5 + 0.5 * std::sin(t)));
+      }
       body.step(excitation);
+      if (pd && !io)
+        ++step;
+      if (io) {
+        io->step(body, senses);
+        if (++step % 4 == 0)  // one frame per 32 ms agent step
+          senses.take(frame);
+        // which body parts touch something (share of steps, every 10 s model)
+        const auto &in = io->input();
+        int tarsi = 0;
+        for (const auto &leg : in.leg_contact)
+          tarsi += leg[kTarsusDistal] ? 1 : 0;
+        touch_tally[0] += tarsi / 6.0;
+        touch_tally[1] += in.abdomen_contact[0] || in.abdomen_contact[1] ? 1 : 0;
+        touch_tally[2] += in.terminalia_contact ? 1 : 0;
+        touch_tally[3] += in.head_contact[0] || in.head_contact[1] || in.eye_contact[0] ||
+                                  in.eye_contact[1]
+                              ? 1
+                              : 0;
+        touch_tally[4] += in.haustellum_contact || in.lobe_contact[0] || in.lobe_contact[1] ? 1 : 0;
+        if (step % 1250 == 0) {
+          std::cout << "SENSE_COST_TOUCH {\"t\":" << robot.getTime() << ",\"distal_tarsi\":"
+                    << touch_tally[0] / 1250 << ",\"abdomen\":" << touch_tally[1] / 1250
+                    << ",\"terminalia\":" << touch_tally[2] / 1250 << ",\"head\":"
+                    << touch_tally[3] / 1250 << ",\"proboscis\":" << touch_tally[4] / 1250 << "}"
+                    << std::endl;
+          touch_tally.fill(0.0);
+        }
+      }
     }
     return 0;
   }
+  if (mode == "senses")
+    return run_senses(robot, body, excitation, timestep, male, sense_cfg, args);
 
   // probe: slot -1 is the silent noise slot, then each MN alone
   const int n_dof = kDofCount;

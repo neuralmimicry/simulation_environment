@@ -26,6 +26,7 @@
 #include <webots/Supervisor.hpp>
 #include <webots/TouchSensor.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -94,6 +95,8 @@ class FlyBioBody {
   FlyLegMuscles &legs() { return legs_; }
   FlyWingMuscles &wings() { return wings_; }
   FlyProboscisMuscles &proboscis() { return proboscis_; }
+  const FlyWingMuscles &wings() const { return wings_; }
+  const FlyProboscisMuscles &proboscis() const { return proboscis_; }
   // Labellum contact (kTouchSensors order): true while the lobe's collider touches another
   // solid. Binary, no force (the sensor is a joint endPoint).
   bool labellum_contact(int lobe) const {
@@ -103,7 +106,25 @@ class FlyBioBody {
     return std::isfinite(v) && v > 0.5;
   }
   const std::vector<double> &q() const { return q_; }
+  // Joint velocity (model rad/s) and the muscle torque applied (model N m), kDofs order.
+  const std::vector<double> &qdot() const { return qdot_; }
   const std::vector<double> &torque() const { return torque_; }
+  // Probes only: an external torque on one DOF (model N m), added to the muscles' torque
+  // (deflects a joint as an experimenter's probe would). Never used by the fleet controller.
+  void set_probe_torque(int dof, double tau) {
+    if (probe_torque_.empty())
+      probe_torque_.assign(kDofCount, 0.0);
+    if (dof >= 0 && dof < kDofCount)
+      probe_torque_[static_cast<std::size_t>(dof)] = tau;
+  }
+  // Probes only: clamp one DOF at an anatomical angle by the motor's position control (a
+  // joint waxed in place, as for tip recordings); NaN releases it to torque mode.
+  void set_probe_hold(int dof, double q) {
+    if (probe_hold_.empty())
+      probe_hold_.assign(kDofCount, std::nan(""));
+    if (dof >= 0 && dof < kDofCount)
+      probe_hold_[static_cast<std::size_t>(dof)] = q;
+  }
   const WingForce &left_force() const { return force_[0]; }
   const WingForce &right_force() const { return force_[1]; }
 
@@ -130,8 +151,21 @@ class FlyBioBody {
     legs_.step(excitation, q_.data(), qdot_.data(), dt, torque_.data());
     proboscis_.step(excitation, dt, torque_.data());
     for (int i = 0; i < kDofCount; ++i)
-      if (motors_[i] && !kDofs[i].kinematic)
-        motors_[i]->setTorque(torque_[i]);
+      if (motors_[i] && !kDofs[i].kinematic) {
+        const std::size_t k = static_cast<std::size_t>(i);
+        const double hold = probe_hold_.empty() ? std::nan("") : probe_hold_[k];
+        if (std::isfinite(hold)) {
+          // a joint pushed onto its soft stop can sit past the motor's range
+          double target = hold - joint_zero(i);
+          const double lo = motors_[i]->getMinPosition(), hi = motors_[i]->getMaxPosition();
+          if (lo < hi)
+            target = std::clamp(target, lo, hi);
+          motors_[i]->setPosition(target);
+          continue;
+        }
+        const double probe = probe_torque_.empty() ? 0.0 : probe_torque_[k];
+        motors_[i]->setTorque(torque_[i] + probe);
+      }
     wings_.step(excitation, dt);
     pose_wings();
     apply_aero();
@@ -195,7 +229,7 @@ class FlyBioBody {
   std::vector<webots::Motor *> motors_;
   std::vector<webots::PositionSensor *> sensors_;
   std::vector<std::string> missing_;
-  std::vector<double> q_, q_prev_, qdot_, torque_;
+  std::vector<double> q_, q_prev_, qdot_, torque_, probe_torque_, probe_hold_;
   FlyMotorMap map_;
   FlyLegMuscles legs_;
   FlyProboscisMuscles proboscis_;

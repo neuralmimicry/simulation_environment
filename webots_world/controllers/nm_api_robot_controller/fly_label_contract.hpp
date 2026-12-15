@@ -4,7 +4,8 @@
 // Licensed under the MIT License. See LICENSE in the project root.
 #pragma once
 
-// Output labels and spike drive for the drosophila_mn_muscles_v1 contract (fly_body.hpp).
+// Output labels and spike drive for the drosophila_mn_muscles_v1 contract (fly_body.hpp), and
+// the sensory labels of drosophila_senses_v1 (fly_senses.hpp).
 //
 // The fleet binding's channel_labels file names the network's outputs in output order.
 // Accepted forms: an io_alignment file (output_channels[] with channel_index and
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -70,6 +72,56 @@ inline std::vector<std::string> parse_fly_output_labels(const nlohmann::json &do
     nodes = &doc["connectome_labels"]["output_nodes"];
   else if (doc.contains("output_nodes"))
     nodes = &doc["output_nodes"];
+  if (nodes && nodes->is_array())
+    for (const auto &node : *nodes)
+      labels.push_back(label_of(node));
+  return labels;
+}
+
+// Sensory labels of the drosophila_senses_v1 contract (fly_senses.hpp), in sensory frame
+// order: an io_alignment file (sensory_channels[] with channel_index and sensor_name, label
+// or device_port), or connectome_labels.sensory_nodes / sensory_nodes. channel_index must
+// number the channels 0..n-1, each once: a gap or a duplicate would shift every later label
+// onto the wrong input, so it is rejected (std::runtime_error).
+inline std::vector<std::string> parse_fly_sensory_labels(const nlohmann::json &doc) {
+  std::vector<std::string> labels;
+  if (doc.contains("sensory_channels") && doc["sensory_channels"].is_array()) {
+    std::map<long long, std::string> ordered;
+    long long next = 0;
+    for (const auto &ch : doc["sensory_channels"]) {
+      const long long index = ch.is_object() && ch.contains("channel_index")
+                                  ? ch["channel_index"].get<long long>()
+                                  : next;
+      if (ordered.count(index))
+        throw std::runtime_error("sensory_channels: channel_index " + std::to_string(index) +
+                                 " appears twice");
+      next = index + 1;
+      std::string label;
+      if (ch.is_object())
+        for (const char *key : {"sensor_name", "label", "device_port", "name"})
+          if (ch.contains(key) && ch[key].is_string()) {
+            label = ch[key].get<std::string>();
+            break;
+          }
+      ordered[index] = label.empty() ? label_of(ch) : label;
+    }
+    long long expect = 0;
+    for (const auto &[index, label] : ordered) {
+      if (index != expect)
+        throw std::runtime_error("sensory_channels: channel_index " + std::to_string(expect) +
+                                 " is missing (next is " + std::to_string(index) +
+                                 "); the indices must run 0.." +
+                                 std::to_string(ordered.size() - 1));
+      labels.push_back(label);
+      ++expect;
+    }
+    return labels;
+  }
+  const nlohmann::json *nodes = nullptr;
+  if (doc.contains("connectome_labels") && doc["connectome_labels"].contains("sensory_nodes"))
+    nodes = &doc["connectome_labels"]["sensory_nodes"];
+  else if (doc.contains("sensory_nodes"))
+    nodes = &doc["sensory_nodes"];
   if (nodes && nodes->is_array())
     for (const auto &node : *nodes)
       labels.push_back(label_of(node));

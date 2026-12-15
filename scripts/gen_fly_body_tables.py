@@ -3,29 +3,43 @@
 # SPDX-License-Identifier: MIT
 #
 # Licensed under the MIT License. See LICENSE in the project root.
-"""Write fly_body_tables.hpp for the DrosophilaMelanogaster muscle layer.
+"""Write fly_body_tables.hpp and fly_sense_tables.hpp for the DrosophilaMelanogaster body.
 
-Inputs (both copied from aarnn_rust and checked by check_aarnn_webots_parity.py):
-  webots_world/protos/meshes/drosophila_melanogaster/body_spec.json
-      the body's DOFs and the musculoskeletal front-leg muscles (tools/drosophila-body)
+Inputs (all copied from aarnn_rust and checked by check_aarnn_webots_parity.py):
+  webots_world/protos/meshes/drosophila_melanogaster/body_spec.json, body_spec_male.json
+      the body's DOFs, the musculoskeletal front-leg muscles and the eye model
+      (tools/drosophila-body); the male spec gives the male's passive joints and mass
+  webots_world/protos/DrosophilaMelanogaster.proto, DrosophilaMelanogasterMale.proto
+      each sex's abdomen collider (the terminalia zone of the sense organs)
   webots_world/controllers/nm_api_robot_controller/fly_data/mn_joint_map.csv
       the BANC v888 identity of the motor neurons among the network outputs
+  webots_world/controllers/nm_api_robot_controller/fly_data/sensory_channels.csv
+      the sensory channel table of the drosophila_senses_v1 contract (milestone M3)
 
-The header holds the data only; fly_body.hpp interprets it. tests.cpp re-reads both
-files and fails if the compiled tables differ from them, so rerun this script after
-either input changes:
+The headers hold the data only; fly_body.hpp and fly_senses.hpp interpret them. tests.cpp
+re-reads the files and fails if the compiled tables differ from them, so rerun this script
+after any input changes:
 
   python3 scripts/gen_fly_body_tables.py
 """
 
 import csv
 import json
+import math
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = ROOT / "webots_world/protos/meshes/drosophila_melanogaster/body_spec.json"
+SPEC_MALE = ROOT / "webots_world/protos/meshes/drosophila_melanogaster/body_spec_male.json"
+PROTOS = (ROOT / "webots_world/protos/DrosophilaMelanogaster.proto",
+          ROOT / "webots_world/protos/DrosophilaMelanogasterMale.proto")
 CSV = ROOT / "webots_world/controllers/nm_api_robot_controller/fly_data/mn_joint_map.csv"
 OUT = ROOT / "webots_world/controllers/nm_api_robot_controller/fly_body_tables.hpp"
+SENSE_CSV = ROOT / "webots_world/controllers/nm_api_robot_controller/fly_data/sensory_channels.csv"
+SENSE_OUT = ROOT / "webots_world/controllers/nm_api_robot_controller/fly_sense_tables.hpp"
+SENSE_FIELDS = ("group", "label_pattern", "n_channels", "sex", "modality", "banc_field",
+                "banc_value", "malecns_types", "confidence")
 CSV_FIELDS = ("idx", "actuator", "cell_type_banc", "manc_type", "side", "neuromere",
               "body_part_effector", "peripheral_target", "role", "command_direction",
               "mapping_confidence", "mapping_evidence")
@@ -41,6 +55,36 @@ def num(value: float) -> str:
 
 def arr(values) -> str:
     return "{" + ", ".join(num(v) for v in values) + "}"
+
+
+def abdomen_capsule(proto: Path):
+    """The ABDOMEN solid's capsule collider: centre, unit axis toward the tip (the end
+    farther from the abdomen origin) and half length including the cap, abdomen frame (m)."""
+    text = proto.read_text()
+    at = text.index("DEF ABDOMEN Solid")
+    m = re.compile(
+        r"boundingObject Group \{ children \[\s*Pose \{ translation (\S+) (\S+) (\S+) "
+        r"rotation (\S+) (\S+) (\S+) (\S+) children \[ Capsule \{ height (\S+) radius (\S+)"
+    ).search(text, at)
+    if not m:
+        raise SystemExit(f"{proto.name}: no capsule collider on ABDOMEN")
+    c = [float(v) for v in m.groups()[0:3]]
+    ax = [float(v) for v in m.groups()[3:6]]
+    ang = float(m.group(7))
+    h, r = float(m.group(8)), float(m.group(9))
+    n = math.sqrt(sum(v * v for v in ax))
+    kx, ky, kz = (v / n for v in ax)
+    # Rodrigues: the capsule's z axis (Webots R2023+) in the abdomen frame
+    cs, sn = math.cos(ang), math.sin(ang)
+    z = (0.0, 0.0, 1.0)
+    dot = kz
+    cross = (ky * z[2] - kz * z[1], kz * z[0] - kx * z[2], kx * z[1] - ky * z[0])
+    u = [z[i] * cs + cross[i] * sn + (kx, ky, kz)[i] * dot * (1 - cs) for i in range(3)]
+    half = 0.5 * h + r
+    ends = [[c[i] + sgn * half * u[i] for i in range(3)] for sgn in (1.0, -1.0)]
+    if sum(v * v for v in ends[1]) > sum(v * v for v in ends[0]):
+        u = [-v for v in u]
+    return c, u, half
 
 
 def main() -> None:
@@ -195,5 +239,124 @@ def main() -> None:
           f"{len(touch)} touch sensors, {len(rows)} MN rows")
 
 
+def write_sense_tables(spec: dict, spec_male: dict) -> None:
+    rows = list(csv.DictReader(SENSE_CSV.open(newline="")))
+    eyes = spec["eyes"]
+    om = eyes["ommatidia"]
+    passive = [d for d in spec["dofs"] if d.get("motor")]
+    passive_male = [d for d in spec_male["dofs"] if d.get("motor")]
+    if [d["motor"] for d in passive] != [d["motor"] for d in passive_male]:
+        raise SystemExit("body_spec_male.json: DOFs differ from body_spec.json")
+    tarsal = [d for d in spec["dofs"] if not d.get("motor")]
+    lines = [
+        "// SPDX-FileCopyrightText: masterkiga",
+        "// SPDX-License-Identifier: MIT",
+        "//",
+        "// Licensed under the MIT License. See LICENSE in the project root.",
+        "//",
+        "// GENERATED by scripts/gen_fly_body_tables.py from fly_data/sensory_channels.csv",
+        "// (drosophila_senses_v1; BANC v888/v626, Bates et al. 2026, and the male CNS v1.0,",
+        "// CC BY 4.0) and body_spec.json (tools/drosophila-body; NeuroMechFly v2 eye model,",
+        "// Apache-2.0). Do not edit.",
+        "#pragma once",
+        "",
+        "namespace nm_webots::fly {",
+        "",
+        "// Sensory channel groups, one per sensory_channels.csv row. label_pattern expands",
+        "// {a..b} into one label per integer (zero-padded to the width of a).",
+        "struct SenseGroup {",
+    ]
+    lines += [f"  const char *{f};" if f != "n_channels" else "  int n_channels;" for f in SENSE_FIELDS]
+    lines += ["};", f"inline constexpr int kSenseGroupCount = {len(rows)};",
+              f"inline constexpr int kSenseChannelCount = {sum(int(r['n_channels']) for r in rows)};",
+              "inline const SenseGroup kSenseGroups[kSenseGroupCount] = {"]
+    for r in rows:
+        vals = [r[f] if f != "n_channels" else None for f in SENSE_FIELDS]
+        lines.append("    {" + ", ".join(q(v) if f != "n_channels" else str(int(r[f]))
+                                          for f, v in zip(SENSE_FIELDS, vals)) + "},")
+    lines += ["};", ""]
+    lines += [
+        "// Passive joint elements (model units: N m/rad, N m s/rad) and the joint's torque scale",
+        "// (N m), kDofs order, per sex: the strain of the campaniform sensilla is the joint moment",
+        "// these and the muscles leave unbalanced, as a fraction of the torque scale.",
+        "struct DofPassive {",
+        "  double stiffness_model;",
+        "  double damping_model;",
+        "  double max_torque_model;",
+        "};",
+    ]
+    for name, dofs in (("kDofPassiveFemale", passive), ("kDofPassiveMale", passive_male)):
+        lines.append(f"inline const DofPassive {name}[{len(dofs)}] = {{")
+        for d in dofs:
+            lines.append(f"    {{{num(d['stiffness_model'])}, {num(d['damping_model'])}, "
+                         f"{num(d['max_torque_model'])}}},")
+        lines += ["};"]
+    bodies = []
+    for sp, proto, dofs_name in ((spec, PROTOS[0], "kDofPassiveFemale"),
+                                 (spec_male, PROTOS[1], "kDofPassiveMale")):
+        c, u, half = abdomen_capsule(proto)
+        bodies.append(f"    {{{q(sp['sex'])}, {num(sp['total_mass_real_g'])}, "
+                      f"{num(sp.get('length_ratio_to_female', 1.0))}, {arr(c)}, {arr(u)}, "
+                      f"{num(half)}, {dofs_name}}},")
+    lines += [
+        "",
+        "// Per-sex body constants of the sense organs (0 female, 1 male): body_spec*.json and",
+        "// each PROTO's abdomen capsule collider (abdomen frame, model m; axis toward the tip).",
+        "struct SenseBody {",
+        "  const char *sex;",
+        "  double mass_real_g;",
+        "  double length_ratio;  // body length / the female's",
+        "  double abdomen_capsule_centre[3];",
+        "  double abdomen_capsule_axis[3];",
+        "  double abdomen_capsule_half_length;  // half the height plus the cap radius",
+        "  const DofPassive *dofs;",
+        "};",
+        "inline const SenseBody kSenseBodies[2] = {",
+    ] + bodies + ["};"]
+    lines += ["", "// Passive tarsal joints (spring only; PositionSensor), leg order lf lm lh rf rm rh.",
+              "struct TarsalJoint {", "  const char *sensor;", "  const char *solid;",
+              "  double stiffness_model;", "  double damping_model;", "};",
+              f"inline constexpr int kTarsalJointCount = {len(tarsal)};",
+              "inline const TarsalJoint kTarsalJoints[kTarsalJointCount] = {"]
+    for d in tarsal:
+        lines.append(f"    {{{q(d['sensor'])}, {q(d['solid'])}, {num(d['stiffness_model'])}, "
+                     f"{num(d['damping_model'])}}},")
+    lines += ["};", ""]
+    cams = eyes["cameras"]
+    lines += [
+        "// Eye cameras (NeuroMechFly v2 poses) and the ommatidium optical axes in the Webots",
+        "// camera frame (x optical axis, y left, z up), the same for both eyes.",
+        "struct EyeCamera {",
+        "  const char *name;",
+        "  const char *def;",
+        "  double field_of_view_h_rad;",
+        "  int width;",
+        "  int height;",
+        "};",
+        f"inline constexpr int kEyeCameraCount = {len(cams)};",
+        "inline const EyeCamera kEyeCameras[kEyeCameraCount] = {",
+    ]
+    for c in cams:
+        lines.append(f"    {{{q(c['name'])}, {q(c['def'])}, {num(c['field_of_view_h_rad'])}, "
+                     f"{c['width']}, {c['height']}}},")
+    hidden = eyes["hidden_from_eyes"]
+    lines += ["};",
+              f"inline constexpr int kEyeHiddenCount = {len(hidden)};",
+              "inline const char *const kEyeHidden[kEyeHiddenCount] = {"
+              + ", ".join(q(h) for h in hidden) + "};",
+              f"inline constexpr double kOmmatidiumAcceptanceFwhmDeg = {num(eyes['acceptance_fwhm_deg'])};",
+              "struct Ommatidium {", "  double dir[3];", "  bool pale;", "};",
+              f"inline constexpr int kOmmatidiumCount = {len(om)};",
+              "inline const Ommatidium kOmmatidia[kOmmatidiumCount] = {"]
+    for o in om:
+        lines.append(f"    {{{arr(o['dir_cam'])}, {'true' if o['type'] == 'pale' else 'false'}}},")
+    lines += ["};", "", "}  // namespace nm_webots::fly", ""]
+    SENSE_OUT.write_text("\n".join(lines))
+    print(f"wrote {SENSE_OUT.relative_to(ROOT)}: {len(rows)} channel groups, "
+          f"{sum(int(r['n_channels']) for r in rows)} channels, {len(om)} ommatidia, "
+          f"{len(tarsal)} tarsal joints")
+
+
 if __name__ == "__main__":
     main()
+    write_sense_tables(json.loads(SPEC.read_text()), json.loads(SPEC_MALE.read_text()))
