@@ -138,7 +138,14 @@ without SIGTERM sends no hold, and the workers fence themselves as before.
 
 Clock: every worker may run at most WINDOW ms ahead of the slowest live one.
 A worker silent for DEAD_S seconds is dropped from the window, and its
-entities are re-adopted elsewhere from their last checkpoint.
+entities are re-adopted elsewhere from their last checkpoint. Any message
+counts as a sign of life. A worker waiting at its clock gate has nothing
+to report, so it sends ``gate_wait`` while it waits (every 0.25 s at most,
+from its gate loop between two Webots steps): one held at its gate by a
+stalled worker is never taken for silent with it, while a worker frozen
+inside Webots still goes silent. Coordinators older than the message count
+it as a sign of life too and ignore it, and workers older than it simply
+never send it, so mixed versions work either way round.
 
 World clock and worker clocks: Webots cannot set its own sim clock, and in
 real-time mode a worker behind the world never catches up. So each worker
@@ -392,7 +399,9 @@ class Worker:
         self.writer = writer
         self.t_ms = 0.0
         self.pace = 0.0
-        self.seen = time.monotonic()
+        self.seen = time.monotonic()  # the last message of any kind: the reaper's silence clock
+        self.last_msg: str | None = None  # its type, named when the worker is declared dead
+        self.gate_waits = 0  # gate_wait heartbeats heard (it waited at its clock gate)
         self.basic_ms = 8
         self.agent_ms = 32
         self.host = "?"
@@ -2100,7 +2109,12 @@ class Coordinator:
             limit = self.dead_s_of(w) if (w.reported and not w.busy) else self.busy_dead_s_of(w)
             if w.alive and now - w.seen > limit:
                 w.alive = False
-                self.event(ev="worker_dead", worker=w.wid, last_t_ms=w.t_ms)
+                # last_msg: what it sent last. "state": it went on into a
+                # step; "gate_wait": it was waiting at its gate; else a reply
+                # (a checkpoint, say). Silent since: frozen inside Webots, or
+                # cut off.
+                self.event(ev="worker_dead", worker=w.wid, last_t_ms=w.t_ms, last_msg=w.last_msg,
+                           silent_s=round(now - w.seen, 2), limit_s=limit)
                 self.start_fence(w, "silent")
         # A dead worker's bodies are re-created only once it is fenced:
         # its Webots is confirmed stopped, or its lease has run out.
@@ -2559,6 +2573,9 @@ class Coordinator:
                 "replica_ms": state.extra_ms,
                 "mode": w.mode,
                 "proto": w.proto,
+                # Heartbeats heard while it waited at its gate; 0 for a
+                # worker older than gate_wait (or one that never waited).
+                "gate_waits": w.gate_waits,
                 "faults": dict(w.faults),
             }
         live_ids = {w.wid for w in self.live()}
@@ -2877,8 +2894,17 @@ class Coordinator:
                     continue
                 if w is None:
                     continue
+                # Any message is a sign of life, gate_wait included (and any
+                # type this coordinator does not know: newer workers may send
+                # more).
                 w.seen = time.monotonic()
-                if t == "state":
+                w.last_msg = str(t)[:32]
+                if t == "gate_wait":
+                    # Waiting at its clock gate, between two Webots steps:
+                    # alive (w.seen above) with nothing to report. Its clock
+                    # has not moved, so no gate, window or pacing changes.
+                    w.gate_waits += 1
+                elif t == "state":
                     # Physics after death: a worker declared dead that still
                     # steps runs bodies that may exist elsewhere too.
                     names = set(msg["ents"])

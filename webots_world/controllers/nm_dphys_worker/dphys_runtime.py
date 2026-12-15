@@ -15,7 +15,9 @@ Pure functions with no Webots import, so they are unit-tested outside Webots
 - the guards of the worker's main loop: finite poses only (a NaN written
   to a ghost floods Webots' log), rate-limited error lines, and the
   real-time ceiling of a worker in Webots' fast mode that no coordinator
-  paces.
+  paces;
+- the wait at the clock gate, with the heartbeat that keeps a waiting
+  worker from looking silent (``gate_wait``).
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ import math
 import os
 import platform
 import re
+import time
 from dataclasses import dataclass, field
 
 # Webots R2025a segfaulted on the step after a supervisor removed a
@@ -398,6 +401,93 @@ class Gate:
     def reports_errors(self) -> bool:
         """The coordinator handles adopted/prebuilt replies with an error."""
         return self.proto >= PROTOCOL
+
+
+# Gate heartbeat. The coordinator declares a worker dead after its host's
+# dead_s of silence. A worker waiting at its clock gate has nothing to
+# report, since its clock does not move until the gate does. Until now only
+# its replies to the coordinator's checkpoint requests (every
+# --checkpoint-s, 1 s by default) kept it from looking silent, so a world
+# held up for dead_s by one stalled worker could take healthy waiters with
+# it whenever that period was not well under dead_s. A waiting worker
+# therefore says that it is waiting, {"type": "gate_wait"}, whenever it has
+# sent nothing for GATE_HEARTBEAT_S (or a quarter of its lease's dead_s, if
+# that is shorter).
+#
+# Only wait_at_gate sends it, on the agent's main thread, between two of
+# Webots' steps and between two coordinator messages. A worker blocked
+# inside Webots (in a step, or in a call such as a checkpoint's
+# exportString, because webots-bin is frozen) sends nothing and is declared
+# dead as before. Never send it from a thread (the lease watchdog or any
+# other): a thread keeps running while Webots is frozen, and would keep a
+# frozen worker looking alive.
+#
+# Every coordinator, including those older than this message, counts any
+# message from a worker as a sign of life and ignores types it does not
+# know, so it is sent whatever protocol the coordinator announced.
+GATE_HEARTBEAT_S = 0.25
+GATE_POLL_S = 0.05  # how long one wait at the gate polls the link
+GATE_RELEASE_S = 2.0  # fencing off: a coordinator silent this long releases the gate
+
+
+def gate_heartbeat_s(dead_s) -> float:
+    """Seconds between a waiting worker's gate_wait messages, for its
+    lease's dead_s (None before the first lease)."""
+    try:
+        limit = float(dead_s)
+    except (TypeError, ValueError):
+        return GATE_HEARTBEAT_S
+    if not math.isfinite(limit) or limit <= 0:
+        return GATE_HEARTBEAT_S
+    return min(GATE_HEARTBEAT_S, limit / 4.0)
+
+
+def wait_at_gate(gate: Gate, sim_ms: float, link, lease: dict, holding, scene_change, handle,
+                 clock=time.monotonic, sleep=time.sleep, log=None) -> str:
+    """Block at the clock gate, so Webots waits, until the coordinator lets
+    the worker past it.
+
+    ``link`` is the agent's coordinator link: connected(), ensure(),
+    poll(timeout) (the messages that arrived), send(msg), and last_rx and
+    last_tx, the monotonic times of the last message received and sent.
+    ``lease`` holds the lease's "fence" and "dead_s". ``holding()``: a lease
+    hold is on (a planned coordinator restart), so the worker waits at its
+    gate, reconnecting, even with no link. ``scene_change()``: a scene change
+    is pending, and it needs one step. ``handle(msg)`` applies one
+    coordinator message; a gate message moves the gate.
+
+    While it waits, connected, the worker sends gate_wait whenever it has
+    sent nothing for gate_heartbeat_s (see "Gate heartbeat" above).
+
+    Returns why the wait ended: "open" (the gate does not block, or the link
+    is gone with no hold, and the worker runs free), "scene" (a scene change
+    takes its one step past the window gate; never past the wall cap) or
+    "released" (fencing off, and the coordinator silent for GATE_RELEASE_S).
+    """
+    while (link.connected() or holding()) and gate.blocks(sim_ms):
+        if not link.connected():
+            link.ensure()
+            if not link.connected():
+                sleep(GATE_POLL_S)
+            continue
+        if clock() - link.last_tx >= gate_heartbeat_s(lease.get("dead_s")):
+            link.send({"type": "gate_wait"})
+        for msg in link.poll(GATE_POLL_S):
+            handle(msg)
+        if scene_change() and gate.scene_step_ok(sim_ms):
+            # A scene change needs one step to take effect, and a busy worker
+            # must take that step to finish: waiting at the gate here would
+            # hold it busy until the other workers' gates move, and when they
+            # are busy too the whole world stops. The overshoot is a single
+            # agent step per change. The wall cap is never overshot: it moves
+            # with the wall clock alone, so waiting for it stops nothing.
+            return "scene"
+        if not lease.get("fence") and clock() - link.last_rx > GATE_RELEASE_S:
+            if log is not None:
+                log(f"coordinator silent for {GATE_RELEASE_S:g} s; releasing the clock gate")
+            gate.release()
+            return "released"
+    return "open"
 
 
 def import_last(children, wbt: str):

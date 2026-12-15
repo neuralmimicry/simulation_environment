@@ -130,6 +130,21 @@ In short:
   Gail job starts, a longer one (for example 8 s) keeps a stall from
   becoming a fence, at the price of a slower recovery when the worker
   really is gone.
+- **Silence means frozen, not waiting.** Any message from a worker counts
+  as a sign of life. A worker held at its clock gate by a stalled one has
+  nothing to report, so it sends `gate_wait` whenever it has sent nothing
+  for 0.25 s (or a quarter of its lease's `dead_s`, if shorter). Before,
+  only its replies to the coordinator's checkpoint requests (every
+  `--checkpoint-s`, 1 s by default) kept a waiter from looking silent, so a
+  checkpoint period near or above `dead_s` let one stalled worker take the
+  waiters with it. The heartbeat comes only from the agent's gate loop, on
+  its main thread between two Webots steps, never from a thread: a worker
+  frozen inside Webots (a step, or a call such as a checkpoint's export)
+  still goes silent and is declared dead `dead_s` after its last message,
+  as before. `worker_dead` names what the worker sent last (`last_msg`:
+  `state` means it went on into a step, `gate_wait` that it was waiting at
+  its gate), how long it was silent and the limit; `/status` counts each
+  worker's heartbeats (`gate_waits`).
 - **Single-island bound.** If the bottleneck worker holds a single island,
   the status names it (`bound_by`), because more workers cannot help.
 - **Aborted handoffs.** One handoff runs at a time, so a stuck one would
@@ -760,6 +775,15 @@ coordinator goes down this list:
   counts the recoveries that waited next to `unhosted`
   (`recoveries_deferred`: events, ended, outcomes, longest wait, and the
   bodies still waiting at the window's end).
+
+**Gate heartbeat and mixed versions.** `gate_wait` needs no protocol
+number. Every coordinator since the first dphys release, this one included,
+counts any message from a worker as a sign of life and ignores types it
+does not know, so a new worker sends it whatever its coordinator announced.
+An older worker never sends it, and a new coordinator judges it as before.
+The usual order (coordinator first, then workers) is fine, and so is the
+reverse. A rollout is complete when every worker that has waited at its
+gate shows `gate_waits` above 0 in `/status`.
 
 **Protocol and deploy order.** Refused-import replies (`adopted` and
 `prebuilt` with an error), `lost` reports and adopts from the world default
