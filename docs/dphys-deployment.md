@@ -703,7 +703,8 @@ answer, its adopt times out and its prebuild slot expires after 60 s. This
 coordinator sends retries and world-default adopts only to protocol 2
 workers. Even so, **deploy the coordinator first, or together with the
 workers**, never workers first: mixed versions work, but the new recovery
-needs both sides.
+needs both sides. `/status` shows each worker's `proto`, and the `hello`
+event names it: after a rollout every worker should show 2.
 
 **Parked replicas.** A replica parked in its garage still runs physics: a
 props-only worker spent 43 % of its CPU on an awake NAO replica (15 December

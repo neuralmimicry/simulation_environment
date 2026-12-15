@@ -2741,6 +2741,8 @@ class ProtocolTest(QuietTest):
             await new.send({"type": "hello", "worker": "w0", "host": "a", "own_applied": True, "proto": 2})
             await old.send({"type": "hello", "worker": "w1", "host": "b", "own_applied": True})
             self.assertEqual((c.workers["w0"].proto, c.workers["w1"].proto), (2, 1))
+            workers = c.status_doc()["workers"]
+            self.assertEqual((workers["w0"]["proto"], workers["w1"]["proto"]), (2, 1))
             for link in (new, old):
                 leases = [m for m in link.writer.sent if m["type"] == "lease"]
                 self.assertEqual(leases[-1]["proto"], co.PROTOCOL)

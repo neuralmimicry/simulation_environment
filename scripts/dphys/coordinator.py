@@ -2075,6 +2075,7 @@ class Coordinator:
                 "replicas": sorted(self.replicas.get(w.wid, set())),
                 "replica_ms": state.extra_ms,
                 "mode": w.mode,
+                "proto": w.proto,
                 "faults": dict(w.faults),
             }
         live_ids = {w.wid for w in self.live()}
