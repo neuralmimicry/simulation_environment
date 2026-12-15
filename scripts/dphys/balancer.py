@@ -148,6 +148,9 @@ class Unit:
     max_step_ms: int = REFERENCE_STEP_MS
     movable: bool = True
     pinned: str | None = None
+    # Workers that refused to import one of its bodies recently (a PROTO
+    # their engine or world lacks): never planned there.
+    avoid: tuple[str, ...] = ()
 
 
 @dataclass
@@ -263,7 +266,9 @@ class Balancer:
 
     @staticmethod
     def step_ok(unit: Unit, w: WorkerState) -> bool:
-        return w.basic_ms <= unit.max_step_ms
+        """The worker can host the island: its physics step is fine enough,
+        and it has not refused one of the island's bodies."""
+        return w.basic_ms <= unit.max_step_ms and w.wid not in unit.avoid
 
     def observe(self, w: WorkerState, cost_ms: float, measured_ms_per_step: float) -> float:
         """Learn a worker's speed correction from a measured step time.
