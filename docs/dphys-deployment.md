@@ -428,13 +428,43 @@ coordinator-extra.json`, both written from the role's variables:
   "cells": [...], "cell_worker": {...}, "initial_owner": {...},
   "hosts": {"sm01": {"enabled": false}, "sm00": {"max_share": 0.5}},
   "balancer": {"hysteresis": 0.15, "cooldown_s": 30, "max_moves": 1},
-  "kind_costs_ms": {"nao": 4.4, "fly": 20.0, "worm": 4.0, "fish": 1.5, "prop": 0.05},
-  "pins": {"AARNN_NETWORK_SHARED_SNN": "w0"}
+  "kind_costs_ms": {"nao": 4.4, "fly": 6.5, "worm": 5.8, "fish": 1.5, "prop": 0.05},
+  "pins": {"AARNN_NETWORK_SHARED_SNN": "w0"},
+  "world": {"id": "<sha256>", "file": "dphys_world.wbt", "protos": [...], "importable": [...]}
 }
 ```
 
 - `kind_costs_ms` must be measured again on R2027a. Run one body per
-  worker (`NM_DPHYS_OWN`) on sm00 and on qc04.
+  worker (`NM_DPHYS_OWN`) on sm00 and on qc04, in fast mode (real-time
+  mode floors a worker's step at `basic_ms`, so it cannot measure a body
+  cheaper than that).
+  - The defaults (`balancer.py`, `DEFAULT_COSTS_MS`) are those above, in
+    reference-core (sm01) CPU ms per 8 ms physics step, plus the balancer's
+    per-worker `base_ms` (1.3, the empty-worker floor). A profile's CPU ms
+    per 32 ms agent step on a host converts as: subtract the floor, divide
+    by the 4 physics steps and by the host's cost ratio to sm01 (qc03 1.27
+    for a whole fly worker, 1.23 for the LCP alone).
+  - 15 December profile (R2027a, CPU per agent step): fly 31.2 ms on sm01
+    and 39.6 ms on qc03, worm 35.6 ms and a NAO with three props 27.2 ms on
+    qc03, an empty worker 6.4 ms on qc03. That gives fly 6.5, worm 5.8 (was
+    4.0) and a floor of 1.3 (was 0.1); the NAO's 4.0 is within 10 % of the
+    4.4 measured on sm01, which stays.
+  - The fly default was 20 ms, measured for the legacy connectome flies
+    (`DrosophilaBancRobot`, `DrosophilaFafbRobot`). With the bio flies the
+    worlds place now, 20 ms drove every loaded worker's speed correction to
+    its 2.0 ceiling in the 15 December soak, and the balancer then planned no
+    moves. A world that still places a legacy fly sets
+    `kind_costs_ms: {"fly": 20}` (the role's `webots_dphys_kind_costs_ms`).
+  - Real-time mode cannot measure these: R2027a's real-time step timer
+    fires every 8 ms, and a step whose controllers have not answered by a
+    tick waits for the next one, so every physics step costs whole ticks
+    (the female fly 16 ms of wall time for 9.9 ms of CPU; `step_ms` is a
+    staircase). Fast mode measures CPU.
+- `world` (written by `make_trial_config.py`, never by `--extra`) names
+  the worker world: a hash of the world file and of every PROTO it declares
+  (local PROTO files by content, and the PROTOs they declare in turn;
+  remote ones by URL), with the PROTOs it declares and those a worker may
+  import. The coordinator's state file records it (state identity, below).
 - **Speed.** Interleaved A/B runs found no meaningful per-core regression
   on either architecture. Both used `nao_active` with `--cpus=2`, nice 10
   and `--mode=fast`, and the NAO end positions were identical:
@@ -521,6 +551,112 @@ as long as the world had already run: the world froze. Now:
   so a body handed between workers with different offsets jumps in phase
   once (synthetic load only). Production controllers must not compare
   their sim time across workers.
+
+**Wall pacing (fast mode).** Webots' real-time mode never makes up a stall,
+and workers tied together by the window each lose time on every jitter: the
+15 December soak ran at a world pace of 0.95 with every worker empty, under
+the 0.98 bar. Workers may instead run Webots in fast mode while the
+coordinator paces the world:
+- Every gate is also capped by the wall line, which advances one sim ms per
+  wall ms. A worker's cap is the line minus its agent step, so a step it
+  may start ends at or before the line: no worker ever runs ahead of real
+  time, and one that fell behind catches up at full speed.
+- The line is anchored at the window base when pacing starts: at a
+  coordinator start, or once workers come back after every worker left. A
+  restarted coordinator therefore never bursts to make up its downtime
+  (`pace_anchor` event).
+- Catch-up is bounded: when the window base falls more than
+  `--pace-debt-ms` (default `--max-lag-ms`, 500 ms) behind the line, the
+  line moves back to it. A 2 s stall makes up 0.5 s at full speed and
+  gives up 1.5 s; `pace_slide` events (`stage` `start` and `end`, with
+  `slid_ms`) log what was given up.
+- Workers name their Webots mode in their hello. `--pace auto` (the
+  default) paces the world whenever a live worker is not in real-time
+  mode; `--pace wall` always. A fast worker is never run without the cap,
+  and a worker in fast mode that no coordinator caps (none yet, the link
+  lost without a lease, a gate released after a silence) holds itself to
+  real time with the same bound (`NM_DPHYS_MAX_DEBT_MS`, 500).
+- A world of real-time workers is not paced and runs exactly as before.
+- `basicTimeStep`, the agent step and the sensor periods do not change.
+  Waiting at the wall cap is not a world hold (`world_hold` counts the
+  window gate alone).
+- `world_pace` stays sim seconds per wall second of the slowest worker in
+  the window. `/status` adds each worker's `mode` and a `pacing` block
+  (`on`, `line_ms`, `debt_ms`, `slides`, `slid_ms`); `/metrics` adds
+  `dphys_wall_debt_ms` and `dphys_pace_slid_ms_total`; the `report` event
+  adds `wall_debt_ms`.
+- To use it, the swarmhpc role sets `webots_dphys_mode: fast` (it is
+  `realtime` today; not changed here). Fast mode also removes the
+  real-time timer's tick rounding (each physics step a whole number of 8 ms
+  ticks: 24 ms lost per 32 ms step for the female fly in the 15 December
+  profile, 9-10 ms for the male fly, the worm and the NAO) and lets
+  `step_ms` measure CPU.
+- Cost: in fast mode Webots' main loop never sleeps. While it waits for a
+  controller, the agent at its gate included, it polls again at once (a
+  0 ms step timer, `WbSimulationWorld::modeChanged`), so each fast worker
+  keeps one core busy: 99.9 % per `webots-bin` in a laptop trial whose
+  physics needed about 1 %. Real-time workers do not spin. Pausing the
+  simulation from the agent while it waits (`simulationSetMode`) was tried
+  and is worse (274 % CPU per Webots, `step_ms` from 0.4 to 14 ms), so the
+  fix belongs in the engine: in fast mode, wait for the controllers'
+  requests as paused and step modes already do (`retryStepLater`) instead
+  of polling. Until then, a host that shares its cores (sm01 with Gail)
+  can keep its workers in real-time mode: mixed modes are paced together.
+
+**State identity.** The state file records the `world` block of the
+config it was saved with (state version 2). A state saved for another world
+(a changed world file, a PROTO renamed, dropped or no longer importable, a
+PROTO file edited), a version 1 state (no identity), or an unreadable file
+is never restored: it is moved aside, beside itself
+(`coordinator-state.json.stale-<UTC time>`), a `state_stale`,
+`state_version_mismatch` or `state_unreadable` event says why (for a stale
+state: the PROTOs and importable PROTOs gone and new, and the bodies whose
+checkpoints were set aside), and the coordinator starts from the config. On
+15 December a state from the previous world was restored after a redeploy:
+its checkpoints named PROTOs the new world no longer declared importable,
+and every import failed. The first start after this change archives the
+existing version 1 state, once, by design.
+
+**Failed imports and lost nodes.** An import Webots refuses creates
+nothing. The worker checks that the scene really grew (before, a refused
+import took the root's previous last node as the body, whose handle went
+invalid later and flooded the log with NaN poses), and answers `adopted`
+with an error:
+- the coordinator drops the checkpoint that failed (`import_failed`,
+  `checkpoint_dropped`: it would fail on every worker of this world) and
+  places the body again from the copy in that worker's own world file
+  (`adopt` with source `default`, event `default_restore`);
+- if a live worker reports holding the body, that copy keeps it instead
+  (`body_found`); if the default fails too, the body is unhosted
+  (`body_unrecoverable`), never owned by a worker that cannot see it;
+- a refused prebuild leaves no replica and is not retried with the same
+  checkpoint, nor within 60 s (`prebuild_failed`);
+- a worker drops an owned body whose node handle has gone invalid and
+  reports it (`lost`, then `body_lost`); an owner that has not reported a
+  body it owns, with no handoff or import of it in flight, for
+  `--missing-grace-s` (10 s) loses it (`owner_missing`). Either way it is
+  re-created like any unhosted body.
+- Workers never write a non-finite pose to a ghost, nor report one; the
+  coordinator never stores one, nor restores one from the state file.
+  Errors that can repeat every step are logged at most once per
+  `NM_DPHYS_LOG_EVERY_S` (10 s) per body, with the count held back, and
+  the worker's counters (`faults`: `import_failed`, `ghost_import_failed`,
+  `lost_node`, `pose_nonfinite`, `ghost_nonfinite`) are in its state
+  reports and `/status`.
+- `soak_summary.py` fails a soak with any import refused for real
+  (`no_failed_imports`; a refusal of an import cancelled meanwhile is
+  `stale` and does not count) and lists the stale states archived.
+
+**Parked replicas.** A replica parked in its garage still runs physics: a
+props-only worker spent 43 % of its CPU on an awake NAO replica (15 December
+profile). Where the engine has the Webots fork's supervisor call to pause a
+body's physics (`Node.pausePhysics()` and `Node.resumePhysics()`, wrapping
+`WbSolid::pausePhysics` and `resumePhysics`), the worker pauses a replica
+once it is parked (a swap release or a prebuild) and resumes it at its
+swap-in, before its velocities are set, since resuming zeroes them. On an
+engine without the call nothing changes; `NM_DPHYS_PAUSE_REPLICAS=0` turns
+it off. The balancer still counts replicas at `--replica-cost`: lower it
+once paused replicas are measured.
 
 ## Quiet restarts
 

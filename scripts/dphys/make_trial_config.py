@@ -11,10 +11,19 @@ worker (a deployment renders one for its own workers). --exclude leaves out
 bodies the world does not have (a soak world drops the shared NAO). --extra
 merges a JSON object into the config's top level: host policies, balancer
 settings, pins and body costs, as a deployment renders them.
+
+The config's "world" block names the world the coordinator runs: a hash of
+the world file and of every PROTO it declares (local PROTO files by content,
+and the PROTOs they declare in turn; remote ones by URL), the PROTOs it
+declares and those a supervisor may import. The coordinator's state file
+records it and is never restored into another world (coordinator.py, "State
+identity").
 """
 
 import argparse
+import hashlib
 import json
+import os
 import re
 
 PROPS = ["NM_PLAY_BALL_RED", "NM_PLAY_BALL_YELLOW", "NM_PLAY_BALL_BLUE", "NM_PLAY_BLOCK_WHITE",
@@ -72,6 +81,58 @@ def positions(world):
         if m:
             pos[d] = [float(m.group(i)) for i in (1, 2, 3)]
     return pos
+
+
+EXTERNPROTO_RE = re.compile(r'^[ \t]*(IMPORTABLE[ \t]+)?EXTERNPROTO[ \t]+"([^"]+)"', re.M)
+
+
+def proto_name(url):
+    base = url.rstrip("/").rsplit("/", 1)[-1]
+    return base[:-len(".proto")] if base.endswith(".proto") else base
+
+
+def world_identity(world):
+    """What a coordinator state saved in this world must match.
+
+    id: sha256 over the world file's bytes and, in declaration order, every
+    PROTO it declares: a remote one (https://, webots://) by its URL, a local
+    one by its path and content, and the PROTOs a local one declares, in
+    turn. A changed world file, a PROTO renamed, dropped or no longer
+    importable, or a PROTO file edited, gives another id.
+    """
+    path = os.path.abspath(world)
+    with open(path, "rb") as f:
+        data = f.read()
+    digest = hashlib.sha256(b"world\0" + data)
+    seen = set()
+
+    def walk(text, here):
+        for m in EXTERNPROTO_RE.finditer(text):
+            url = m.group(2)
+            remote = re.match(r"^[a-z][a-z0-9+.-]*://", url) is not None
+            local = None if remote else os.path.normpath(os.path.join(here, url))
+            key = url if remote else local
+            if key in seen:
+                continue
+            seen.add(key)
+            digest.update(b"proto\0" + url.encode() + b"\0")
+            if local is None:
+                continue
+            try:
+                with open(local, "rb") as f:
+                    body = f.read()
+            except OSError:
+                digest.update(b"missing\0")
+                continue
+            digest.update(hashlib.sha256(body).digest())
+            walk(body.decode("utf-8", "replace"), os.path.dirname(local))
+
+    text = data.decode("utf-8", "replace")
+    walk(text, os.path.dirname(path))
+    declared = [(bool(m.group(1)), proto_name(m.group(2))) for m in EXTERNPROTO_RE.finditer(text)]
+    return {"id": digest.hexdigest(), "file": os.path.basename(path),
+            "protos": sorted({n for _, n in declared}),
+            "importable": sorted({n for imp, n in declared if imp})}
 
 
 def load_layout(arg):
@@ -134,7 +195,7 @@ def main(argv=None):
         patrols[name] = [float(a), float(b), {"x": 0, "y": 1}[axis], float(lo), float(hi), float(speed)]
     cfg = {"cells": CELLS, "cell_worker": layout, "initial_owner": owner, "drives": drives,
            "seeks": seeks, "patrols": patrols,
-           "start_pos": pos}
+           "start_pos": pos, "world": world_identity(args.world)}
     if args.extra:
         with open(args.extra) as f:
             extra = json.load(f)

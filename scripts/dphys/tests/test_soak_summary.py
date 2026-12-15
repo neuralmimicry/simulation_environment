@@ -247,6 +247,24 @@ class SoakSummaryTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertFalse(s["criteria"]["no_lost_bodies"])
 
+    def test_a_failed_import_fails_and_stale_states_are_listed(self) -> None:
+        events, perturb = soak()
+        events.append({"ev": "state_stale", "t": T0 + 2, "archived": "/x/state.json.stale-1",
+                       "saved_world": "a" * 64, "world": "b" * 64})
+        # A refusal of an import cancelled meanwhile is no loss.
+        events.append({"ev": "import_failed", "t": T0 + 60, "name": "NM_PLAY_BALL_RED", "worker": "w1",
+                       "source": "checkpoint", "err": "import failed", "stale": True})
+        rc, s = self.run_cli(events, perturb)
+        self.assertEqual(rc, 0, s["criteria"])
+        self.assertEqual(s["failed_imports"], [])
+        self.assertEqual([x["ev"] for x in s["stale_states"]], ["state_stale"])
+        events.append({"ev": "import_failed", "t": T0 + 3600, "name": "NM_PLAY_BALL_RED", "worker": "w1",
+                       "source": "checkpoint", "err": "import failed", "stale": False})
+        rc, s = self.run_cli(events, perturb)
+        self.assertEqual(rc, 1)
+        self.assertFalse(s["criteria"]["no_failed_imports"])
+        self.assertEqual(s["failed_imports"][0]["name"], "NM_PLAY_BALL_RED")
+
     def test_a_stall_that_never_catches_up_shows_a_deficit(self) -> None:
         events, perturb = soak()
         stall = perturb[-1]["t"]

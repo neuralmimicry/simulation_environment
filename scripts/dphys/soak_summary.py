@@ -38,6 +38,9 @@ Measured:
   the deliberate kill or of a logged worker restart of that worker;
   duplicate bodies, unhosted bodies,
   adoption timeouts;
+- failed imports: an import Webots refused (import_failed, not stale) is
+  never expected (a checkpoint of a PROTO the world does not declare
+  importable); state files archived as stale at a start are counted;
 - ghosts: merged-view checks with a ghost node or a robot shown twice; a
   view file that is empty, not JSON, or holds no model (the check never saw
   the merged scene) is a failed check, not a crash;
@@ -228,6 +231,7 @@ def summarise(events: list[dict], views: list[dict], perturbations: list[dict], 
     bodies: set[str] = set()
     reports = []
     handoffs, aborts, fences, dups, unhosted, adopt_timeouts, lost = [], [], [], [], [], [], []
+    failed_imports, stale_states = [], []
     already = 0
     webots_restarts = []
     starts = []
@@ -273,6 +277,10 @@ def summarise(events: list[dict], views: list[dict], perturbations: list[dict], 
             unhosted.append(e)
         elif ev == "adopt_timeout":
             adopt_timeouts.append(e)
+        elif ev == "import_failed" and not e.get("stale"):
+            failed_imports.append(e)
+        elif ev in ("state_stale", "state_version_mismatch"):
+            stale_states.append(e)
         elif ev == "body_lost":
             lost.append({**e, "expected": expected(e["t"], None)})
 
@@ -371,6 +379,10 @@ def summarise(events: list[dict], views: list[dict], perturbations: list[dict], 
                    for f in fences],
         "webots_restarts": webots_restarts,
         "bodies_lost": [{k: x.get(k) for k in ("t", "name", "why", "expected")} for x in lost],
+        "failed_imports": [{k: x.get(k) for k in ("t", "name", "worker", "source", "err")}
+                           for x in failed_imports],
+        "stale_states": [{k: x.get(k) for k in ("t", "ev", "archived", "saved_world", "world")}
+                         for x in stale_states],
         "duplicate_bodies": len(dups),
         "duplicate_episodes": duplicate_episodes(dups),
         "unhosted_events": len(unhosted),
@@ -419,6 +431,7 @@ def verdicts(s: dict, *, min_hours: float, min_handoffs: int, min_planned_restar
         "fences_only_after_kill": all(f["expected"] for f in s["fences"]),
         "webots_restarts_only_when_planned": all(x["expected"] for x in s["webots_restarts"]),
         "no_lost_bodies": all(x["expected"] for x in s["bodies_lost"]),
+        "no_failed_imports": not s.get("failed_imports"),
         "no_adopt_timeouts": s["adopt_timeouts"] == 0,
         "stalls_recorded": s.get("stalls", 0) >= expected_stalls,
         "driver_clean": not s.get("driver_errors"),

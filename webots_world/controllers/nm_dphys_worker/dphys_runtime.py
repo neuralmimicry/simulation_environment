@@ -11,12 +11,17 @@ Pure functions with no Webots import, so they are unit-tested outside Webots
 - the worker's architecture, CPUs and memory as its cgroup sees them;
 - a small exponentially weighted mean for the step-time report;
 - the lease hold that lets a worker outlive a planned coordinator restart,
-  and the messages still readable from a link that has just failed.
+  and the messages still readable from a link that has just failed;
+- the guards of the worker's main loop: finite poses only (a NaN written
+  to a ghost floods Webots' log), rate-limited error lines, and the
+  real-time ceiling of a worker in Webots' fast mode that no coordinator
+  paces.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import platform
 import re
@@ -223,3 +228,86 @@ def salvage(sock, buf: bytes = b"", limit: int = 64) -> tuple[list[dict], bytes]
             except ValueError:
                 continue
     return out, buf
+
+
+# Webots' simulation modes (Supervisor.SIMULATION_MODE_*), as the worker
+# names its mode in its hello.
+SIMULATION_MODES = {0: "pause", 1: "realtime", 2: "fast"}
+
+
+def mode_name(mode: int | None) -> str:
+    return SIMULATION_MODES.get(mode, "unknown") if mode is not None else "unknown"
+
+
+def finite_vec(values, size: int = 3) -> list[float] | None:
+    """The first ``size`` values as floats if they are all finite, else None.
+
+    Webots answers a pose query on an invalid node, and a body whose physics
+    blew up, with NaN. Such a value is never written to a ghost (Webots logs
+    every NaN set, about 15 lines/s per worker in the 15 December soak) nor
+    reported to the coordinator."""
+    try:
+        out = [float(v) for v in list(values)[:size]]
+    except (TypeError, ValueError):
+        return None
+    if len(out) < size or not all(math.isfinite(v) for v in out):
+        return None
+    return out
+
+
+@dataclass
+class RateLimit:
+    """At most one line per key every ``interval_s``; the lines held back
+    in between are counted and reported with the next one."""
+
+    interval_s: float = 10.0
+    last: dict[str, float] = field(default_factory=dict)
+    held: dict[str, int] = field(default_factory=dict)
+
+    def allow(self, key: str, now: float) -> int | None:
+        """None to stay quiet; else how many lines were held back since the
+        last one for this key."""
+        if now - self.last.get(key, -math.inf) < self.interval_s:
+            self.held[key] = self.held.get(key, 0) + 1
+            return None
+        self.last[key] = now
+        return self.held.pop(key, 0)
+
+
+@dataclass
+class RealTimeGuard:
+    """The real-time ceiling of a worker in Webots' fast mode.
+
+    A coordinator that paces the world sends each worker a wall cap with its
+    clock gate, so nothing runs ahead of real time. When none does (no
+    coordinator yet, the link lost without a lease, a gate released after a
+    silence, or a coordinator too old to pace), the worker paces itself: a
+    step from sim time t to t + step may start only once t + step <= the
+    line, which advances one sim ms per wall ms from where the guard was
+    anchored. A worker that fell behind the line (a stall) catches up as
+    fast as it can, by at most ``max_debt_ms``: further behind, the line is
+    moved back to it, so a long stall is never made up in a burst.
+    """
+
+    max_debt_ms: float = 500.0
+    anchor_sim_ms: float | None = None
+    anchor_wall: float = 0.0
+
+    def reset(self) -> None:
+        self.anchor_sim_ms = None
+
+    def line(self, now: float) -> float | None:
+        if self.anchor_sim_ms is None:
+            return None
+        return self.anchor_sim_ms + (now - self.anchor_wall) * 1000.0
+
+    def wait_s(self, sim_ms: float, step_ms: float, now: float) -> float:
+        """Seconds to wait before a step of ``step_ms`` from ``sim_ms``."""
+        line = self.line(now)
+        if line is None or line - sim_ms > self.max_debt_ms:
+            # First use, or too far behind: (re)anchor where the worker is,
+            # or max_debt_ms ahead of it.
+            ahead = 0.0 if line is None else self.max_debt_ms
+            self.anchor_sim_ms, self.anchor_wall = sim_ms + ahead, now
+            line = sim_ms + ahead
+        return max(0.0, (sim_ms + step_ms - line) / 1000.0)

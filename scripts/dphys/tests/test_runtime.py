@@ -157,3 +157,66 @@ class SalvageTest(unittest.TestCase):
         worker, _ = self.pair()
         worker.close()
         self.assertEqual(rt.salvage(worker, b"x"), ([], b"x"))
+
+
+class Guards(unittest.TestCase):
+    def test_mode_name(self) -> None:
+        self.assertEqual([rt.mode_name(m) for m in (0, 1, 2, 7, None)],
+                         ["pause", "realtime", "fast", "unknown", "unknown"])
+
+    def test_finite_vec(self) -> None:
+        self.assertEqual(rt.finite_vec((1, 2, 3)), [1.0, 2.0, 3.0])
+        self.assertEqual(rt.finite_vec([1, 2, 3, 4], size=4), [1.0, 2.0, 3.0, 4.0])
+        for bad in ([float("nan"), 0, 0], [0, float("inf"), 0], [0, 0], None, ["a", 0, 0]):
+            self.assertIsNone(rt.finite_vec(bad), bad)
+
+    def test_rate_limit_counts_what_it_held_back(self) -> None:
+        q = rt.RateLimit(interval_s=10.0)
+        self.assertEqual(q.allow("a", 0.0), 0)
+        self.assertIsNone(q.allow("a", 1.0))
+        self.assertIsNone(q.allow("a", 9.0))
+        self.assertEqual(q.allow("b", 9.0), 0)  # keys are independent
+        self.assertEqual(q.allow("a", 10.0), 2)
+        self.assertIsNone(q.allow("a", 11.0))
+        self.assertEqual(q.allow("a", 25.0), 1)
+
+
+class RealTimeGuardTest(unittest.TestCase):
+    def test_first_step_waits_one_step_then_follows_the_wall_clock(self) -> None:
+        g = rt.RealTimeGuard(max_debt_ms=500.0)
+        self.assertAlmostEqual(g.wait_s(1000.0, 32.0, 50.0), 0.032)
+        self.assertAlmostEqual(g.wait_s(1000.0, 32.0, 50.032), 0.0)
+        self.assertAlmostEqual(g.wait_s(1032.0, 32.0, 50.040), 0.024)
+
+    def test_behind_it_runs_free_but_makes_up_at_most_max_debt(self) -> None:
+        g = rt.RealTimeGuard(max_debt_ms=500.0)
+        g.wait_s(0.0, 32.0, 0.0)
+        # 2 s stalled at sim 32: the line moves back to 500 ms ahead.
+        self.assertEqual(g.wait_s(32.0, 32.0, 2.0), 0.0)
+        self.assertAlmostEqual(g.line(2.0), 532.0)
+        sim, now = 32.0, 2.0
+        while g.wait_s(sim, 32.0, now) == 0.0:  # free running, no wall time passes
+            sim += 32.0
+        self.assertLessEqual(sim, 532.0)
+        self.assertGreater(sim, 532.0 - 32.0)
+
+    def test_reset_re_anchors(self) -> None:
+        g = rt.RealTimeGuard()
+        g.wait_s(0.0, 32.0, 0.0)
+        g.reset()
+        self.assertIsNone(g.line(100.0))
+        self.assertAlmostEqual(g.wait_s(5000.0, 32.0, 100.0), 0.032)  # no burst after a gap
+
+    def test_never_ahead_of_the_wall_clock(self) -> None:
+        import random
+        rnd = random.Random(3)
+        g = rt.RealTimeGuard(max_debt_ms=500.0)
+        sim, now = 0.0, 0.0
+        g.wait_s(sim, 32.0, now)
+        start_sim, start_wall = g.anchor_sim_ms, g.anchor_wall
+        for _ in range(5000):
+            now += rnd.choice([0.0, 0.001, 0.004, 0.02, 0.3])  # step costs, stalls
+            wait = g.wait_s(sim, 32.0, now)
+            now += wait
+            sim += 32.0
+            self.assertLessEqual(sim, start_sim + (now - start_wall) * 1000.0 + 1e-6)
