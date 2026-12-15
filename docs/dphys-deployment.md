@@ -655,26 +655,51 @@ coordinator goes down this list:
    `migrate_abort` with `why` `fallback import refused`).
 3. While the coordinator stops (lease hold), the checkpoint is kept and the
    body is left unhosted for the next coordinator (`recovery_deferred`).
-4. The checkpoint is retried on a live worker that has not refused it, the
-   handoff's source first (`import_retry`, with `refused_by`). Only once
-   every worker has refused it is it dropped (`checkpoint_dropped`, with
-   `refused_by`). A refusal from a worker already declared dead is handled
-   the same way, on the live workers.
+4. The checkpoint is retried where recovery placement would put it
+   (`import_retry`, with `refused_by`): the balancer's choice among the
+   workers it may use (host enabled, so never sm01 while Gail owns it;
+   enough memory; reported; not drained) whose physics step suits the body,
+   that speak protocol 2 and have not refused it. The handoff's source is
+   first choice when it qualifies. If none qualifies yet but such workers
+   are still starting (a fleet coming back after a restart: connected but
+   not reported, or, within the start-up grace, named by the config or the
+   state file and not connected yet, on a host that is not disabled), the
+   checkpoint is kept and the body waits, unhosted (`recovery_deferred`,
+   with `waiting`); it is retried as soon as one reports. When no such worker is left, the checkpoint is dropped
+   (`checkpoint_dropped`, with `refused_by`). A refusal from a worker
+   already declared dead is handled the same way, on the live workers.
 5. The body is placed again from the copy in a worker's own world file
-   (`adopt` with source `default`, event `default_restore`): the refusing
-   worker if it is live, else another.
-6. If the default fails too, the body is unhosted (`body_unrecoverable`),
-   never owned by a worker that cannot see it.
+   (`adopt` with source `default`, event `default_restore`), on the
+   balancer's choice among the same workers, less those that refused the
+   default.
+6. Otherwise the body is unhosted (`body_unrecoverable` when workers refused
+   the default, else `unhosted`): host policy is never broken to place a
+   body, and it is never owned by a worker that cannot see it.
 - Every step is logged. Retries and defaults go to protocol 2 workers only
   (below).
-- A checkpoint that is not finite (NaN or infinity outside quoted strings:
-  a body whose physics blew up) never replaces the last good one
+- Refusals are remembered for `--refusal-memory-s` (900 s) per worker and
+  body: a refused import, prebuild or handoff import, and separately a
+  refused world default. Until then the planner never places the body's
+  island there (the balancer's `step_ok` checks the island's `avoid` list),
+  a handoff there is skipped (`handoff_skipped`, once per refusal), no
+  prebuild goes there, a planned move there is cancelled
+  (`move_cancelled`), and retries pass that worker by. A worker's own
+  successful import of the body ends its refusal, and so do a restarted
+  Webots there (a new pid) and a checkpoint of another node type; other
+  workers' refusals stand. Without this, a fleet with one engine that lacks
+  a body's PROTO stopped, exported and re-imported that body about every
+  40 s (plan, cooldown, refusal, retry on the source). `/status` lists the
+  refusals in force (`refusals`).
+- A checkpoint that is not finite (NaN or infinity among its numbers, not
+  in quoted strings, comments, DEF/USE names or node types: a body whose
+  physics blew up) never replaces the last good one
   (`checkpoint_nonfinite`, logged once until a good one comes). An import
   handoff then sends the last good checkpoint. A swap state whose root pose
   is not finite is not applied: the destination imports the last good
   checkpoint instead (`state_nonfinite`).
 - a refused prebuild leaves no replica and is not retried with the same
-  checkpoint, nor within 60 s (`prebuild_failed`);
+  checkpoint, nor within 60 s (`prebuild_failed`), nor at all while the
+  refusal is remembered;
 - a worker drops an owned body whose node handle has gone invalid and
   reports it (`lost`, then `body_lost`); an owner that has not reported a
   body it owns, with no handoff or import of it in flight, for
