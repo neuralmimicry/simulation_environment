@@ -101,6 +101,19 @@ props or not. For the same reason only islands lighter than the bound one
 (by ``evict_margin_ms``) make room: one as heavy would only move the
 bottleneck.
 
+The gain of the bound island's move to a calibrated-faster worker, and of
+the room made for it, is judged by the island's own learnt speed on its
+worker, scaled by the two workers' calibrated speeds (or the destination's
+learnt speed, if higher): a free worker's correction says little about a
+heavy island, relaxing towards 1 while the worker is idle. A destination
+that measured slow (a correction below 1) keeps that: it slows any island,
+and the bound rules have no way back to a calibrated-slower host. After the
+restart onto #31 (16 December 20:00) the male fly stayed on qc03 (0.93)
+beside an empty sm01 worker that read 1.03, while the other sm01 worker ran
+the female fly at 1.15: the move read 0.95 ms against the 1.27 ms
+threshold. Carried over, the fly's 0.93 is 1.24 on sm01. Other islands, and
+moves within a host, are judged on learnt speeds.
+
 Each island moves to a faster host, and has room made for it there, at
 most once per ``bound_cooldown_s`` (600 s), counted on its heaviest body
 (a prop that touched it carries nothing away); until then step 3 does not
@@ -547,14 +560,21 @@ class Balancer:
             _, key, wid = min(candidates)
             apply(by_key[key], wid, "host_cap")
 
-        def move_gain(u: Unit, top: str, top_ms: float, wid: str) -> tuple[float, float, float] | None:
+        def move_gain(u: Unit, top: str, top_ms: float, wid: str,
+                      speed: float | None = None) -> tuple[float, float, float] | None:
             """(gain, new max, local gain) in ms if island ``u`` went from
             ``top`` to ``wid`` now; None if the move is not allowed. The local
-            gain counts only the two workers the move touches."""
+            gain counts only the two workers the move touches. ``speed``, if
+            given, is the speed ``wid`` is expected to run the island at
+            instead of its learnt one (see ``transfer_speed``)."""
             if wid == top or not self.step_ok(u, usable[wid]) or not share_ok(u, wid):
                 return None
             others = max((load(o) for o in usable if o not in (top, wid)), default=0.0)
-            local_ms = max(load(top, -u.cost_ms), load(wid, u.cost_ms)) * REFERENCE_STEP_MS
+            landing = load(wid, u.cost_ms)
+            if speed is not None:
+                w = usable[wid]
+                landing = (self.overhead_ms(w) + cost[wid] + u.cost_ms) / (max(w.basic_ms, 1) * speed)
+            local_ms = max(load(top, -u.cost_ms), landing) * REFERENCE_STEP_MS
             new_ms = max(others * REFERENCE_STEP_MS, local_ms)
             aff = affinity(u, wid)
             return top_ms - new_ms - aff, new_ms, top_ms - local_ms - aff
@@ -588,6 +608,23 @@ class Balancer:
             if a.host == b.host or not (a.step_rate and a.step_rate > 0 and b.step_rate and b.step_rate > 0):
                 return False
             return self.base_speed(b) >= self.base_speed(a) * (1.0 + self.cfg.hysteresis)
+
+        def transfer_speed(top: str, wid: str) -> float:
+            """The speed the bound island on ``top`` is expected to run at on
+            the calibrated-faster worker ``wid``: its own learnt speed on
+            ``top`` scaled by the two workers' calibrated speeds, and by
+            ``wid``'s correction where that is below 1, or ``wid``'s learnt
+            speed if that is higher. A free worker's correction above 1 says
+            little about a heavy island: it relaxes towards 1 while the worker
+            is idle (an empty sm01 worker read 1.03 while its sibling ran a fly
+            at 1.15, 16 December), or reads fast from props. The island's own
+            worker measures it, and the calibration carries that across. One
+            below 1 is kept: the worker measured slow (contention on its cores,
+            say), which slows any island, and the bound rules have no way back
+            to a calibrated-slower host."""
+            a, b = usable[top], usable[wid]
+            slow = min(1.0, self.correction.get(wid, 1.0))
+            return max(self.speed(b), self.speed(a) * self.base_speed(b) / self.base_speed(a) * slow)
 
         def next_to_nothing(cost_ms: float, u: Unit) -> bool:
             """Islands weighing ``cost_ms`` together are within the
@@ -635,7 +672,7 @@ class Balancer:
             island goes to, so nothing gets worse while it waits: each of
             them stays below the bound worker by the threshold."""
             def pays(dst: str, evicted: list[tuple[Unit, str]]) -> tuple[float, float] | None:
-                move = move_gain(u, top, top_ms, dst)
+                move = move_gain(u, top, top_ms, dst, transfer_speed(top, dst))
                 if move is None:
                     return None
                 charge = self.cfg.affinity_ms - affinity(u, dst)
@@ -722,13 +759,16 @@ class Balancer:
                         if alone and not faster(top, wid):
                             continue
                         may_local = behind
+                        # On a faster host, judged by its own measured speed.
+                        speed = transfer_speed(top, wid) if faster(top, wid) else None
                     else:
                         # The local gain moves only islands lighter than the
                         # heaviest on the worker: the heaviest, moved on learnt
                         # speeds onto a worker that reads fast because it
                         # carries little, hops on.
                         may_local = behind and u.cost_ms < heaviest
-                    found = move_gain(u, top, top_ms, wid)
+                        speed = None
+                    found = move_gain(u, top, top_ms, wid, speed)
                     if found is None:
                         continue
                     gain, new_ms, local = found
