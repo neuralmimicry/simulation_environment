@@ -14,9 +14,9 @@
 # Tags never move: each names the build, the target, this commit and the
 # tarball sha256 (short), and a tag that already exists is kept, never pushed
 # again. Per architecture:
-#   r2027a-acoustics-4-TARGET-srcCOMMIT12-ARCH-tbTARBALL12
+#   r2027a-acoustics-5-TARGET-srcCOMMIT12-ARCH-tbTARBALL12
 # and the multi-arch manifest:
-#   r2027a-acoustics-4-TARGET-srcCOMMIT12-tbAMD64TARBALL12-ARM64TARBALL12
+#   r2027a-acoustics-5-TARGET-srcCOMMIT12-tbAMD64TARBALL12-ARM64TARBALL12
 name: dphys-images
 
 on:
@@ -38,14 +38,16 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/neuralmimicry/webots-nm-runtime
-  WEBOTS_BUILD: r2027a-acoustics-4
-  WEBOTS_RELEASE_URL: https://github.com/neuralmimicry/webots/releases/download/nm-r2027a-acoustics-4
-  # Fork release nm-r2027a-acoustics-4: merge commit 8f3f2cd7, release run
-  # 49482511083. It adds to acoustics-3 the ODE factorization fix for light bodies
-  # (neuralmimicry/webots#8; the male fly no longer turns NaN).
-  WEBOTS_FORK: nm-r2027a-acoustics-4@8f3f2cd7d414
-  AMD64_TARBALL_SHA256: f6349ad6c89efc097d83726944cedfe79efb876665175ab9415fe50e3e738df1
-  ARM64_TARBALL_SHA256: c0a10ff3fe236e093ce735053b68f28174bd35423f2262647ebf01792a157663
+  WEBOTS_BUILD: r2027a-acoustics-5
+  WEBOTS_RELEASE_URL: https://github.com/neuralmimicry/webots/releases/download/nm-r2027a-acoustics-5
+  # Fork release nm-r2027a-acoustics-5: merge commit 12326d84, release run
+  # 49674847446. It adds to acoustics-4 lower per-step cost (neuralmimicry/webots
+  # #9, #12, #13), controller waits without polling in fast and real-time modes
+  # (#10: no busy core while a controller waits at the dphys gate) and the
+  # Supervisor physics pause (#11).
+  WEBOTS_FORK: nm-r2027a-acoustics-5@12326d8496b6
+  AMD64_TARBALL_SHA256: 9760a4f2d4c82d49c99150be0e8b5b16db720600502bd500d49d8cc135a5ec29
+  ARM64_TARBALL_SHA256: 8d1e70551ccf59fac8ad5e68334da7a4cb265282713c3b248e154d76e44e7f10
   # nm_api_robot_controller includes AARNN's public DeviceMapper headers.
   AARNN_RUST_REPOSITORY: https://github.com/neuralmimicry/aarnn_rust.git
   AARNN_RUST_REF: main

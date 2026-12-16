@@ -34,7 +34,7 @@
 ARG BASE=docker.io/library/ubuntu:24.04
 FROM ${BASE} AS runtime
 ARG TARBALL
-ARG WEBOTS_BUILD=r2027a-acoustics-4
+ARG WEBOTS_BUILD=r2027a-acoustics-5
 ARG SOURCE_COMMIT=unknown
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8
 # Package names that differ: 24.04 has the t64-suffixed Qt 6.4 libraries and
