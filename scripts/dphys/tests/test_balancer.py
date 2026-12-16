@@ -350,6 +350,7 @@ WORM_ON_W4 = {"AARNN_NETWORK_CELEGANS_01": "w4", **{f"NM_PLAY_C{i}": "w4" for i 
 
 def soak(speeds: dict[str, float] | None = None, extra: dict[str, tuple[str, float]] | None = None,
          region_owner: dict[str, str] | None = None, rates: dict[str, float] | None = None,
+         worker_rates: dict[str, float | None] | None = None,
          **cfg: object) -> tuple[Balancer, dict[str, WorkerState]]:
     """A balancer and workers whose speed() gives the soak's figures: the
     host's calibrated rate times a learnt correction."""
@@ -360,21 +361,28 @@ def soak(speeds: dict[str, float] | None = None, extra: dict[str, tuple[str, flo
                  region_owner=region_owner)
     workers = {}
     for wid, (host, speed) in table.items():
+        step_rate = (worker_rates or {}).get(wid, rate.get(host))
         workers[wid] = WorkerState(wid, host, "amd64" if host == "sm01" else "arm64", 2, 8000,
-                                   rate[host], realtime=False)
+                                   step_rate, realtime=False)
         b.correction[wid] = speed / b.base_speed(workers[wid])
     for wid, (host, speed) in table.items():
         assert abs(b.speed(workers[wid]) - speed) < 1e-9
     return b, workers
 
 
-def soak_units(owner: dict[str, str], groups: tuple[tuple[str, ...], ...] = ()) -> list[Unit]:
-    """One island per body (each in its own cell), except the given groups."""
+def soak_units(owner: dict[str, str], groups: tuple[tuple[str, ...], ...] = (),
+               pinned: dict[str, str] | None = None) -> list[Unit]:
+    """One island per body (each in its own cell), except the given groups;
+    the heaviest body anchors each, as in the coordinator."""
     grouped = {m for g in groups for m in g}
     islands = [g for g in groups] + [(n,) for n in SOAK_COSTS if n not in grouped]
-    return [Unit(unit_key(g), tuple(g), round(sum(SOAK_COSTS[m] for m in g), 4), f"cell_{g[0]}",
-                 owner[max(g, key=lambda m: SOAK_COSTS[m])], 8 if any(SOAK_COSTS[m] > 0.05 for m in g) else 32)
-            for g in islands]
+    out = []
+    for g in islands:
+        anchor = max(g, key=lambda m: (SOAK_COSTS[m], m))
+        out.append(Unit(unit_key(g), tuple(g), round(sum(SOAK_COSTS[m] for m in g), 4), f"cell_{anchor}",
+                        owner[anchor], 8 if any(SOAK_COSTS[m] > 0.05 for m in g) else 32,
+                        pinned=(pinned or {}).get(anchor), anchor=anchor))
+    return out
 
 
 def soak_owner(**moved: str) -> dict[str, str]:
@@ -445,8 +453,10 @@ class BoundIsland(unittest.TestCase):
         b, workers = soak()
         plan = b.plan(workers, soak_units(owner), 1000.0)
         self.assertEqual(plan.room_for, (FLY, "w6"))
-        self.assertIn(WORM, {m.unit for m in plan.moves})
-        self.assertNotIn(OTHER_FLY, {m.unit for m in plan.moves})
+        # Only as much as the share needs: the worm and two props
+        # (13.1 / 25.2 = 0.5198 of the world, within 0.5 + 0.02).
+        self.assertEqual({m.unit for m in plan.moves},
+                         {WORM, unit_key(["NM_PLAY_C0"]), unit_key(["NM_PLAY_C1"])})
         owner = applied(b, owner, plan, 1000.0)
         follow = b.plan(workers, soak_units(owner), 1002.0)
         self.assertEqual([(m.unit, m.dst) for m in follow.moves], [(FLY, "w6")])
@@ -563,6 +573,55 @@ class BoundIsland(unittest.TestCase):
             plan = b.plan(workers, soak_units(owner), 1000.0, sticky=False)
             self.assertTrue(plan.moves)
             self.assertEqual((b.bound_moved_at, b.room_made_at), ({}, {}))
+        # Nor do they prune.
+        b, workers = soak()
+        b.bound_moved_at["AARNN_SLOT_07"] = 0.0
+        b.plan(workers, soak_units(soak_owner()), 10_000.0, sticky=False)
+        self.assertEqual(b.bound_moved_at, {"AARNN_SLOT_07": 0.0})
+
+    def test_uncalibrated_or_same_host_worker_is_never_faster(self) -> None:
+        # A worker whose calibration failed runs at the reference speed (1.0,
+        # above qc03's calibrated 0.77); one on the bound worker's own host
+        # may carry a newer calibration. Neither says the hardware is faster.
+        owner = soak_owner(AARNN_SLOT_09="w1", **WORM_ON_W4)
+        cases = {"uncalibrated, other host": ({"z1": ("qc03b", 1.5)}, {"z1": None}),
+                 "recalibrated, same host": ({"z1": ("qc03", 1.5)}, {"z1": SOAK_RATE["sm01"]})}
+        for name, (extra, worker_rates) in cases.items():
+            with self.subTest(name):
+                b, workers = soak(extra=extra, worker_rates=worker_rates, rates={"qc03b": SOAK_RATE["qc03"]})
+                workers = {w: s for w, s in workers.items() if s.host != "sm01"}
+                plan = b.plan(workers, soak_units(owner), 1000.0)
+                self.assertEqual((plan.bottleneck, plan.bound_by), ("w3", FLY))
+                self.assertEqual(plan.moves, [])
+
+    def test_a_prop_carries_no_bound_cooldown_away(self) -> None:
+        # The fly moves alone with a prop it touched; the prop then joins the
+        # NAO on an overloaded worker: the NAO's island may still move.
+        owner = soak_owner(NM_PLAY_W0="w3", **WORM_ON_W4)
+        b, workers = soak()
+        plan = b.plan(workers, soak_units(owner, groups=(("AARNN_SLOT_06", "NM_PLAY_W0"),)), 1000.0)
+        self.assertEqual([(m.unit, m.dst) for m in plan.moves], [(unit_key(["AARNN_SLOT_06", "NM_PLAY_W0"]), "w5")])
+        owner = applied(b, owner, plan, 1000.0)
+        owner["NM_PLAY_W0"] = "w0"
+        b.correction["w0"] = 0.6 / b.base_speed(workers["w0"])
+        later = b.plan(workers, soak_units(owner, groups=(("AARNN_NETWORK_NAO_0", "NM_PLAY_W0"),)), 1100.0)
+        self.assertEqual([(m.unit, m.src) for m in later.moves],
+                         [(unit_key(["AARNN_NETWORK_NAO_0", "NM_PLAY_W0"]), "w0")])
+
+    def test_room_is_made_only_on_a_worker_that_can_be_emptied(self) -> None:
+        # A prop pinned to w5 would stay: the fly could never hold w5 alone.
+        b, workers = soak()
+        plan = b.plan(workers, soak_units(soak_owner(), pinned={"NM_PLAY_C3": "w5"}), 1000.0)
+        self.assertIsNone(plan.room_for)
+        self.assertEqual(plan.moves, [])
+
+    def test_an_island_in_its_own_bound_cooldown_is_not_evicted(self) -> None:
+        # The worm moved alone off a bound worker a moment ago.
+        b, workers = soak()
+        b.bound_moved_at["AARNN_NETWORK_CELEGANS_01"] = 950.0
+        plan = b.plan(workers, soak_units(soak_owner()), 1000.0)
+        self.assertIsNone(plan.room_for)
+        self.assertEqual(plan.moves, [])
 
     def test_cooldowns_are_pruned(self) -> None:
         owner = soak_owner(**WORM_ON_W4)

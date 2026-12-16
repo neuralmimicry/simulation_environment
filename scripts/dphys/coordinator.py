@@ -672,7 +672,7 @@ class Coordinator:
                               round(sum(self.entity_cost(m) for m in members), 4),
                               self.cell(self.pos[anchor]), self.unit_owner(members, live_ids),
                               min(self.entity_max_step(m) for m in members), movable, pinned,
-                              tuple(sorted(avoid))))
+                              tuple(sorted(avoid)), anchor))
         return units
 
     def worker_states(self) -> dict[str, WorkerState]:

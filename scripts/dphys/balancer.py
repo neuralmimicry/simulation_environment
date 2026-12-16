@@ -45,9 +45,10 @@ A bottleneck worker that holds a single island is ``bound_by`` it: more
 workers alone cannot help. A faster host can, though: a bio fly needs about
 33.5 ms per 32 ms agent step on qc03 and about 27 ms on sm01 (16 December
 soak). So when the bound worker's load is above ``bound_min_load`` (by
-default 1.0: it cannot keep real time), the island may go to a worker whose
-calibrated speed (step rate times CPU share, without the learnt correction)
-beats the bound worker's by ``hysteresis``:
+default 1.0: it cannot keep real time), the island may go to a worker on
+another host whose calibrated speed (step rate times CPU share, without the
+learnt correction) beats the bound worker's by ``hysteresis``; both must be
+calibrated:
 
 - alone, by the step 3 rule, onto such a worker that holds nothing, so that
   it stays alone there and only these rules can move it again;
@@ -71,10 +72,14 @@ same reason only islands lighter than the bound one make room: one as heavy
 would only move the bottleneck.
 
 Each island moves alone off a bound worker, and has room made for it, at
-most once per ``bound_cooldown_s`` (600 s), counted per body; until then
+most once per ``bound_cooldown_s`` (600 s), counted on its heaviest body
+(a prop that touched it carries nothing away); until then
 step 3 does not move it either, even once others have joined it. A
 prediction the next measurements prove wrong costs one round trip, not a
 cycle. If a make_room handoff is dropped, the island waits out the cooldown.
+A lone island on a calibrated-faster host that has become slow (other jobs
+on it) has no way back by these rules; its host's ``max_share`` and pacing
+bound what it can take from that host.
 
 Steps 1 and 2 ignore the hysteresis, because they repair a broken placement.
 Every rule is deterministic, so the same inputs give the same plan.
@@ -184,6 +189,9 @@ class Unit:
     # Workers that refused to import one of its bodies recently (a PROTO
     # their engine or world lacks): never planned there.
     avoid: tuple[str, ...] = ()
+    # Its heaviest body. The bound cooldown follows it, not the props that
+    # happened to touch it (None: every member).
+    anchor: str | None = None
 
 
 @dataclass
@@ -370,6 +378,12 @@ class Balancer:
     def bound_cooling(self, unit: Unit, last: Mapping[str, float], now: float) -> bool:
         return any(now - last.get(m, -math.inf) < self.cfg.bound_cooldown_s for m in unit.members)
 
+    @staticmethod
+    def bound_bodies(unit: Unit) -> tuple[str, ...]:
+        """The bodies a bound cooldown is recorded for: the island's anchor,
+        so that a prop that touched it carries nothing to its next island."""
+        return (unit.anchor,) if unit.anchor in unit.members else unit.members
+
     def prune_bound(self, now: float) -> None:
         for last in (self.bound_moved_at, self.room_made_at):
             for name in [n for n, t in last.items() if now - t >= self.cfg.bound_cooldown_s]:
@@ -500,12 +514,16 @@ class Balancer:
             return top_ms - new_ms - affinity(u, wid), new_ms
 
         def faster(top: str, wid: str) -> bool:
-            """``wid`` is calibrated faster than the bound worker by the
+            """``wid`` is on another host, both workers are calibrated, and
+            ``wid``'s calibrated speed beats the bound worker's by the
             hysteresis. Calibrated, not learnt: a correction follows what the
-            worker carries (see the module docstring). Workers of one host
-            share its calibration, so this also keeps the island off its own
-            host."""
-            return self.base_speed(usable[wid]) >= self.base_speed(usable[top]) * (1.0 + self.cfg.hysteresis)
+            worker carries (see the module docstring). A worker whose
+            calibration failed runs at the reference speed, which says
+            nothing about its host."""
+            a, b = usable[top], usable[wid]
+            if a.host == b.host or not (a.step_rate and a.step_rate > 0 and b.step_rate and b.step_rate > 0):
+                return False
+            return self.base_speed(b) >= self.base_speed(a) * (1.0 + self.cfg.hysteresis)
 
         def holds_any(wid: str) -> bool:
             return any(assign[v.key] == wid for v in units)
@@ -618,7 +636,7 @@ class Balancer:
             threshold = max(self.cfg.hysteresis * top_ms, self.cfg.min_gain_ms)
             if best is not None and -best[0] >= threshold:
                 if lone and sticky:
-                    for m in by_key[best[2]].members:
+                    for m in self.bound_bodies(by_key[best[2]]):
                         self.bound_moved_at[m] = now
                 apply(by_key[best[2]], best[3], "balance", -best[0])
                 continue
@@ -632,7 +650,7 @@ class Balancer:
                         apply(v, to, "make_room")
                     plan.room_for, plan.room_gain_ms = (on_top[0].key, dst), round(gain, 3)
                     if sticky:
-                        for m in on_top[0].members:
+                        for m in self.bound_bodies(on_top[0]):
                             self.room_made_at[m] = now
             break
 
