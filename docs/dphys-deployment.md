@@ -648,8 +648,12 @@ coordinator paces the world:
   and is worse (274 % CPU per Webots, `step_ms` from 0.4 to 14 ms), so the
   fix belongs in the engine: in fast mode, wait for the controllers'
   requests as paused and step modes already do (`retryStepLater`) instead
-  of polling. Until then, a host that shares its cores (sm01 with Gail)
-  can keep its workers in real-time mode: mixed modes are paced together.
+  of polling. That fix is neuralmimicry/webots#10, in
+  `nm-r2027a-acoustics-5`: a fast-mode step that waits for a controller
+  runs as soon as the request arrives, and the step timer stays only as a
+  safety net at one tick per basic time step. On older builds, a host that
+  shares its cores (sm01 with Gail) can keep its workers in real-time mode:
+  mixed modes are paced together.
 
 **State identity.** The state file records the `world` block of the
 config it was saved with (state version 2). A state saved for another world
