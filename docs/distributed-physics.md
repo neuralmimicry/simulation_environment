@@ -1561,7 +1561,8 @@ body. `--placement static` keeps the cell map for the earlier trials.
   1. it places islands that have no usable worker (dead, disabled,
      drained, too little memory, or a step the island cannot use),
      heaviest first;
-  2. it sheds islands from hosts over their `max_share`;
+  2. it sheds islands from hosts past their `max_share` by more than the
+     shed band, back down to the share;
   3. it makes at most one improvement move off the most loaded worker, if
      the move lowers the maximum by more than 15 % and by at least 0.5 ms.
 
@@ -1576,19 +1577,41 @@ body. `--placement static` keeps the cell map for the earlier trials.
 - **Recovery.** A fenced worker's bodies go where the balancer places them,
   spread over the live workers, instead of all onto the least loaded one.
 - **Hosts.** sm01 (Gail) is disabled unless the config's `hosts` enables
-  it. A host's `max_share` caps its share of the world's physics cost.
+  it. A host's `max_share` caps its share of the world's physics cost: an
+  island joins only within it (plus `share_tolerance`, 0.02), and the host
+  sheds only past `shed_band` (0.02) more, so props merging with an island
+  near the cap do not shed it.
   `pins` keep a body on a worker.
-- **Single-island bound.** When the bottleneck worker holds a single island,
-  the status names it (`bound_by`): more workers alone cannot help. When
-  that worker cannot keep real time (predicted load above
-  `bound_min_load`, 1.0), the island may move alone onto an empty worker
-  whose calibrated speed (not the learnt correction) beats its own by the
-  hysteresis, which keeps it off its own host. If that host is full
-  (`max_share`) or busy, lighter islands leave it first (`make_room` moves,
-  one `balance_room` event) and the island follows in a later round. Each
-  island does either at most once per `bound_cooldown_s` (600 s), counted
-  per body. In the 16 December soak a drain left a bio fly on qc03
-  (33.5 ms per 32 ms step, pace 0.91) for hours while sm01 had room for it.
+- **Bound island.** When the bottleneck worker's heaviest island outweighs
+  the rest of what it carries, the status names it (`bound_by`): more
+  workers alone cannot help. When that worker cannot keep real time
+  (predicted load above `bound_min_load`, 1.0), the improvement step moves
+  the island only onto a worker that holds next to nothing (less than the
+  hysteresis of its cost, such as props); orphan placement and host caps
+  still apply. If the island is alone in that sense, only onto one whose
+  calibrated speed (not the learnt correction) beats its own by the
+  hysteresis, which keeps it off its own host; if it shares its worker with
+  more (a fly beside the fish), onto any, without a cooldown, and it is
+  alone after. If the faster host is full (`max_share`) or busy, islands
+  lighter by more than `evict_margin_ms` (0.5) leave it first until the
+  worker holds next to nothing and the share fits (`make_room` moves, one
+  `balance_room` event), and the island follows in a later round. Each
+  island goes to a faster host, or has room made there, at most once per
+  `bound_cooldown_s` (600 s), counted per body.
+  In the 16 December soak a drain left a bio fly on qc03 (33.5 ms per 32 ms
+  step, pace 0.91) for hours while sm01 had room for it; with props beside
+  it, the fly hopped between qc03 workers in a model of the soak.
+- **Two bottlenecks.** Behind real time, a move off the most loaded worker
+  also passes if it lowers the highest load among the workers it touches by
+  the hysteresis, though another worker keeps the maximum: for islands
+  lighter than the heaviest on the worker, for the bound island's own move,
+  and for the room made for it. After the coordinator restart on
+  16 December one fly held a qc03 worker alone and the other shared one with
+  the fish: each move was capped by the other fly, and nothing moved (pace
+  0.82). Each such move lowers the sorted list of loads, so it cannot cycle
+  on fixed loads. Both flies on sm01 are 13.0 of 25.2 ms, 0.516 against the
+  0.52 the cap admits; three props merging with a fly there reach 0.522,
+  inside the shed band, so the cap no longer sheds a fly to qc03 for them.
 
 ### Status endpoint and restart safety
 
