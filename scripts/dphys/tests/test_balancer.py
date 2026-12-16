@@ -562,8 +562,9 @@ class BoundIsland(unittest.TestCase):
         self.assertIn(FLY, {m.unit for m in b.plan(workers, soak_units(owner), 1700.0).moves})
 
     def test_no_room_is_made_when_the_move_would_not_pay(self) -> None:
-        # The freed sm01 worker would read nearly as slow as the bound one.
-        b, workers = soak({"w5": 1.0})
+        # sm01 calibrated only 16 % faster: the fly's own 0.92 on qc03 carries
+        # over as 1.07, and the freed worker reads 1.0, nearly as slow.
+        b, workers = soak({"w5": 1.0}, rates={"sm01": SOAK_RATE["qc03"] * 1.16})
         plan = b.plan(workers, soak_units(soak_owner()), 1000.0)
         self.assertEqual((plan.bottleneck, plan.bound_by), ("w3", FLY))
         self.assertIsNone(plan.room_for)
@@ -582,15 +583,16 @@ class BoundIsland(unittest.TestCase):
 
     def test_room_charges_the_island_a_full_region_affinity(self) -> None:
         # w5 owns the fly's cell, so the move is free of affinity now; the
-        # make_room moves may change that. With w5 reading 1.10 the local gain
+        # make_room moves may change that. With the fly expected at 1.10 on
+        # w5 (its 0.92 on qc03 times the calibrated ratio) the local gain
         # (about 1.39 ms) clears the 1.27 ms threshold only without the
         # affinity. The other fly's worker (0.98) keeps the maximum, so only
         # the local gain can pay.
         owners = {"cell_AARNN_SLOT_06": "w5"}
-        b, workers = soak({"w5": 1.10, "w6": 0.98}, region_owner=owners)
-        self.assertIsNone(b.plan(workers, soak_units(soak_owner()), 1000.0).room_for)
-        b, workers = soak({"w5": 1.15, "w6": 0.98}, region_owner=owners)
-        self.assertEqual(b.plan(workers, soak_units(soak_owner()), 1000.0).room_for, (FLY, "w5"))
+        for expected, room in ((1.10, None), (1.15, (FLY, "w5"))):
+            b, workers = soak({"w5": 1.0, "w6": 0.98}, region_owner=owners,
+                              rates={"sm01": SOAK_RATE["qc03"] * expected / 0.92})
+            self.assertEqual(b.plan(workers, soak_units(soak_owner()), 1000.0).room_for, room, expected)
 
     def test_no_room_is_made_when_evictions_would_make_a_new_bottleneck(self) -> None:
         # Every other qc03 worker slow: the worm would outweigh the bound fly.
@@ -819,6 +821,74 @@ class BoundIsland(unittest.TestCase):
         self.assertEqual(settled.moves, [])
         self.assertEqual(b.bound_moved_at, {})
 
+
+
+# 16 December 20:00, after the restart onto #31: the female fly reached sm01
+# (w6); the male fly sat alone on qc03 (w4) while sm01's other worker (w5)
+# stood empty, its correction relaxed to 1.0, so the move read 0.95 ms against
+# the 1.27 ms threshold. w6 ran the other fly at 1.15.
+LIVE_2000 = {"w0": 0.94, "w1": 1.2137, "w2": 0.7655, "w3": 1.5307, "w4": 0.9264, "w5": 1.0307, "w6": 1.1507}
+
+
+def live_2000_owner() -> dict[str, str]:
+    return soak_owner(AARNN_SLOT_06="w6", AARNN_SLOT_09="w4", AARNN_SLOT_07="w1", AARNN_NETWORK_NAO_0="w1",
+                      AARNN_NETWORK_CELEGANS_01="w3", **{f"NM_PLAY_W{i}": "w1" for i in range(6)},
+                      NM_PLAY_C0="w1", NM_PLAY_C1="w1", NM_PLAY_C2="w6", NM_PLAY_C3="w6")
+
+
+class TransferSpeed(unittest.TestCase):
+    def test_a_free_worker_on_a_faster_host_is_judged_by_the_islands_own_speed(self) -> None:
+        b, workers = soak(LIVE_2000)
+        plan = b.plan(workers, soak_units(live_2000_owner()), 1000.0)
+        self.assertEqual([(m.unit, m.src, m.dst, m.reason) for m in plan.moves],
+                         [(OTHER_FLY, "w4", "w5", "balance")])
+        # The fly's 0.93 on qc03, times sm01's calibrated 1.34: 1.24 on w5.
+        self.assertGreaterEqual(plan.moves[0].gain_ms, max(b.cfg.hysteresis * 1.0525 * 8, b.cfg.min_gain_ms))
+        self.assertLessEqual(sm01_share(applied(b, live_2000_owner(), plan, 1000.0)), 0.5 + b.cfg.share_tolerance)
+        # It stays: qc03 is not faster, though w5's learnt speed still reads
+        # 1.03 until its correction follows the fly.
+        owner = applied(b, live_2000_owner(), plan, 1000.0)
+        later = b.plan(workers, soak_units(owner), 1000.0 + b.cfg.bound_cooldown_s + 1)
+        self.assertNotIn(OTHER_FLY, [m.unit for m in later.moves])
+
+    def test_room_is_made_on_an_idle_reading_worker_of_a_faster_host(self) -> None:
+        # The worm's sm01 worker reads 1.0 (relaxed): room is still made,
+        # judged by the fly's own speed carried over by calibration.
+        b, workers = soak({"w5": 1.0})
+        plan = b.plan(workers, soak_units(soak_owner()), 1000.0)
+        self.assertEqual((plan.bottleneck, plan.bound_by, plan.room_for), ("w3", FLY, (FLY, "w5")))
+        self.assertIn(WORM, [m.unit for m in plan.moves if m.reason == "make_room"])
+
+    def test_a_faster_workers_own_higher_reading_still_counts(self) -> None:
+        # sm01 calibrated only 16 % faster carries the fly's 0.92 over as
+        # 1.07, too little; the empty w5 itself reads 1.5, and that counts.
+        b, workers = soak({"w5": 1.5}, rates={"sm01": SOAK_RATE["qc03"] * 1.16})
+        plan = b.plan(workers, soak_units(soak_owner(**WORM_ON_W4)), 1000.0)
+        self.assertEqual([(m.unit, m.src, m.dst) for m in plan.moves], [(FLY, "w3", "w5")])
+
+    def test_a_light_island_is_judged_on_learnt_speeds(self) -> None:
+        # The fish shares the fly's qc03 worker; the fly is in its bound
+        # cooldown. The fly's speed says nothing about the fish, so the fish
+        # does not move to sm01 on it (the NAO's w5 reads 0.8, the share has
+        # room): every worker it could join reads too slow.
+        b, workers = soak({"w0": 0.75, "w3": 0.92, "w5": 0.8, "w6": 0.98})
+        for wid in ("w1", "w2", "w4"):
+            del workers[wid]
+        b.bound_moved_at["AARNN_SLOT_06"] = 990.0
+        owner = soak_owner(AARNN_SLOT_07="w3", AARNN_NETWORK_NAO_0="w5", AARNN_NETWORK_CELEGANS_01="w0")
+        plan = b.plan(workers, soak_units(owner), 1000.0)
+        self.assertEqual((plan.bottleneck, plan.bound_by), ("w3", FLY))
+        self.assertEqual(plan.moves, [])
+
+    def test_a_move_within_a_host_is_judged_on_learnt_speeds(self) -> None:
+        # The fly shares w3 with the pinned fish; the free qc03 workers read
+        # 0.8 and sm01's workers are taken. The calibration says nothing
+        # within a host, so the fly's own 1.0 is not carried over: no move.
+        owner = soak_owner(AARNN_SLOT_07="w3")
+        b, workers = soak({"w1": 0.8, "w2": 0.77, "w3": 1.0, "w4": 0.8})
+        plan = b.plan(workers, soak_units(owner, pinned={"AARNN_SLOT_07": "w3"}), 1000.0)
+        self.assertEqual((plan.bottleneck, plan.bound_by), ("w3", FLY))
+        self.assertNotIn(FLY, [m.unit for m in plan.moves])
 
 
 # Both flies on sm01 (max_share 0.5) are 13.0 of the world's 25.2 ms, 0.516:

@@ -1597,7 +1597,12 @@ body. `--placement static` keeps the cell map for the earlier trials.
   worker holds next to nothing and the share fits (`make_room` moves, one
   `balance_room` event), and the island follows in a later round. Each
   island goes to a faster host, or has room made there, at most once per
-  `bound_cooldown_s` (600 s), counted per body.
+  `bound_cooldown_s` (600 s), counted per body. Both moves are judged by
+  the island's own learnt speed scaled by the calibrated speeds (or the
+  destination's learnt speed, if higher): an idle worker's correction
+  relaxes towards 1. After the restart onto #31 (16 December 20:00) the
+  male fly stayed on qc03 beside an empty sm01 worker reading 1.03 while
+  the other sm01 worker ran a fly at 1.15.
   In the 16 December soak a drain left a bio fly on qc03 (33.5 ms per 32 ms
   step, pace 0.91) for hours while sm01 had room for it; with props beside
   it, the fly hopped between qc03 workers in a model of the soak.
