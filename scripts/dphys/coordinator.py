@@ -797,6 +797,12 @@ class Coordinator:
             self.event(ev="balance_move", unit=mv.unit, members=list(mv.members), src=mv.src,
                        dst=mv.dst, reason=mv.reason, gain_ms=mv.gain_ms,
                        predicted_ms=plan.predicted_ms, max_load=plan.max_load)
+        if plan.room_for is not None:
+            # Once per island per bound_cooldown_s: the island's own move
+            # follows in a later round, once these handoffs are done.
+            self.event(ev="balance_room", unit=plan.room_for[0], worker=plan.room_for[1],
+                       bound_on=plan.bottleneck,
+                       moved=[mv.unit for mv in plan.moves if mv.reason == "make_room"])
         if plan.bound_by != self.last_bound:
             self.last_bound = plan.bound_by
             if plan.bound_by:

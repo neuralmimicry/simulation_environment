@@ -1579,7 +1579,14 @@ body. `--placement static` keeps the cell map for the earlier trials.
   it. A host's `max_share` caps its share of the world's physics cost.
   `pins` keep a body on a worker.
 - **Single-island bound.** When the bottleneck worker holds one island,
-  `/status` names it (`bound_by`) rather than moving things around.
+  `/status` names it (`bound_by`). If the worker cannot keep real time
+  (load above `bound_min_load`, 1.0), the island may move alone to a worker
+  on another host (never within its own host: same hardware, and an idle
+  worker's correction overstates its speed). If that host is full or busy,
+  lighter islands leave one of its workers first (`make_room` moves, a
+  `balance_room` event) and the island follows in a later round, once the
+  handoffs are done. Each island does either at most once per
+  `bound_cooldown_s` (600 s).
 
 ### Status endpoint and restart safety
 

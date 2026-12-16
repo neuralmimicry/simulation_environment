@@ -155,7 +155,16 @@ In short:
   its gate), how long it was silent and the limit; `/status` counts each
   worker's heartbeats (`gate_waits`).
 - **Single-island bound.** If the bottleneck worker holds a single island,
-  the status names it (`bound_by`), because more workers cannot help.
+  the status names it (`bound_by`): more workers alone cannot help. When
+  that worker cannot keep real time (predicted load above
+  `bound_min_load`, 1.0), the island may move alone to a worker on another
+  host, never to one on its own host (same hardware). If that host is full
+  (`max_share`) or busy, the balancer first moves lighter islands off one
+  of its workers (`make_room` moves, one `balance_room` event); the island
+  follows in a later round. Each island does either at most once per
+  `bound_cooldown_s` (600 s). In the 16 December soak a drain left a bio
+  fly on qc03 (33.5 ms per 32 ms step, pace 0.91) for hours while sm01 had
+  room for it.
 - **Aborted handoffs.** One handoff runs at a time, so a stuck one would
   block every later move. A `migrate_abort` event (with `why` and `phase`)
   ends a handoff that cannot finish:
