@@ -45,29 +45,36 @@ A bottleneck worker that holds a single island is ``bound_by`` it: more
 workers alone cannot help. A faster host can, though: a bio fly needs about
 33.5 ms per 32 ms agent step on qc03 and about 27 ms on sm01 (16 December
 soak). So when the bound worker's load is above ``bound_min_load`` (by
-default 1.0: it cannot keep real time):
+default 1.0: it cannot keep real time), the island may go to a worker whose
+calibrated speed (step rate times CPU share, without the learnt correction)
+beats the bound worker's by ``hysteresis``:
 
-- the island may move alone, by the step 3 rule, to a worker on another
-  host. Not to another worker of its own host: those share its hardware,
-  and an idle worker's correction overstates its speed (qc03's identical
-  workers read 0.77 to 1.53 in that soak);
-- if no such move passes, because the faster host is full (its
-  ``max_share``) or busy, the plan makes room: it moves the islands of one
-  worker on another host, heaviest first, onto workers off that host, as
-  ``make_room`` moves. Only islands lighter than the bound one move: one as
-  heavy would only move the bottleneck, and a worker's speed is learnt from
-  what it carries, so a worker of light bodies reads faster for a fly than
-  it is (in that soak sm01's worker with the worm read 2.05, the one with a
-  fly 1.15). It does so only if the island's own move would then
-  pass the step 3 rule, and if every other worker stays below the bound one
-  meanwhile. The island's move follows in a later round, by the rule above,
-  once the handoffs are done. The coordinator carries out one handoff at a
-  time and plans again between them, so the plan never moves the island
-  onto a host that has not made room yet.
+- alone, by the step 3 rule, onto such a worker that holds nothing, so that
+  it stays alone there and only these rules can move it again;
+- if no such move passes, because that host is full (its ``max_share``) or
+  busy, the plan makes room: it empties one such worker, and while the host
+  is still over its share, moves lighter islands off the host's other
+  workers too, all onto workers off that host (``make_room`` moves). It
+  does so only if the island's own move would then pass the step 3 rule,
+  charged a full region affinity. The island follows in a later round, by
+  the rule above, once the handoffs are done (a swap leaves an evicted
+  island's copy in the old worker's garage until it is dropped, about two
+  minutes on R2027a). The coordinator carries out one handoff at a time and
+  plans again between them, so the plan never moves the island onto a host
+  that has not made room yet.
 
-Each island makes room, and moves alone off a bound worker, at most once
-per ``bound_cooldown_s`` (600 s): a prediction the next measurements prove
-wrong costs one round trip, not a cycle.
+Calibrated, not learnt, because a correction follows what the worker
+carries: in that soak sm01's worker with the worm read 2.05 and the one with
+a fly 1.15, and qc03's idle workers read up to 1.53 against 0.92 under a
+fly. Planned on learnt speeds, a fly hopped between identical hosts. For the
+same reason only islands lighter than the bound one make room: one as heavy
+would only move the bottleneck.
+
+Each island moves alone off a bound worker, and has room made for it, at
+most once per ``bound_cooldown_s`` (600 s), counted per body; until then
+step 3 does not move it either, even once others have joined it. A
+prediction the next measurements prove wrong costs one round trip, not a
+cycle. If a make_room handoff is dropped, the island waits out the cooldown.
 
 Steps 1 and 2 ignore the hysteresis, because they repair a broken placement.
 Every rule is deterministic, so the same inputs give the same plan.
@@ -248,8 +255,10 @@ class Plan:
     eligible: list[str] = field(default_factory=list)
     bottleneck: str | None = None
     bound_by: str | None = None
-    # (island, worker): the bound island this plan's make_room moves are for.
+    # (island, worker): the bound island this plan's make_room moves are for,
+    # and the gain in ms its own move is predicted to bring once they are done.
     room_for: tuple[str, str] | None = None
+    room_gain_ms: float = 0.0
     unplaced: list[str] = field(default_factory=list)
     cap_violations: list[str] = field(default_factory=list)
 
@@ -277,19 +286,25 @@ class Balancer:
         self.region_owner: dict[str, str] = dict(region_owner or {})
         self.correction: dict[str, float] = {}
         self.moved_at: dict[str, float] = {}  # body -> monotonic time of its last balancer move
-        # Island key -> time of its last planned move alone off a bound
-        # worker, and of the last room made for it (bound_cooldown_s).
-        self.lone_moved_at: dict[str, float] = {}
+        # Body -> time of its island's last move alone off a bound worker, and
+        # of the last room made for its island (bound_cooldown_s). Per body,
+        # like moved_at: an island's key changes when a prop joins it.
+        self.bound_moved_at: dict[str, float] = {}
         self.room_made_at: dict[str, float] = {}
 
     # ----- workers
     def policy(self, host: str) -> HostPolicy:
         return self.hosts.get(host, self.default_host)
 
-    def speed(self, w: WorkerState) -> float:
+    def base_speed(self, w: WorkerState) -> float:
+        """The calibrated speed (step rate times CPU share), without the
+        correction learnt from what the worker carries."""
         rate = (w.step_rate / self.cfg.reference_rate) if w.step_rate and w.step_rate > 0 else 1.0
         share = min(1.0, w.cores) if w.cores and w.cores > 0 else 1.0
-        return rate * share * self.correction.get(w.wid, 1.0)
+        return rate * share
+
+    def speed(self, w: WorkerState) -> float:
+        return self.base_speed(w) * self.correction.get(w.wid, 1.0)
 
     def eligible(self, w: WorkerState) -> bool:
         if not w.alive or not self.policy(w.host).enabled:
@@ -351,6 +366,14 @@ class Balancer:
 
     def cooling(self, unit: Unit, now: float) -> bool:
         return any(now - self.moved_at.get(m, -math.inf) < self.cfg.cooldown_s for m in unit.members)
+
+    def bound_cooling(self, unit: Unit, last: Mapping[str, float], now: float) -> bool:
+        return any(now - last.get(m, -math.inf) < self.cfg.bound_cooldown_s for m in unit.members)
+
+    def prune_bound(self, now: float) -> None:
+        for last in (self.bound_moved_at, self.room_made_at):
+            for name in [n for n, t in last.items() if now - t >= self.cfg.bound_cooldown_s]:
+                del last[name]
 
     # ----- planning
     def plan(self, workers: Mapping[str, WorkerState], units: Iterable[Unit], now: float,
@@ -476,10 +499,25 @@ class Balancer:
             new_ms = max(others, load(top, -u.cost_ms), load(wid, u.cost_ms)) * REFERENCE_STEP_MS
             return top_ms - new_ms - affinity(u, wid), new_ms
 
+        def faster(top: str, wid: str) -> bool:
+            """``wid`` is calibrated faster than the bound worker by the
+            hysteresis. Calibrated, not learnt: a correction follows what the
+            worker carries (see the module docstring). Workers of one host
+            share its calibration, so this also keeps the island off its own
+            host."""
+            return self.base_speed(usable[wid]) >= self.base_speed(usable[top]) * (1.0 + self.cfg.hysteresis)
+
+        def holds_any(wid: str) -> bool:
+            return any(assign[v.key] == wid for v in units)
+
         def bound_may_act(u: Unit, top: str, last: Mapping[str, float]) -> bool:
             return (u.movable and not u.pinned and not self.cooling(u, now)
-                    and load(top) > self.cfg.bound_min_load
-                    and now - last.get(u.key, -math.inf) >= self.cfg.bound_cooldown_s)
+                    and load(top) > self.cfg.bound_min_load and not self.bound_cooling(u, last, now))
+
+        def evictable(v: Unit, u: Unit) -> bool:
+            # Lighter only: an island as heavy would only move the bottleneck.
+            return (v.movable and not v.pinned and not self.cooling(v, now) and v.cost_ms < u.cost_ms
+                    and not self.bound_cooling(v, self.bound_moved_at, now))
 
         def eviction_target(v: Unit, top: str, dst: str) -> str | None:
             """The worker off ``dst``'s host (and not ``top``) that takes island
@@ -494,38 +532,50 @@ class Balancer:
 
         def make_room(u: Unit, top: str, top_ms: float,
                       threshold: float) -> tuple[str, list[tuple[Unit, str]], float] | None:
-            """The cheapest way to free a worker on another host for the bound
-            island ``u``: (worker, [(island, new worker)], predicted gain).
+            """The cheapest way to free a calibrated-faster worker for the
+            bound island ``u``: (worker, [(island, new worker)], predicted
+            gain). The worker is emptied, so the island will hold it alone;
+            then, while the host is over its share, lighter islands leave the
+            host's other workers too. Evicted islands go off that host.
 
             The island's own move is charged a full region affinity: the
             moves change the region owners, and with them the tie-breaker
-            the follow-up round charges the island."""
+            the follow-up round charges the island. Its gain counts every
+            worker's load, so a move that passes leaves the bound worker the
+            only bottleneck meanwhile: nothing gets worse while it waits."""
             def pays(dst: str) -> float | None:
                 move = move_gain(u, top, top_ms, dst)
                 return None if move is None else move[0] - (self.cfg.affinity_ms - affinity(u, dst))
+
+            def by_weight(vs: Iterable[Unit]) -> list[Unit]:
+                return sorted(vs, key=lambda v: (-v.cost_ms, v.key))
+
             best: tuple[tuple[float, int, float, str], str, list[tuple[Unit, str]], float] | None = None
             for dst in usable:
-                if dst == top or usable[dst].host == usable[top].host or not self.step_ok(u, usable[dst]):
+                if dst == top or not faster(top, dst) or not self.step_ok(u, usable[dst]):
                     continue
+                host = usable[dst].host
                 saved = snapshot()
                 evicted: list[tuple[Unit, str]] = []
-                held = sorted((v for v in units if assign[v.key] == dst), key=lambda v: (-v.cost_ms, v.key))
-                gain = pays(dst)
-                for v in held:
-                    if gain is not None and gain >= threshold:
-                        break
-                    if not v.movable or v.pinned or self.cooling(v, now) or v.cost_ms >= u.cost_ms:
-                        continue  # an island as heavy only moves the bottleneck
-                    to = eviction_target(v, top, dst)
+                emptied = True
+                for v in by_weight(v for v in units if assign[v.key] == dst):
+                    to = eviction_target(v, top, dst) if evictable(v, u) else None
                     if to is None:
-                        continue
+                        emptied = False
+                        break
                     shift(v, to)
                     evicted.append((v, to))
-                    gain = pays(dst)
-                # Meanwhile the bound worker stays the only bottleneck: nothing
-                # gets worse while the island waits for its own move.
-                steady = all(load(o) < load(top) for o in usable if o != top)
-                if evicted and gain is not None and gain >= threshold and steady:
+                siblings = by_weight(v for v in units if assign[v.key] in usable and assign[v.key] != dst
+                                     and usable[assign[v.key]].host == host)  # type: ignore[index]
+                for v in siblings if emptied else []:
+                    if share_ok(u, dst):
+                        break
+                    to = eviction_target(v, top, dst) if evictable(v, u) else None
+                    if to is not None:
+                        shift(v, to)
+                        evicted.append((v, to))
+                gain = pays(dst) if emptied else None
+                if evicted and gain is not None and gain >= threshold:
                     rank = (round(-gain, 9), len(evicted), round(sum(v.cost_ms for v, _ in evicted), 9), dst)
                     if best is None or rank < best[0]:
                         best = (rank, dst, evicted, gain)
@@ -534,6 +584,8 @@ class Balancer:
 
         # 3. Improvement: one island off the most loaded worker per move,
         #    only past the hysteresis.
+        if sticky:
+            self.prune_bound(now)
         for _ in range(self.cfg.max_moves if max_moves is None else max_moves):
             if len(usable) < 2:
                 break
@@ -543,15 +595,20 @@ class Balancer:
             if not on_top:
                 break
             lone = len(on_top) == 1
-            if lone and not bound_may_act(on_top[0], top, self.lone_moved_at):
-                candidates: list[Unit] = []
+            if lone:
+                candidates = [on_top[0]] if bound_may_act(on_top[0], top, self.bound_moved_at) else []
             else:
-                candidates = [u for u in on_top if u.movable and not u.pinned and not self.cooling(u, now)]
+                # An island that moved alone off a bound worker stays for
+                # bound_cooldown_s, also once others join it.
+                candidates = [u for u in on_top if u.movable and not u.pinned and not self.cooling(u, now)
+                              and not self.bound_cooling(u, self.bound_moved_at, now)]
             best: tuple[float, float, str, str] | None = None
             for u in candidates:
                 for wid in usable:
-                    if lone and usable[wid].host == usable[top].host:
-                        continue  # same hardware: see the module docstring
+                    # Alone, only to an empty, calibrated-faster worker: there
+                    # it stays alone, and only these rules can move it again.
+                    if lone and (not faster(top, wid) or holds_any(wid)):
+                        continue
                     found = move_gain(u, top, top_ms, wid)
                     if found is None:
                         continue
@@ -561,20 +618,22 @@ class Balancer:
             threshold = max(self.cfg.hysteresis * top_ms, self.cfg.min_gain_ms)
             if best is not None and -best[0] >= threshold:
                 if lone and sticky:
-                    self.lone_moved_at[best[2]] = now
+                    for m in by_key[best[2]].members:
+                        self.bound_moved_at[m] = now
                 apply(by_key[best[2]], best[3], "balance", -best[0])
                 continue
             # Room only for an island whose own move may follow at once.
             if (lone and bound_may_act(on_top[0], top, self.room_made_at)
-                    and bound_may_act(on_top[0], top, self.lone_moved_at)):
+                    and bound_may_act(on_top[0], top, self.bound_moved_at)):
                 room = make_room(on_top[0], top, top_ms, threshold)
                 if room is not None:
                     dst, evicted, gain = room
                     for v, to in evicted:
-                        apply(v, to, "make_room", gain)
-                    plan.room_for = (on_top[0].key, dst)
+                        apply(v, to, "make_room")
+                    plan.room_for, plan.room_gain_ms = (on_top[0].key, dst), round(gain, 3)
                     if sticky:
-                        self.room_made_at[on_top[0].key] = now
+                        for m in on_top[0].members:
+                            self.room_made_at[m] = now
             break
 
         # Results.
