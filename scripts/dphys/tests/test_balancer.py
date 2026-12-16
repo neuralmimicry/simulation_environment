@@ -866,6 +866,27 @@ class TransferSpeed(unittest.TestCase):
         plan = b.plan(workers, soak_units(soak_owner(**WORM_ON_W4)), 1000.0)
         self.assertEqual([(m.unit, m.src, m.dst) for m in plan.moves], [(FLY, "w3", "w5")])
 
+    def test_a_free_worker_that_measured_slow_keeps_its_reading(self) -> None:
+        # w5 measured slow (0.80, contention on its cores, say): the fly's
+        # speed carried over is scaled down with it, so the fly stays put.
+        # The bound rules would give it no way back to qc03.
+        b, workers = soak({**LIVE_2000, "w5": 0.8})
+        plan = b.plan(workers, soak_units(live_2000_owner()), 1000.0)
+        self.assertNotIn(OTHER_FLY, [m.unit for m in plan.moves])
+        # A reading a little below 1 still lets it go.
+        b, workers = soak({**LIVE_2000, "w5": 0.95})
+        plan = b.plan(workers, soak_units(live_2000_owner()), 1000.0)
+        self.assertEqual([(m.unit, m.dst) for m in plan.moves], [(OTHER_FLY, "w5")])
+
+    def test_a_fast_reading_is_not_counted_twice(self) -> None:
+        # sm01 calibrated 16 % faster carries the fly's 0.92 over as 1.07;
+        # the empty w5 reads 1.0 (correction 1.13). Neither pays, and the
+        # correction above 1 does not scale the carried-over speed up.
+        b, workers = soak({"w5": 1.0}, rates={"sm01": SOAK_RATE["qc03"] * 1.16})
+        plan = b.plan(workers, soak_units(soak_owner(**WORM_ON_W4)), 1000.0)
+        self.assertGreater(b.correction["w5"], 1.0)
+        self.assertNotIn(FLY, [m.unit for m in plan.moves])
+
     def test_a_light_island_is_judged_on_learnt_speeds(self) -> None:
         # The fish shares the fly's qc03 worker; the fly is in its bound
         # cooldown. The fly's speed says nothing about the fish, so the fish

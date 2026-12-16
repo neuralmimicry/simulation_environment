@@ -105,7 +105,9 @@ The gain of the bound island's move to a calibrated-faster worker, and of
 the room made for it, is judged by the island's own learnt speed on its
 worker, scaled by the two workers' calibrated speeds (or the destination's
 learnt speed, if higher): a free worker's correction says little about a
-heavy island, relaxing towards 1 while the worker is idle. After the
+heavy island, relaxing towards 1 while the worker is idle. A destination
+that measured slow (a correction below 1) keeps that: it slows any island,
+and the bound rules have no way back to a calibrated-slower host. After the
 restart onto #31 (16 December 20:00) the male fly stayed on qc03 (0.93)
 beside an empty sm01 worker that read 1.03, while the other sm01 worker ran
 the female fly at 1.15: the move read 0.95 ms against the 1.27 ms
@@ -610,14 +612,19 @@ class Balancer:
         def transfer_speed(top: str, wid: str) -> float:
             """The speed the bound island on ``top`` is expected to run at on
             the calibrated-faster worker ``wid``: its own learnt speed on
-            ``top`` scaled by the two workers' calibrated speeds, or ``wid``'s
-            learnt speed if that is higher. A free worker's correction says
+            ``top`` scaled by the two workers' calibrated speeds, and by
+            ``wid``'s correction where that is below 1, or ``wid``'s learnt
+            speed if that is higher. A free worker's correction above 1 says
             little about a heavy island: it relaxes towards 1 while the worker
             is idle (an empty sm01 worker read 1.03 while its sibling ran a fly
             at 1.15, 16 December), or reads fast from props. The island's own
-            worker measures it, and the calibration carries that across."""
+            worker measures it, and the calibration carries that across. One
+            below 1 is kept: the worker measured slow (contention on its cores,
+            say), which slows any island, and the bound rules have no way back
+            to a calibrated-slower host."""
             a, b = usable[top], usable[wid]
-            return max(self.speed(b), self.speed(a) * self.base_speed(b) / self.base_speed(a))
+            slow = min(1.0, self.correction.get(wid, 1.0))
+            return max(self.speed(b), self.speed(a) * self.base_speed(b) / self.base_speed(a) * slow)
 
         def next_to_nothing(cost_ms: float, u: Unit) -> bool:
             """Islands weighing ``cost_ms`` together are within the
