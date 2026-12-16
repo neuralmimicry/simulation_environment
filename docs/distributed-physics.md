@@ -1561,7 +1561,8 @@ body. `--placement static` keeps the cell map for the earlier trials.
   1. it places islands that have no usable worker (dead, disabled,
      drained, too little memory, or a step the island cannot use),
      heaviest first;
-  2. it sheds islands from hosts over their `max_share`;
+  2. it sheds islands from hosts past their `max_share` by more than the
+     shed band, back down to the share;
   3. it makes at most one improvement move off the most loaded worker, if
      the move lowers the maximum by more than 15 % and by at least 0.5 ms.
 
@@ -1576,7 +1577,10 @@ body. `--placement static` keeps the cell map for the earlier trials.
 - **Recovery.** A fenced worker's bodies go where the balancer places them,
   spread over the live workers, instead of all onto the least loaded one.
 - **Hosts.** sm01 (Gail) is disabled unless the config's `hosts` enables
-  it. A host's `max_share` caps its share of the world's physics cost.
+  it. A host's `max_share` caps its share of the world's physics cost: an
+  island joins only within it (plus `share_tolerance`, 0.02), and the host
+  sheds only past `shed_band` (0.02) more, so props merging with an island
+  near the cap do not shed it.
   `pins` keep a body on a worker.
 - **Bound island.** When the bottleneck worker's heaviest island outweighs
   the rest of what it carries, the status names it (`bound_by`): more
@@ -1591,8 +1595,9 @@ body. `--placement static` keeps the cell map for the earlier trials.
   alone after. If the faster host is full (`max_share`) or busy, islands
   lighter by more than `evict_margin_ms` (0.5) leave it first until the
   worker holds next to nothing and the share fits (`make_room` moves, one
-  `balance_room` event), and the island follows in a later round. Each island goes to a faster host, or has room
-  made there, at most once per `bound_cooldown_s` (600 s), counted per body.
+  `balance_room` event), and the island follows in a later round. Each
+  island goes to a faster host, or has room made there, at most once per
+  `bound_cooldown_s` (600 s), counted per body.
   In the 16 December soak a drain left a bio fly on qc03 (33.5 ms per 32 ms
   step, pace 0.91) for hours while sm01 had room for it; with props beside
   it, the fly hopped between qc03 workers in a model of the soak.
@@ -1605,8 +1610,8 @@ body. `--placement static` keeps the cell map for the earlier trials.
   the fish: each move was capped by the other fly, and nothing moved (pace
   0.82). Each such move lowers the sorted list of loads, so it cannot cycle
   on fixed loads. Both flies on sm01 are 13.0 of 25.2 ms, 0.516 against the
-  0.52 the cap allows: props merging with a fly there can tip the host over,
-  and the cap then sheds a fly to qc03.
+  0.52 the cap admits; three props merging with a fly there reach 0.522,
+  inside the shed band, so the cap no longer sheds a fly to qc03 for them.
 
 ### Status endpoint and restart safety
 

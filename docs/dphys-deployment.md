@@ -132,7 +132,11 @@ In short:
     edge hands nothing over.
 - **Host caps.** Hosts can be disabled (`"enabled": false`) or capped to a
   share of the world's physics cost (`"max_share"`). sm01 is disabled
-  unless the config enables it. A host can also get its own silence limit
+  unless the config enables it. An island joins a host only within its
+  share (plus `share_tolerance`, 0.02), but the host sheds islands only past
+  `shed_band` (0.02) more, and then back down to its share; a move between
+  the host's own workers leaves its share as it is and may go ahead. A
+  host can also get its own silence limit
   (`"dead_s"`, above 0.5 s; default `--dead-s`, 3 s): its workers' leases
   and the reaper use it, and the busy limit is at least as long. For
   sm01, where two two-way silences of the 14 December soak coincided with
@@ -167,8 +171,9 @@ In short:
   alone after. If the faster host is full (`max_share`) or busy, islands
   lighter by more than `evict_margin_ms` (0.5) leave it first until the
   worker holds next to nothing and the share fits (`make_room` moves, one
-  `balance_room` event), and the island follows in a later round. Each island goes to a faster host, or has room
-  made there, at most once per `bound_cooldown_s` (600 s), counted per body.
+  `balance_room` event), and the island follows in a later round. Each
+  island goes to a faster host, or has room made there, at most once per
+  `bound_cooldown_s` (600 s), counted per body.
   In the 16 December soak a drain left a bio fly on qc03 (33.5 ms per 32 ms
   step, pace 0.91) for hours while sm01 had room for it; with props beside
   it, the fly hopped between qc03 workers in a model of the soak.
@@ -181,8 +186,8 @@ In short:
   the fish: each move was capped by the other fly, and nothing moved (pace
   0.82). Each such move lowers the sorted list of loads, so it cannot cycle
   on fixed loads. Both flies on sm01 are 13.0 of 25.2 ms, 0.516 against the
-  0.52 the cap allows: props merging with a fly there can tip the host over,
-  and the cap then sheds a fly to qc03.
+  0.52 the cap admits; three props merging with a fly there reach 0.522,
+  inside the shed band, so the cap no longer sheds a fly to qc03 for them.
 - **Aborted handoffs.** One handoff runs at a time, so a stuck one would
   block every later move. A `migrate_abort` event (with `why` and `phase`)
   ends a handoff that cannot finish:

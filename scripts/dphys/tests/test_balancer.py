@@ -820,6 +820,66 @@ class BoundIsland(unittest.TestCase):
         self.assertEqual(b.bound_moved_at, {})
 
 
+
+# Both flies on sm01 (max_share 0.5) are 13.0 of the world's 25.2 ms, 0.516:
+# three props merging with one of them take the host to 0.522.
+FLY_WITH_PROPS = (("AARNN_SLOT_06", "NM_PLAY_W0", "NM_PLAY_W1", "NM_PLAY_W2"),)
+
+
+def flies_on_sm01(**moved: str) -> dict[str, str]:
+    return soak_owner(**{"AARNN_SLOT_06": "w5", **WORM_ON_W4, **moved})
+
+
+class ShedBand(unittest.TestCase):
+    def test_a_host_inside_the_shed_band_keeps_its_islands(self) -> None:
+        owner = flies_on_sm01(**{f"NM_PLAY_W{i}": "w5" for i in range(3)})
+        self.assertAlmostEqual(sm01_share(owner), 13.15 / 25.2)
+        b, workers = soak(LIVE_1341)
+        plan = b.plan(workers, soak_units(owner, FLY_WITH_PROPS), 1000.0, max_moves=0, sticky=False)
+        self.assertEqual((plan.moves, plan.cap_violations), ([], []))
+        # Without the band the cap sheds a fly to qc03 for three props.
+        b, workers = soak(LIVE_1341, shed_band=0.0)
+        plan = b.plan(workers, soak_units(owner, FLY_WITH_PROPS), 1000.0, max_moves=0, sticky=False)
+        self.assertEqual([(m.unit, m.reason) for m in plan.moves], [(OTHER_FLY, "host_cap")])
+
+    def test_a_host_past_the_band_sheds_back_down_to_its_share(self) -> None:
+        # The fish and four props join the flies: 0.583. Shedding the fish
+        # alone would leave 0.524, inside the band but over the share.
+        owner = flies_on_sm01(AARNN_SLOT_07="w6", **{f"NM_PLAY_C{i}": "w5" for i in range(4)})
+        b, workers = soak(LIVE_1341)
+        plan = b.plan(workers, soak_units(owner), 1000.0, max_moves=0, sticky=False)
+        self.assertTrue(plan.moves)
+        self.assertTrue(all(m.reason == "host_cap" for m in plan.moves))
+        self.assertEqual(plan.moves[0].unit, unit_key(["AARNN_SLOT_07"]))
+        self.assertLessEqual(plan.host_share["sm01"], 0.5 + b.cfg.share_tolerance)
+        self.assertGreater(plan.host_share["sm01"], 0.5)  # no more than it must
+        self.assertEqual(plan.cap_violations, [])
+
+    def test_an_island_joins_a_host_only_within_its_share(self) -> None:
+        # sm01 inside the band takes nothing more: a prop left without a
+        # worker (0.524 if it joined) goes to qc03, not to the empty sm01
+        # worker that would carry it fastest, as it does when sm01 may
+        # carry 0.6.
+        owner = flies_on_sm01(NM_PLAY_C0="gone", **{f"NM_PLAY_W{i}": "w5" for i in range(3)})
+        prop = unit_key(["NM_PLAY_C0"])
+        for share, on_sm01 in ((0.5, False), (0.6, True)):
+            b, workers = soak(LIVE_1341, extra={"w7": ("sm01", 2.2)})
+            b.hosts["sm01"] = HostPolicy(max_share=share)
+            plan = b.plan(workers, soak_units(owner, FLY_WITH_PROPS), 1000.0, max_moves=0, sticky=False)
+            self.assertEqual([(m.unit, m.reason) for m in plan.moves], [(prop, "orphan")])
+            self.assertEqual(plan.assignment[prop] == "w7", on_sm01, share)
+            self.assertEqual(host_of(plan.assignment[prop], {"w7": ("sm01", 2.2)}) == "sm01", on_sm01)
+
+    def test_a_move_between_a_hosts_own_workers_ignores_the_band(self) -> None:
+        # Both flies on w5 (w6 back from a drain), sm01 at 0.522: the share
+        # does not change if one crosses to w6, so it may.
+        owner = flies_on_sm01(AARNN_SLOT_09="w5", **{f"NM_PLAY_W{i}": "w5" for i in range(3)})
+        b, workers = soak(LIVE_1341)
+        plan = b.plan(workers, soak_units(owner, FLY_WITH_PROPS), 1000.0, sticky=False)
+        self.assertEqual([(m.unit, m.src, m.dst, m.reason) for m in plan.moves],
+                         [(OTHER_FLY, "w5", "w6", "balance")])
+
+
 class Config(unittest.TestCase):
     def test_config_from_dict(self) -> None:
         cfg = BalancerConfig.from_dict({"hysteresis": 0.2, "max_moves": 2})
@@ -841,6 +901,10 @@ class Config(unittest.TestCase):
         self.assertEqual(BalancerConfig.from_dict({"evict_margin_ms": 0.2}).evict_margin_ms, 0.2)
         with self.assertRaises(ValueError):
             BalancerConfig.from_dict({"evict_margin_ms": -0.1})
+        self.assertEqual(BalancerConfig.from_dict({"shed_band": 0.05}).shed_band, 0.05)
+        for key in ("shed_band", "share_tolerance"):
+            with self.assertRaises(ValueError):
+                BalancerConfig.from_dict({key: -0.01})
 
     def test_host_policy_from_dict(self) -> None:
         self.assertEqual(HostPolicy.from_dict({"enabled": False}), HostPolicy(False, 1.0))

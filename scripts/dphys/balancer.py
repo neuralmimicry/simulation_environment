@@ -36,6 +36,10 @@ so the balancer minimises the maximum load:
    physics step the island cannot use) are placed first, heaviest first,
    each on the worker where it raises the maximum least (LPT).
 2. Hosts over their ``max_share`` of the world's physics cost shed islands.
+   An island joins a host only within its share (``share_tolerance`` above
+   it), but a host sheds only past ``shed_band`` more, and then back down
+   to the share: props merging with a fly that sits near the cap shed
+   nothing. A move between a host's own workers leaves its share as it is.
 3. Then at most ``max_moves`` improvement moves per round, each taking one
    island off the most loaded worker, and only if it lowers the maximum by
    more than ``hysteresis`` of it and by at least ``min_gain_ms``. An island
@@ -243,6 +247,10 @@ class BalancerConfig:
     idle_relax_s: float = 1800.0
     min_mem_mb: int = 1536
     share_tolerance: float = 0.02
+    # A host takes islands up to max_share + share_tolerance but sheds only
+    # past shed_band more (then back down to the share): both flies on sm01
+    # are 0.516 of the world, and three props merging with them reach 0.522.
+    shed_band: float = 0.02
     # A worker bound by one island: the load above which that island may
     # move alone to another host, or have room made for it there, and how
     # often each island may do either.
@@ -267,6 +275,8 @@ class BalancerConfig:
             raise ValueError("balancer: realtime_floor >= 1, idle_relax_s > 0")
         if cfg.bound_min_load < 0 or cfg.bound_cooldown_s < 0 or cfg.evict_margin_ms < 0:
             raise ValueError("balancer: bound_min_load >= 0, bound_cooldown_s >= 0, evict_margin_ms >= 0")
+        if cfg.share_tolerance < 0 or cfg.shed_band < 0:
+            raise ValueError("balancer: share_tolerance >= 0, shed_band >= 0")
         return cfg
 
 
@@ -447,12 +457,15 @@ class Balancer:
         def load(wid: str, extra: float = 0.0) -> float:
             return self.load_of(usable[wid], cost[wid] + extra)
 
+        def cap(host: str) -> float:
+            return self.policy(host).max_share + self.cfg.share_tolerance
+
         def share_ok(unit: Unit, dst: str) -> bool:
             host = usable[dst].host
             src = assign[unit.key]
-            same_host = src in workers and workers[src].host == host
-            after = host_cost.get(host, 0.0) + (0.0 if same_host else unit.cost_ms)
-            return after / total_cost <= self.policy(host).max_share + self.cfg.share_tolerance
+            if src in workers and workers[src].host == host:
+                return True  # the host's share stays as it is, inside the band too
+            return (host_cost.get(host, 0.0) + unit.cost_ms) / total_cost <= cap(host)
 
         def shift(unit: Unit, dst: str) -> None:
             src = assign[unit.key]
@@ -509,11 +522,11 @@ class Balancer:
             else:
                 apply(u, dst, "orphan")
 
-        # 2. Hosts above their share shed islands, the move that leaves the
-        #    lowest maximum load first.
+        # 2. Hosts past their share and the shed band shed islands back down
+        #    to the share, the move that leaves the lowest maximum load first.
+        shedding = {h for h, c in host_cost.items() if c / total_cost > cap(h) + self.cfg.shed_band}
         for _ in range(len(units)):
-            over = sorted(h for h, c in host_cost.items()
-                          if c / total_cost > self.policy(h).max_share + self.cfg.share_tolerance)
+            over = sorted(h for h in shedding if host_cost.get(h, 0.0) / total_cost > cap(h))
             if not over:
                 break
             candidates = []
