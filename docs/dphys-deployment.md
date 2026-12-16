@@ -177,9 +177,9 @@ In short:
   the island's own learnt speed scaled by the calibrated speeds (or the
   destination's learnt speed, if higher): an idle worker's correction
   relaxes towards 1. A destination correction below 1 (it measured slow)
-  scales the carried-over speed down too. After the restart onto #31 (16 December 20:00) the
-  male fly stayed on qc03 beside an empty sm01 worker reading 1.03 while
-  the other sm01 worker ran a fly at 1.15.
+  scales the carried-over speed down too. After the restart onto #31
+  (16 December 20:00) the male fly stayed on qc03 beside an empty sm01
+  worker reading 1.03 while the other sm01 worker ran a fly at 1.15.
   In the 16 December soak a drain left a bio fly on qc03 (33.5 ms per 32 ms
   step, pace 0.91) for hours while sm01 had room for it; with props beside
   it, the fly hopped between qc03 workers in a model of the soak.
