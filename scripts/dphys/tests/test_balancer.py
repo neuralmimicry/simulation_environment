@@ -445,8 +445,9 @@ class BoundIsland(unittest.TestCase):
         self.assertEqual(plan.assignment[FLY], "w3")  # the fly waits for the handoffs
         self.assertEqual(plan.bottleneck, "w3")  # nothing got worse meanwhile
         evicted = {m.unit for m in plan.moves}
-        # w5 is emptied: the fly will hold it alone.
-        self.assertEqual(evicted, {u.key for u in soak_units(owner) if u.owner == "w5"})
+        # w5 is freed (the worm), and props leave it only as far as the
+        # share needs (13.1 / 25.2 = 0.5198): the fly is alone beside the rest.
+        self.assertEqual(evicted, {WORM, unit_key(["NM_PLAY_C0"]), unit_key(["NM_PLAY_C1"])})
         self.assertNotIn(OTHER_FLY, evicted)
         for m in plan.moves:
             self.assertEqual((m.src, m.reason, m.gain_ms), ("w5", "make_room", 0.0))
@@ -503,6 +504,13 @@ class BoundIsland(unittest.TestCase):
         plan = b.plan(workers, soak_units(owner), 1000.0)
         self.assertEqual(plan.room_for, (FLY, "w5"))
         self.assertEqual([(m.unit, m.reason) for m in plan.moves], [(unit_key(["AARNN_SLOT_07"]), "make_room")])
+        # Likewise with the share to spare (the other fly on qc03, the NAO on
+        # w6): the fly does not join the fish, though the host would fit both.
+        owner = soak_owner(AARNN_SLOT_07="w5", AARNN_SLOT_09="w1", AARNN_NETWORK_NAO_0="w6", **WORM_ON_W4)
+        b, workers = soak()
+        plan = b.plan(workers, soak_units(owner), 1000.0)
+        self.assertNotIn(FLY, {m.unit for m in plan.moves})
+        self.assertIsNotNone(plan.room_for)
 
     def test_bound_island_under_real_time_stays(self) -> None:
         # The bound worker keeps real time (load below 1): no churn, though
@@ -645,12 +653,42 @@ class BoundIsland(unittest.TestCase):
         later = b.plan(workers, soak_units(owner, groups=(("AARNN_NETWORK_NAO_0", "NM_PLAY_W0"),)), 1100.0)
         self.assertEqual([(m.unit, m.src, m.dst) for m in later.moves], [(nao, "w0", "w7")])
 
-    def test_room_is_made_only_on_a_worker_that_can_be_emptied(self) -> None:
-        # A prop pinned to w5 would stay: the fly could never hold w5 alone.
+    def test_room_is_made_only_on_a_worker_that_can_be_freed(self) -> None:
+        # The worm pinned to w5 would stay: the fly could never be alone there.
         b, workers = soak()
-        plan = b.plan(workers, soak_units(soak_owner(), pinned={"NM_PLAY_C3": "w5"}), 1000.0)
+        plan = b.plan(workers, soak_units(soak_owner(), pinned={"AARNN_NETWORK_CELEGANS_01": "w5"}), 1000.0)
         self.assertIsNone(plan.room_for)
         self.assertEqual(plan.moves, [])
+        # Nor where the worm could leave but the pinned fish would stay (sm01's
+        # w6 out of the pool, so w5 is the only faster worker).
+        b, workers = soak()
+        del workers["w6"]
+        owner = soak_owner(AARNN_SLOT_09="w1", AARNN_SLOT_07="w5")
+        plan = b.plan(workers, soak_units(owner, pinned={"AARNN_SLOT_07": "w5"}), 1000.0)
+        self.assertEqual((plan.bottleneck, plan.bound_by), ("w3", FLY))
+        self.assertEqual((plan.moves, plan.room_for), ([], None))
+        # A pinned prop may stay: next to nothing beside the fly.
+        b, workers = soak()
+        plan = b.plan(workers, soak_units(soak_owner(), pinned={"NM_PLAY_C3": "w5"}), 1000.0)
+        self.assertEqual(plan.room_for, (FLY, "w5"))
+        self.assertNotIn(unit_key(["NM_PLAY_C3"]), {m.unit for m in plan.moves})
+
+    def test_a_fly_touching_a_prop_does_not_evict_the_other_fly(self) -> None:
+        # The female fly touches a prop (6.55 ms) and is bound on w3; the
+        # male (6.5) holds sm01's w6, the fish is pinned to w5. The male is as
+        # heavy: evicted to qc03 he would be bound there and come back for
+        # room of his own, moving nothing but the bottleneck.
+        group = (("AARNN_SLOT_06", "NM_PLAY_W0"),)
+        owner = soak_owner(NM_PLAY_W0="w3", AARNN_SLOT_07="w5", **WORM_ON_W4)
+        units = soak_units(owner, groups=group, pinned={"AARNN_SLOT_07": "w5"})
+        b, workers = soak()
+        plan = b.plan(workers, units, 1000.0)
+        self.assertEqual((plan.bottleneck, plan.bound_by), ("w3", unit_key(group[0])))
+        self.assertEqual((plan.moves, plan.room_for), ([], None))
+        # Without the margin, the strictly lighter male would make room.
+        b, workers = soak(evict_margin_ms=0.0)
+        plan = b.plan(workers, units, 1000.0)
+        self.assertEqual([(m.unit, m.src) for m in plan.moves], [(OTHER_FLY, "w6")])
 
     def test_an_island_in_its_own_bound_cooldown_is_not_evicted(self) -> None:
         # The worm moved alone off a bound worker a moment ago.
@@ -698,7 +736,8 @@ class BoundIsland(unittest.TestCase):
         b.correction["w0"] = 1.5 / b.base_speed(workers["w0"])
         room = b.plan(workers, soak_units(owner), 1800.0)
         self.assertEqual(room.room_for, (OTHER_FLY, "w5"))
-        self.assertEqual([(m.unit, m.reason) for m in room.moves], [(WORM, "make_room")])
+        self.assertIn(WORM, {m.unit for m in room.moves})  # and props, for the share
+        self.assertEqual({(m.reason, host_of(m.dst)) for m in room.moves}, {("make_room", "qc03")})
         owner = applied(b, owner, room, 1800.0)
         follow = b.plan(workers, soak_units(owner), 1831.0)
         self.assertEqual([(m.unit, m.src, m.dst) for m in follow.moves], [(OTHER_FLY, "w4", "w5")])
@@ -717,22 +756,23 @@ class BoundIsland(unittest.TestCase):
 
     def test_a_fly_beside_props_moves_only_by_the_bound_rules(self) -> None:
         # Two props beside the female fly on w3: it is alone there. The other
-        # fly is on sm01 and the worm's w5 holds a pinned prop (no room). On
+        # fly is on sm01 and the worm is pinned to w5 (no room). On
         # learnt speeds the fly would hop to qc03's fast-reading w2 (one prop,
         # so free for it) and on, the cycle the 16 December model showed; it
         # moves only to a faster host, so it stays.
         owner = soak_owner(NM_PLAY_W0="w3", NM_PLAY_W1="w3", NM_PLAY_W2="w2", NM_PLAY_W3="w4")
-        pinned = {"NM_PLAY_C3": "w5"}
+        pinned = {"AARNN_NETWORK_CELEGANS_01": "w5"}
         b, workers = soak({"w2": 1.5, "w4": 1.5})
         plan = b.plan(workers, soak_units(owner, pinned=pinned), 1000.0)
         self.assertEqual((plan.bottleneck, plan.bound_by), ("w3", FLY))
         self.assertGreater(plan.max_load, 1.0)
         self.assertEqual((plan.moves, plan.room_for), ([], None))
-        # The worm joins it (the fly still outweighs it, but no longer alone)
-        # and w4 is empty: the fly leaves for w4 once, with no bound cooldown,
-        # the move cannot repeat.
-        owner.update(AARNN_NETWORK_CELEGANS_01="w3", NM_PLAY_W3="w0")
-        b.correction["w2"] = 0.77 / b.base_speed(workers["w2"])  # as at 11:15
+        # The fish joins it (the fly still outweighs it, but is no longer
+        # alone) and w4 is empty: the fly leaves for w4 once, with no bound
+        # cooldown, the move cannot repeat.
+        owner.update(AARNN_SLOT_07="w3", NM_PLAY_W3="w0")
+        for slow in ("w1", "w2"):  # the other free qc03 workers read slow
+            b.correction[slow] = 0.77 / b.base_speed(workers[slow])
         before = b.plan(workers, soak_units(owner, pinned=pinned), 1000.0, max_moves=0, sticky=False)
         self.assertEqual((before.bottleneck, before.bound_by), ("w3", FLY))
         moved = b.plan(workers, soak_units(owner, pinned=pinned), 1000.0)
@@ -798,6 +838,9 @@ class Config(unittest.TestCase):
             BalancerConfig.from_dict({"bound_min_load": -1})
         with self.assertRaises(ValueError):
             BalancerConfig.from_dict({"bound_cooldown_s": -1})
+        self.assertEqual(BalancerConfig.from_dict({"evict_margin_ms": 0.2}).evict_margin_ms, 0.2)
+        with self.assertRaises(ValueError):
+            BalancerConfig.from_dict({"evict_margin_ms": -0.1})
 
     def test_host_policy_from_dict(self) -> None:
         self.assertEqual(HostPolicy.from_dict({"enabled": False}), HostPolicy(False, 1.0))

@@ -154,18 +154,20 @@ In short:
   `state` means it went on into a step, `gate_wait` that it was waiting at
   its gate), how long it was silent and the limit; `/status` counts each
   worker's heartbeats (`gate_waits`).
-- **Single-island bound.** When the bottleneck worker's heaviest island
-  outweighs the rest of what it carries, the status names it (`bound_by`):
-  more workers alone cannot help. When that worker cannot keep real time
-  (predicted load above `bound_min_load`, 1.0), the island may move, by no
-  other rule, onto a worker that holds next to nothing (less than the
-  hysteresis of its cost, such as props). If the island is alone in that
-  sense, only onto one whose calibrated speed (not the learnt correction)
-  beats its own by the hysteresis, which keeps it off its own host; if it
-  shares its worker with more (a fly beside the fish), onto any, once. If
-  the faster host is full (`max_share`) or busy, lighter islands leave it
-  first (`make_room` moves, one `balance_room` event) and the island
-  follows in a later round. Each island goes to a faster host, or has room
+- **Bound island.** When the bottleneck worker's heaviest island outweighs
+  the rest of what it carries, the status names it (`bound_by`): more
+  workers alone cannot help. When that worker cannot keep real time
+  (predicted load above `bound_min_load`, 1.0), the improvement step moves
+  the island only onto a worker that holds next to nothing (less than the
+  hysteresis of its cost, such as props); orphan placement and host caps
+  still apply. If the island is alone in that sense, only onto one whose
+  calibrated speed (not the learnt correction) beats its own by the
+  hysteresis, which keeps it off its own host; if it shares its worker with
+  more (a fly beside the fish), onto any, without a cooldown, and it is
+  alone after. If the faster host is full (`max_share`) or busy, islands
+  lighter by more than `evict_margin_ms` (0.5) leave it first until the
+  worker holds next to nothing and the share fits (`make_room` moves, one
+  `balance_room` event), and the island follows in a later round. Each island goes to a faster host, or has room
   made there, at most once per `bound_cooldown_s` (600 s), counted per body.
   In the 16 December soak a drain left a bio fly on qc03 (33.5 ms per 32 ms
   step, pace 0.91) for hours while sm01 had room for it; with props beside
@@ -178,7 +180,9 @@ In short:
   16 December one fly held a qc03 worker alone and the other shared one with
   the fish: each move was capped by the other fly, and nothing moved (pace
   0.82). Each such move lowers the sorted list of loads, so it cannot cycle
-  on fixed loads.
+  on fixed loads. Both flies on sm01 are 13.0 of 25.2 ms, 0.516 against the
+  0.52 the cap allows: props merging with a fly there can tip the host over,
+  and the cap then sheds a fly to qc03.
 - **Aborted handoffs.** One handoff runs at a time, so a stuck one would
   block every later move. A `migrate_abort` event (with `why` and `phase`)
   ends a handoff that cannot finish:

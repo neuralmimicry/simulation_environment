@@ -47,8 +47,9 @@ so the balancer minimises the maximum load:
    with the fish; each move was capped by the other fly, and nothing moved.
    The local gain moves only islands lighter than the heaviest on the worker,
    and the island the worker is bound by under the rules below. Each such
-   move lowers the sorted list of loads, so moves on fixed loads cannot
-   cycle.
+   move lowers the sorted list of loads, so step 3 moves on fixed loads
+   cannot cycle (make_room moves on their own need not lower it, but never
+   raise the maximum).
 
 A bottleneck worker is ``bound_by`` its heaviest island when that island
 outweighs the rest of what it carries together (one alone, or a fly with
@@ -62,14 +63,20 @@ calibrated:
 
 - alone, by the step 3 rule, onto such a worker that holds next to nothing
   (islands weighing less than ``hysteresis`` of it together, such as props),
-  so that it is alone there and only these rules can move it again. An
-  island alone in that sense moves no other way; one that shares its worker
-  with more may also move onto any worker holding next to nothing, once: it
-  is then alone;
+  so that it is alone there and only these rules can move it again. Step 3
+  moves an island alone in that sense no other way (steps 1 and 2 still
+  repair a broken placement: a dead worker, a host over its share). One
+  that shares its worker with more may also move onto any worker holding
+  next to nothing, with no cooldown: it is then alone, and moves that way
+  again only once something more joins it (an orphan from a drain, an
+  evicted island, a contact merge);
 - if no such move passes, because that host is full (its ``max_share``) or
-  busy, the plan makes room: it empties one such worker, and while the host
-  is still over its share, moves lighter islands off the host's other
-  workers too, all onto workers off that host (``make_room`` moves). It
+  busy, the plan makes room: it frees one such worker (moves islands off it,
+  heaviest first, until what is left is next to nothing), and while the
+  host is still over its share, moves lighter islands off the host's
+  workers too, all onto workers off that host (``make_room`` moves).
+  Lighter means by more than ``evict_margin_ms``: a fly touching a prop
+  does not evict the other fly. It
   does so only if the island's own move would then pass the step 3 rule,
   charged a full region affinity, with every worker an evicted island goes
   to counted in its local gain. The island follows in a later round, by
@@ -87,7 +94,8 @@ fly with two props beside it hopped between qc03 workers that read fast only
 because they carried little (a model of the soak, once the other fly had
 reached sm01); so only these rules move the island a worker is bound by,
 props or not. For the same reason only islands lighter than the bound one
-make room: one as heavy would only move the bottleneck.
+(by ``evict_margin_ms``) make room: one as heavy would only move the
+bottleneck.
 
 Each island moves to a faster host, and has room made for it there, at
 most once per ``bound_cooldown_s`` (600 s), counted on its heaviest body
@@ -240,6 +248,9 @@ class BalancerConfig:
     # often each island may do either.
     bound_min_load: float = 1.0
     bound_cooldown_s: float = 600.0
+    # An island must be lighter than the bound one by more than this to make
+    # room for it: a fly touching a prop (6.55 ms) is as heavy as a bare fly.
+    evict_margin_ms: float = 0.5
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object] | None) -> "BalancerConfig":
@@ -254,8 +265,8 @@ class BalancerConfig:
             raise ValueError("balancer: correction_min <= 1 <= correction_max")
         if cfg.realtime_floor < 1.0 or cfg.idle_relax_s <= 0:
             raise ValueError("balancer: realtime_floor >= 1, idle_relax_s > 0")
-        if cfg.bound_min_load < 0 or cfg.bound_cooldown_s < 0:
-            raise ValueError("balancer: bound_min_load >= 0, bound_cooldown_s >= 0")
+        if cfg.bound_min_load < 0 or cfg.bound_cooldown_s < 0 or cfg.evict_margin_ms < 0:
+            raise ValueError("balancer: bound_min_load >= 0, bound_cooldown_s >= 0, evict_margin_ms >= 0")
         return cfg
 
 
@@ -577,8 +588,11 @@ class Balancer:
                     and load(top) > self.cfg.bound_min_load and not self.bound_cooling(u, last, now))
 
         def evictable(v: Unit, u: Unit) -> bool:
-            # Lighter only: an island as heavy would only move the bottleneck.
-            return (v.movable and not v.pinned and not self.cooling(v, now) and v.cost_ms < u.cost_ms
+            # Lighter only, by evict_margin_ms: an island as heavy (the other
+            # fly, against a fly touching a prop) would only move the
+            # bottleneck, and then come back for room of its own.
+            return (v.movable and not v.pinned and not self.cooling(v, now)
+                    and v.cost_ms < u.cost_ms - self.cfg.evict_margin_ms
                     and not self.bound_cooling(v, self.bound_moved_at, now))
 
         def eviction_target(v: Unit, top: str, dst: str) -> str | None:
@@ -596,9 +610,10 @@ class Balancer:
                       threshold: float) -> tuple[str, list[tuple[Unit, str]], float] | None:
             """The cheapest way to free a calibrated-faster worker for the
             bound island ``u``: (worker, [(island, new worker)], predicted
-            gain). The worker is emptied, so the island will hold it alone;
-            then, while the host is over its share, lighter islands leave the
-            host's other workers too. Evicted islands go off that host.
+            gain). The worker is freed (next to nothing is left on it), so the
+            island will be alone there; then, while the host is over its
+            share, lighter islands leave the host's workers too, the freed one
+            included. Evicted islands go off that host.
 
             The island's own move is charged a full region affinity: the
             moves change the region owners, and with them the tie-breaker
@@ -624,24 +639,27 @@ class Balancer:
                 host = usable[dst].host
                 saved = snapshot()
                 evicted: list[tuple[Unit, str]] = []
-                emptied = True
+                freed = True
                 for v in by_weight(v for v in units if assign[v.key] == dst):
+                    if next_to_nothing(sum(w.cost_ms for w in units if assign[w.key] == dst), u):
+                        break  # props may stay: the island is alone beside them
                     to = eviction_target(v, top, dst) if evictable(v, u) else None
                     if to is None:
-                        emptied = False
+                        freed = False
                         break
                     shift(v, to)
                     evicted.append((v, to))
-                siblings = by_weight(v for v in units if assign[v.key] in usable and assign[v.key] != dst
-                                     and usable[assign[v.key]].host == host)  # type: ignore[index]
-                for v in siblings if emptied else []:
+                # The host's share counts what stayed on the freed worker too.
+                on_host = by_weight(v for v in units if assign[v.key] in usable
+                                    and usable[assign[v.key]].host == host)  # type: ignore[index]
+                for v in on_host if freed else []:
                     if share_ok(u, dst):
                         break
                     to = eviction_target(v, top, dst) if evictable(v, u) else None
                     if to is not None:
                         shift(v, to)
                         evicted.append((v, to))
-                paid = pays(dst, evicted) if emptied else None
+                paid = pays(dst, evicted) if freed else None
                 # Only called behind real time (bound_may_act), so the local
                 # gain may carry it, as in step 3.
                 if evicted and paid is not None and passes(*paid, threshold, True):
