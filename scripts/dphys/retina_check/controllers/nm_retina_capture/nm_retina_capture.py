@@ -20,11 +20,11 @@ import os
 import sys
 from pathlib import Path
 
-from controller import Node, Robot  # type: ignore[import-not-found]
+from controller import Node, Supervisor  # type: ignore[import-not-found]
 
 
 def main() -> int:
-    robot = Robot()
+    robot = Supervisor()  # the world makes both robots supervisors, to quit
     step = int(robot.getBasicTimeStep())
     out = Path(os.environ["NM_RETINA_OUT"])
     period = max(step, int(os.environ.get("NM_RETINA_PERIOD_MS", "64")))

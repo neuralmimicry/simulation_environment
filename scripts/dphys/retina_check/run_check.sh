@@ -18,7 +18,8 @@
 # renders and the probes (default 1244): never a live world's port (1234 on
 # the Webots hosts). Local check without a GPU: --a mesa --b mesa, and
 # --a-env LP_NUM_THREADS=1 --b-env LP_NUM_THREADS=2. Exit status: that of
-# compare.py (0 pass, 1 fail, 2 not comparable), 3 if a render failed.
+# compare.py (0 pass, 1 fail, 2 not comparable); 2 also when a render that
+# asked for nvidia did not get it; 3 if a render failed.
 # Env: WEBOTS_HOME (default /usr/local/webots).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -26,7 +27,7 @@ dphys="$(cd "$here/.." && pwd)"
 protos="$(cd "$here/../../../webots_world/protos" && pwd)"
 webots_home="${WEBOTS_HOME:-/usr/local/webots}"
 
-usage() { sed -n '11,15p' "$0" >&2; exit 2; }
+usage() { sed -n '11,13p' "$0" >&2; exit 2; }
 [[ $# -ge 1 ]] || usage
 out=$1; shift
 max_delta="" a_vendor=nvidia b_vendor=mesa prefs=mesa port=1244 frames=16 timeout_s=300
@@ -51,9 +52,17 @@ for v in "$a_vendor" "$b_vendor"; do
 done
 mkdir -p "$out"
 
+# Remove the current render's temporary project and home on any exit,
+# including a timeout or a signal.
+project="" home=""
+cleanup() { [[ -n "$project" ]] && rm -rf "$project"; [[ -n "$home" ]] && rm -rf "$home"; project="" home=""; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 render() {  # render NAME VENDOR [K=V...]
   local name=$1 vendor=$2; shift 2
-  local dir="$out/$name" project home
+  local dir="$out/$name"
   rm -rf "$dir"; mkdir -p "$dir"
   project=$(mktemp -d "${TMPDIR:-/tmp}/nm-retina-project.XXXXXX")
   home=$(mktemp -d "${TMPDIR:-/tmp}/nm-retina-home.XXXXXX")
@@ -70,7 +79,7 @@ render() {  # render NAME VENDOR [K=V...]
     xvfb-run -a -s '-screen 0 640x480x24 +extension GLX +render -noreset' \
     "$webots_home/webots" --batch --stdout --stderr --mode=fast --no-rendering --minimize \
     --port="$port" "$project/worlds/nm_retina_check.wbt" > "$dir/webots.log" 2>&1 || rc=$?
-  rm -rf "$project" "$home"
+  cleanup
   if [[ ! -e "$dir/rc_fly/done" || ! -e "$dir/rc_nao/done" ]]; then
     echo "render $name failed (webots exit $rc); see $dir/webots.log" >&2
     return 1
@@ -79,9 +88,15 @@ render() {  # render NAME VENDOR [K=V...]
 
 render a "$a_vendor" ${a_env[@]+"${a_env[@]}"} || exit 3
 render b "$b_vendor" ${b_env[@]+"${b_env[@]}"} || exit 3
-if [[ "$a_vendor" == nvidia ]] && ! grep -qi nvidia "$out/a/renderer.txt"; then
-  echo "render a asked for nvidia but got $(cat "$out/a/renderer.txt"): not a GPU comparison" >&2
-fi
+# A render that asked for NVIDIA but got another renderer would compare
+# Mesa with Mesa and pass: refuse it as not comparable.
+for name in a b; do
+  vendor=$a_vendor; [[ $name == b ]] && vendor=$b_vendor
+  if [[ "$vendor" == nvidia ]] && ! grep -qi nvidia "$out/$name/renderer.txt"; then
+    echo "render $name asked for nvidia but got $(cat "$out/$name/renderer.txt"): not a GPU comparison" >&2
+    exit 2
+  fi
+done
 rc=0
 python3 "$here/compare.py" "$out/a" "$out/b" --max-retina-delta "$max_delta" | tee "$out/compare.json" || rc=$?
 exit "$rc"
