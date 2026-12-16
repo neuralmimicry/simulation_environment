@@ -1,0 +1,58 @@
+#VRML_SIM R2027a utf8
+
+EXTERNPROTO "https://raw.githubusercontent.com/cyberbotics/webots/R2027a/projects/objects/floors/protos/RectangleArena.proto"
+EXTERNPROTO "../protos/DrosophilaMelanogaster.proto"
+EXTERNPROTO "../protos/NaoPlus.proto"
+
+WorldInfo {
+  info [
+    "Retina comparison: the same scene seen by a fly's eyes and a NAO+ CameraTop,"
+    "rendered once per OpenGL vendor (scripts/dphys/retina_check/run_check.sh)."
+    "../protos is the repository's webots_world/protos, linked in by the runner."
+  ]
+  basicTimeStep 8
+}
+Viewpoint {
+  orientation -0.2 0.1 0.97 2.4
+  position 1.2 -1.0 0.8
+}
+Background {
+  skyColor [ 0.45 0.6 0.8 ]
+}
+DirectionalLight {
+  direction -0.4 0.6 -1
+  castShadows TRUE
+}
+PointLight {
+  location 0.3 0.4 0.6
+  intensity 0.6
+}
+RectangleArena {
+  floorSize 3 3
+}
+# Near the fly (centimetres): coloured blocks and a ball in front of and
+# beside its eyes.
+Solid { name "rc_fly_red" translation 0.03 0.012 0.006 children [ Shape { appearance PBRAppearance { baseColor 0.85 0.15 0.1 roughness 0.5 metalness 0 } geometry Box { size 0.012 0.012 0.012 } } ] }
+Solid { name "rc_fly_blue" translation 0.025 -0.018 0.008 children [ Shape { appearance PBRAppearance { baseColor 0.1 0.25 0.9 roughness 0.3 metalness 0 } geometry Sphere { radius 0.008 subdivision 3 } } ] }
+Solid { name "rc_fly_white" translation -0.005 0.03 0.01 children [ Shape { appearance PBRAppearance { baseColor 0.95 0.95 0.92 roughness 0.8 metalness 0 } geometry Box { size 0.03 0.006 0.02 } } ] }
+Solid { name "rc_fly_dark" translation 0.0 -0.035 0.01 children [ Shape { appearance PBRAppearance { baseColor 0.08 0.08 0.1 roughness 0.9 metalness 0 } geometry Cylinder { height 0.02 radius 0.006 } } ] }
+# In front of the NAO (metres).
+Solid { name "rc_nao_yellow" translation 0.5 0.15 0.15 children [ Shape { appearance PBRAppearance { baseColor 0.95 0.8 0.1 roughness 0.4 metalness 0 } geometry Box { size 0.3 0.3 0.3 } } ] }
+Solid { name "rc_nao_green" translation 0.7 -0.3 0.25 children [ Shape { appearance PBRAppearance { baseColor 0.1 0.7 0.25 roughness 0.6 metalness 0 } geometry Sphere { radius 0.25 subdivision 3 } } ] }
+Solid { name "rc_nao_grey" translation 1.1 0.4 0.4 children [ Shape { appearance PBRAppearance { baseColor 0.5 0.5 0.55 roughness 0.2 metalness 0.6 } geometry Cylinder { height 0.8 radius 0.12 } } ] }
+DEF RC_FLY DrosophilaMelanogaster {
+  translation 0 0 0.0094389
+  name "rc_fly"
+  controller "nm_retina_capture"
+  controllerArgs [ "l_eye_cam,r_eye_cam" ]
+  supervisor TRUE
+}
+DEF RC_NAO NaoPlus {
+  translation -0.6 0 0.334
+  name "rc_nao"
+  controller "nm_retina_capture"
+  controllerArgs [ "CameraTop" ]
+  supervisor TRUE
+  cameraWidth 80
+  cameraHeight 60
+}

@@ -31,6 +31,12 @@ content=$(cat "$here/worlds/nm_dphys_calibration.wbt" "$here/controllers/nm_dphy
 # NM_DPHYS_HOST: the host's name when this runs in a container (whose own
 # hostname changes with every container).
 key="${NM_DPHYS_HOST:-$(hostname -s)}|$(uname -m)|${release:-unknown}|$content"
+# With GPU rendering (launch_worker.sh, NM_DPHYS_GPU=auto), the renderer and
+# the pinned camera preferences are part of the key ("|" replaced: field 3
+# must stay the release). Without it the key is as before.
+if [ -n "${NM_DPHYS_GL_RENDERER:-}" ]; then
+  key="$key|$(printf '%s' "$NM_DPHYS_GL_RENDERER" | tr '|' '/')|$(printf '%s' "${NM_DPHYS_GL_PREFS_SIGNATURE:-none}" | tr '|' '/')"
+fi
 
 cached_rate() {
   python3 - "$cache" "$key" "$max_age" <<'PY'
