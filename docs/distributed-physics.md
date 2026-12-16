@@ -1578,8 +1578,17 @@ body. `--placement static` keeps the cell map for the earlier trials.
 - **Hosts.** sm01 (Gail) is disabled unless the config's `hosts` enables
   it. A host's `max_share` caps its share of the world's physics cost.
   `pins` keep a body on a worker.
-- **Single-island bound.** When the bottleneck worker holds one island,
-  `/status` names it (`bound_by`) rather than moving things around.
+- **Single-island bound.** When the bottleneck worker holds a single island,
+  the status names it (`bound_by`): more workers alone cannot help. When
+  that worker cannot keep real time (predicted load above
+  `bound_min_load`, 1.0), the island may move alone onto an empty worker
+  whose calibrated speed (not the learnt correction) beats its own by the
+  hysteresis, which keeps it off its own host. If that host is full
+  (`max_share`) or busy, lighter islands leave it first (`make_room` moves,
+  one `balance_room` event) and the island follows in a later round. Each
+  island does either at most once per `bound_cooldown_s` (600 s), counted
+  per body. In the 16 December soak a drain left a bio fly on qc03
+  (33.5 ms per 32 ms step, pace 0.91) for hours while sm01 had room for it.
 
 ### Status endpoint and restart safety
 

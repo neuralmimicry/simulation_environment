@@ -329,6 +329,311 @@ class Learning(unittest.TestCase):
         self.assertEqual(b.speed(WorkerState("a", "h", "amd64", 0.5, 8000, None)), 0.5)
 
 
+# The 16 December soak (R2027a, wall pacing, sm01 max_share 0.5): five qc03
+# workers and two on sm01, with the calibrated step rates and the learnt
+# speeds the coordinator reported at 11:15. A bio fly takes about 33.5 ms per
+# 32 ms agent step on qc03 and 27 ms on sm01; the corrections follow what
+# each worker carries (w5, with the worm, at the 2.0 ceiling).
+SOAK_RATE = {"qc03": 1.6841, "sm01": 2.2574}
+SOAK_SPEEDS = {"w0": ("qc03", 1.28), "w1": ("qc03", 1.53), "w2": ("qc03", 0.77),
+               "w3": ("qc03", 0.92), "w4": ("qc03", 1.43),
+               "w5": ("sm01", 2.05), "w6": ("sm01", 1.15)}
+SOAK_COSTS = {"AARNN_NETWORK_NAO_0": 4.4, "AARNN_SLOT_07": 1.5, "AARNN_SLOT_06": 6.5,
+              "AARNN_SLOT_09": 6.5, "AARNN_NETWORK_CELEGANS_01": 5.8,
+              **{f"NM_PLAY_W{i}": 0.05 for i in range(6)},
+              **{f"NM_PLAY_C{i}": 0.05 for i in range(4)}}
+FLY = unit_key(["AARNN_SLOT_06"])
+WORM = unit_key(["AARNN_NETWORK_CELEGANS_01"])
+OTHER_FLY = unit_key(["AARNN_SLOT_09"])
+WORM_ON_W4 = {"AARNN_NETWORK_CELEGANS_01": "w4", **{f"NM_PLAY_C{i}": "w4" for i in range(4)}}
+
+
+def soak(speeds: dict[str, float] | None = None, extra: dict[str, tuple[str, float]] | None = None,
+         region_owner: dict[str, str] | None = None, rates: dict[str, float] | None = None,
+         worker_rates: dict[str, float | None] | None = None,
+         **cfg: object) -> tuple[Balancer, dict[str, WorkerState]]:
+    """A balancer and workers whose speed() gives the soak's figures: the
+    host's calibrated rate times a learnt correction."""
+    table = {wid: (host, (speeds or {}).get(wid, speed)) for wid, (host, speed) in SOAK_SPEEDS.items()}
+    table.update(extra or {})
+    rate = {**SOAK_RATE, **(rates or {})}
+    b = Balancer(BalancerConfig(**cfg), {"sm01": HostPolicy(max_share=0.5)},  # type: ignore[arg-type]
+                 region_owner=region_owner)
+    workers = {}
+    for wid, (host, speed) in table.items():
+        step_rate = (worker_rates or {}).get(wid, rate.get(host))
+        workers[wid] = WorkerState(wid, host, "amd64" if host == "sm01" else "arm64", 2, 8000,
+                                   step_rate, realtime=False)
+        b.correction[wid] = speed / b.base_speed(workers[wid])
+    for wid, (host, speed) in table.items():
+        assert abs(b.speed(workers[wid]) - speed) < 1e-9
+    return b, workers
+
+
+def soak_units(owner: dict[str, str], groups: tuple[tuple[str, ...], ...] = (),
+               pinned: dict[str, str] | None = None) -> list[Unit]:
+    """One island per body (each in its own cell), except the given groups;
+    the heaviest body anchors each, as in the coordinator."""
+    grouped = {m for g in groups for m in g}
+    islands = [g for g in groups] + [(n,) for n in SOAK_COSTS if n not in grouped]
+    out = []
+    for g in islands:
+        anchor = max(g, key=lambda m: (SOAK_COSTS[m], m))
+        out.append(Unit(unit_key(g), tuple(g), round(sum(SOAK_COSTS[m] for m in g), 4), f"cell_{anchor}",
+                        owner[anchor], 8 if any(SOAK_COSTS[m] > 0.05 for m in g) else 32,
+                        pinned=(pinned or {}).get(anchor), anchor=anchor))
+    return out
+
+
+def soak_owner(**moved: str) -> dict[str, str]:
+    """11:15 UTC: a drain left the female fly on qc03 (w3) and the worm on sm01 (w5)."""
+    owner = {"AARNN_NETWORK_NAO_0": "w0", "AARNN_SLOT_07": "w1", "AARNN_SLOT_06": "w3",
+             "AARNN_NETWORK_CELEGANS_01": "w5", "AARNN_SLOT_09": "w6"}
+    owner.update({f"NM_PLAY_W{i}": "w0" for i in range(6)})
+    owner.update({f"NM_PLAY_C{i}": "w5" for i in range(4)})
+    owner.update(moved)
+    return owner
+
+
+def host_of(wid: str, extra: dict[str, tuple[str, float]] | None = None) -> str:
+    return {**SOAK_SPEEDS, **(extra or {})}[wid][0]
+
+
+def sm01_share(owner: dict[str, str], extra: dict[str, tuple[str, float]] | None = None) -> float:
+    return (sum(c for n, c in SOAK_COSTS.items() if host_of(owner[n], extra) == "sm01")
+            / sum(SOAK_COSTS.values()))
+
+
+def applied(b: Balancer, owner: dict[str, str], plan, now: float) -> dict[str, str]:  # type: ignore[no-untyped-def]
+    owner = dict(owner)
+    for m in plan.moves:
+        for name in m.members:
+            owner[name] = m.dst
+        b.record_move(m.members, now)
+    return owner
+
+
+class BoundIsland(unittest.TestCase):
+    def test_lone_island_moves_to_a_faster_host_with_room(self) -> None:
+        # 10:20-11:10: sm01's w5 was empty (the worm on qc03), the fly stayed on qc03.
+        owner = soak_owner(**WORM_ON_W4)
+        b, workers = soak()
+        plan = b.plan(workers, soak_units(owner), 1000.0)
+        self.assertEqual([(m.unit, m.src, m.dst, m.reason) for m in plan.moves],
+                         [(FLY, "w3", "w5", "balance")])
+        self.assertGreater(plan.moves[0].gain_ms, 0)
+        self.assertLessEqual(sm01_share(applied(b, owner, plan, 1000.0)), 0.5 + b.cfg.share_tolerance)
+
+    def test_room_is_made_then_the_island_follows(self) -> None:
+        owner = soak_owner()
+        b, workers = soak()
+        plan = b.plan(workers, soak_units(owner), 1000.0)
+        self.assertEqual(plan.room_for, (FLY, "w5"))
+        self.assertGreater(plan.room_gain_ms, 0)
+        self.assertEqual(plan.assignment[FLY], "w3")  # the fly waits for the handoffs
+        self.assertEqual(plan.bottleneck, "w3")  # nothing got worse meanwhile
+        evicted = {m.unit for m in plan.moves}
+        # w5 is emptied: the fly will hold it alone.
+        self.assertEqual(evicted, {u.key for u in soak_units(owner) if u.owner == "w5"})
+        self.assertNotIn(OTHER_FLY, evicted)
+        for m in plan.moves:
+            self.assertEqual((m.src, m.reason, m.gain_ms), ("w5", "make_room", 0.0))
+            self.assertNotEqual(m.dst, "w3")  # never onto the bound worker
+            self.assertEqual(host_of(m.dst), "qc03")
+        owner = applied(b, owner, plan, 1000.0)
+        follow = b.plan(workers, soak_units(owner), 1002.0)
+        self.assertEqual([(m.unit, m.dst, m.reason) for m in follow.moves], [(FLY, "w5", "balance")])
+        self.assertLessEqual(sm01_share(applied(b, owner, follow, 1002.0)), 0.5 + b.cfg.share_tolerance)
+        self.assertLess(follow.max_load, plan.max_load)
+
+    def test_room_frees_the_share_held_by_a_sibling_worker(self) -> None:
+        # sm01's w6 is empty but w5 holds the other fly, the worm and its props:
+        # the host is full, and only the lighter islands may leave it.
+        owner = soak_owner(AARNN_SLOT_09="w5")
+        b, workers = soak()
+        plan = b.plan(workers, soak_units(owner), 1000.0)
+        self.assertEqual(plan.room_for, (FLY, "w6"))
+        # Only as much as the share needs: the worm and two props
+        # (13.1 / 25.2 = 0.5198 of the world, within 0.5 + 0.02).
+        self.assertEqual({m.unit for m in plan.moves},
+                         {WORM, unit_key(["NM_PLAY_C0"]), unit_key(["NM_PLAY_C1"])})
+        owner = applied(b, owner, plan, 1000.0)
+        follow = b.plan(workers, soak_units(owner), 1002.0)
+        self.assertEqual([(m.unit, m.dst) for m in follow.moves], [(FLY, "w6")])
+        self.assertLessEqual(sm01_share(applied(b, owner, follow, 1002.0)), 0.5 + b.cfg.share_tolerance)
+
+    def test_lone_island_never_moves_on_a_learnt_speed(self) -> None:
+        # qc03's empty w2 reads 1.5 against w3's 0.92 under the fly, but the
+        # calibration is the same: on the same host, or on an identical one
+        # (the hop the review found when planning on learnt speeds).
+        owner = soak_owner(AARNN_SLOT_09="w1", **WORM_ON_W4)
+        for extra in ({}, {"z1": ("qc03b", 1.53)}):
+            with self.subTest(extra=sorted(extra)):
+                b, workers = soak({"w2": 1.5}, extra=extra, rates={"qc03b": SOAK_RATE["qc03"]})
+                workers = {w: s for w, s in workers.items() if s.host != "sm01"}
+                plan = b.plan(workers, soak_units(owner), 1000.0)
+                self.assertEqual((plan.bottleneck, plan.bound_by), ("w3", FLY))
+                self.assertEqual(plan.moves, [])
+                self.assertIsNone(plan.room_for)
+
+    def test_lone_island_goes_only_to_an_empty_worker(self) -> None:
+        # w5 holds one prop: the fly does not join it (it would no longer be
+        # alone, and step 3 could move it on learnt speeds); room is made.
+        owner = soak_owner(**WORM_ON_W4)
+        owner["NM_PLAY_C0"] = "w5"
+        b, workers = soak()
+        plan = b.plan(workers, soak_units(owner), 1000.0)
+        self.assertEqual(plan.room_for, (FLY, "w5"))
+        self.assertEqual([(m.unit, m.reason) for m in plan.moves], [(unit_key(["NM_PLAY_C0"]), "make_room")])
+
+    def test_bound_island_under_real_time_stays(self) -> None:
+        # The bound worker keeps real time (load below 1): no churn, though
+        # the move would pass the hysteresis.
+        owner = soak_owner(AARNN_SLOT_09="w1", **WORM_ON_W4)
+        b, workers = soak({"w3": 1.0})
+        plan = b.plan(workers, soak_units(owner), 1000.0)
+        self.assertLess(plan.max_load, 1.0)
+        self.assertEqual(plan.moves, [])
+        self.assertEqual(plan.bound_by, FLY)
+        b, workers = soak({"w3": 1.0}, bound_min_load=0.5)
+        moved = b.plan(workers, soak_units(owner), 1000.0)
+        self.assertEqual([(m.unit, m.dst) for m in moved.moves], [(FLY, "w5")])
+
+    def test_each_body_acts_once_per_bound_cooldown(self) -> None:
+        owner = soak_owner(**WORM_ON_W4)
+        b, workers = soak()
+        self.assertTrue(b.plan(workers, soak_units(owner), 1000.0).moves)
+        # Measured slower than predicted, back on qc03 and now touching a prop
+        # (another island key): the fly waits out the cooldown all the same.
+        owner["NM_PLAY_W0"] = "w3"
+        touching = soak_units(owner, groups=(("AARNN_SLOT_06", "NM_PLAY_W0"),))
+        self.assertEqual(b.plan(workers, touching, 1300.0).moves, [])
+        self.assertTrue(b.plan(workers, touching, 1601.0).moves)
+        # Room, likewise.
+        r, workers = soak()
+        self.assertIsNotNone(r.plan(workers, soak_units(soak_owner()), 1000.0).room_for)
+        later = r.plan(workers, soak_units(soak_owner()), 1300.0)
+        self.assertEqual((later.room_for, later.moves), (None, []))
+        self.assertIsNotNone(r.plan(workers, soak_units(soak_owner()), 1601.0).room_for)
+
+    def test_bound_cooldown_holds_the_island_once_others_join_it(self) -> None:
+        owner = soak_owner(**WORM_ON_W4)
+        b, workers = soak()
+        owner = applied(b, owner, b.plan(workers, soak_units(owner), 1000.0), 1000.0)
+        self.assertEqual(owner["AARNN_SLOT_06"], "w5")
+        # A prop joins the fly on w5, and w5 reads slow: on learnt speeds the
+        # fly would go back to qc03's fast-reading w2.
+        owner["NM_PLAY_C0"] = "w5"
+        b.correction["w5"] = 0.8 / b.base_speed(workers["w5"])
+        b.correction["w2"] = 1.5 / b.base_speed(workers["w2"])
+        held = b.plan(workers, soak_units(owner), 1100.0)
+        self.assertEqual(held.bottleneck, "w5")
+        self.assertNotIn(FLY, {m.unit for m in held.moves})
+        self.assertIn(FLY, {m.unit for m in b.plan(workers, soak_units(owner), 1700.0).moves})
+
+    def test_no_room_is_made_when_the_move_would_not_pay(self) -> None:
+        # The other fly's sm01 worker reads nearly as slow as the bound one.
+        b, workers = soak({"w6": 0.98})
+        plan = b.plan(workers, soak_units(soak_owner()), 1000.0)
+        self.assertEqual((plan.bottleneck, plan.bound_by), ("w3", FLY))
+        self.assertIsNone(plan.room_for)
+        self.assertEqual(plan.moves, [])
+
+    def test_room_charges_the_island_a_full_region_affinity(self) -> None:
+        # w5 owns the fly's cell, so the move is free of affinity now; the
+        # make_room moves may change that. The gain (about 1.37 ms) clears the
+        # 1.27 ms threshold only without the affinity.
+        owners = {"cell_AARNN_SLOT_06": "w5"}
+        b, workers = soak({"w6": 1.0974}, region_owner=owners)
+        self.assertIsNone(b.plan(workers, soak_units(soak_owner()), 1000.0).room_for)
+        b, workers = soak({"w6": 1.15}, region_owner=owners)
+        self.assertEqual(b.plan(workers, soak_units(soak_owner()), 1000.0).room_for, (FLY, "w5"))
+
+    def test_no_room_is_made_when_evictions_would_make_a_new_bottleneck(self) -> None:
+        # Every other qc03 worker slow: the worm would outweigh the bound fly.
+        slow = {"w0": 0.8, "w1": 0.8, "w2": 0.8, "w4": 0.8}
+        b, workers = soak(slow)
+        plan = b.plan(workers, soak_units(soak_owner()), 1000.0)
+        self.assertEqual((plan.bottleneck, plan.bound_by), ("w3", FLY))
+        self.assertIsNone(plan.room_for)
+        self.assertEqual(plan.moves, [])
+
+    def test_evicted_islands_leave_the_destination_host(self) -> None:
+        # A third, empty sm01 worker: moving the worm there frees no share.
+        extra = {"w7": ("sm01", 1.15)}
+        b, workers = soak(extra=extra)
+        plan = b.plan(workers, soak_units(soak_owner()), 1000.0)
+        self.assertIsNotNone(plan.room_for)
+        for m in plan.moves:
+            self.assertEqual(host_of(m.dst, extra), "qc03")
+
+    def test_what_if_plans_leave_no_cooldown(self) -> None:
+        for owner in (soak_owner(**WORM_ON_W4), soak_owner()):
+            b, workers = soak()
+            plan = b.plan(workers, soak_units(owner), 1000.0, sticky=False)
+            self.assertTrue(plan.moves)
+            self.assertEqual((b.bound_moved_at, b.room_made_at), ({}, {}))
+        # Nor do they prune.
+        b, workers = soak()
+        b.bound_moved_at["AARNN_SLOT_07"] = 0.0
+        b.plan(workers, soak_units(soak_owner()), 10_000.0, sticky=False)
+        self.assertEqual(b.bound_moved_at, {"AARNN_SLOT_07": 0.0})
+
+    def test_uncalibrated_or_same_host_worker_is_never_faster(self) -> None:
+        # A worker whose calibration failed runs at the reference speed (1.0,
+        # above qc03's calibrated 0.77); one on the bound worker's own host
+        # may carry a newer calibration. Neither says the hardware is faster.
+        owner = soak_owner(AARNN_SLOT_09="w1", **WORM_ON_W4)
+        cases = {"uncalibrated, other host": ({"z1": ("qc03b", 1.5)}, {"z1": None}),
+                 "recalibrated, same host": ({"z1": ("qc03", 1.5)}, {"z1": SOAK_RATE["sm01"]})}
+        for name, (extra, worker_rates) in cases.items():
+            with self.subTest(name):
+                b, workers = soak(extra=extra, worker_rates=worker_rates, rates={"qc03b": SOAK_RATE["qc03"]})
+                workers = {w: s for w, s in workers.items() if s.host != "sm01"}
+                plan = b.plan(workers, soak_units(owner), 1000.0)
+                self.assertEqual((plan.bottleneck, plan.bound_by), ("w3", FLY))
+                self.assertEqual(plan.moves, [])
+
+    def test_a_prop_carries_no_bound_cooldown_away(self) -> None:
+        # The fly moves alone with a prop it touched; the prop then joins the
+        # NAO on an overloaded worker: the NAO's island may still move.
+        owner = soak_owner(NM_PLAY_W0="w3", **WORM_ON_W4)
+        b, workers = soak()
+        plan = b.plan(workers, soak_units(owner, groups=(("AARNN_SLOT_06", "NM_PLAY_W0"),)), 1000.0)
+        self.assertEqual([(m.unit, m.dst) for m in plan.moves], [(unit_key(["AARNN_SLOT_06", "NM_PLAY_W0"]), "w5")])
+        owner = applied(b, owner, plan, 1000.0)
+        owner["NM_PLAY_W0"] = "w0"
+        b.correction["w0"] = 0.6 / b.base_speed(workers["w0"])
+        later = b.plan(workers, soak_units(owner, groups=(("AARNN_NETWORK_NAO_0", "NM_PLAY_W0"),)), 1100.0)
+        self.assertEqual([(m.unit, m.src) for m in later.moves],
+                         [(unit_key(["AARNN_NETWORK_NAO_0", "NM_PLAY_W0"]), "w0")])
+
+    def test_room_is_made_only_on_a_worker_that_can_be_emptied(self) -> None:
+        # A prop pinned to w5 would stay: the fly could never hold w5 alone.
+        b, workers = soak()
+        plan = b.plan(workers, soak_units(soak_owner(), pinned={"NM_PLAY_C3": "w5"}), 1000.0)
+        self.assertIsNone(plan.room_for)
+        self.assertEqual(plan.moves, [])
+
+    def test_an_island_in_its_own_bound_cooldown_is_not_evicted(self) -> None:
+        # The worm moved alone off a bound worker a moment ago.
+        b, workers = soak()
+        b.bound_moved_at["AARNN_NETWORK_CELEGANS_01"] = 950.0
+        plan = b.plan(workers, soak_units(soak_owner()), 1000.0)
+        self.assertIsNone(plan.room_for)
+        self.assertEqual(plan.moves, [])
+
+    def test_cooldowns_are_pruned(self) -> None:
+        owner = soak_owner(**WORM_ON_W4)
+        b, workers = soak()
+        owner = applied(b, owner, b.plan(workers, soak_units(owner), 1000.0), 1000.0)
+        self.assertEqual(set(b.bound_moved_at), {"AARNN_SLOT_06"})
+        # Settled (the fly on sm01): a plan past the cooldown drops the entry.
+        settled = b.plan(workers, soak_units(owner), 1000.0 + b.cfg.bound_cooldown_s)
+        self.assertEqual(settled.moves, [])
+        self.assertEqual(b.bound_moved_at, {})
+
+
 class Config(unittest.TestCase):
     def test_config_from_dict(self) -> None:
         cfg = BalancerConfig.from_dict({"hysteresis": 0.2, "max_moves": 2})
@@ -341,6 +646,12 @@ class Config(unittest.TestCase):
             BalancerConfig.from_dict({"realtime_floor": 0.9})
         with self.assertRaises(ValueError):
             BalancerConfig.from_dict({"idle_relax_s": 0})
+        cfg = BalancerConfig.from_dict({"bound_min_load": 0.9, "bound_cooldown_s": 300})
+        self.assertEqual((cfg.bound_min_load, cfg.bound_cooldown_s), (0.9, 300.0))
+        with self.assertRaises(ValueError):
+            BalancerConfig.from_dict({"bound_min_load": -1})
+        with self.assertRaises(ValueError):
+            BalancerConfig.from_dict({"bound_cooldown_s": -1})
 
     def test_host_policy_from_dict(self) -> None:
         self.assertEqual(HostPolicy.from_dict({"enabled": False}), HostPolicy(False, 1.0))
