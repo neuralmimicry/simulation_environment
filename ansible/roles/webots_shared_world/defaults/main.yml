@@ -33,9 +33,27 @@ simulation_environment_webots_install_dir: "{{ simulation_environment_webots_ins
 simulation_environment_webots_deb_url: https://github.com/cyberbotics/webots/releases/download/R2025a/webots_2025a_amd64.deb
 simulation_environment_webots_deb_sha256: 6253d58c9b625a83ed7b62cd85a640fd0542d441c48d633a60932208b40b0657
 simulation_environment_webots_deb_cache_dir: /var/cache/neuralmimicry/webots
-# Libraries the tarball's bundled Qt and renderer load; the apt and deb
-# packages pull these in through their own dependencies.
+# Libraries the tarball's engine, Qt and renderer load; the apt and deb
+# packages pull these in through their own dependencies. The fork's
+# ubuntu26.04 build links the distribution's Qt 6.10 and ships an empty
+# lib/webots/qt, so its Qt modules and plugins come from these packages too
+# (the first R2027a cut-over on 18 Dec 2026 restart-looped on a missing
+# libQt6Network.so.6). Ubuntu 26.04 names: the *t64 Qt packages there are an
+# older Qt 6.4 that does not match the installed Qt core. install.yml checks
+# every library resolves before the engine switches (tarball_libraries.yml).
 simulation_environment_webots_tarball_runtime_packages:
+  - libqt6network6
+  - libqt6printsupport6
+  - libqt6qml6
+  - libqt6websockets6
+  - libqt6xml6
+  - qt6-image-formats-plugins
+  - qt6-qpa-plugins
+  - qt6-svg-plugins
+  # Joystick input, Speaker text-to-speech and CAD mesh import.
+  - libois-1.3.0v5
+  - libttspico0t64
+  - libassimp6
   - libavcodec-extra
   - libegl1
   - libglu1-mesa

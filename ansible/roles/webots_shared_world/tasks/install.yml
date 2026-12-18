@@ -281,6 +281,10 @@
         path: "{{ simulation_environment_webots_install_root }}/{{ simulation_environment_webots_tarball_url | basename }}"
         state: absent
 
+- name: Check the pinned build can load all of its libraries
+  ansible.builtin.include_tasks: tarball_libraries.yml
+  when: simulation_environment_webots_install_method == 'tarball'
+
 - name: Point the stable Webots path at the pinned build
   ansible.builtin.file:
     src: "{{ simulation_environment_webots_install_dir }}"
