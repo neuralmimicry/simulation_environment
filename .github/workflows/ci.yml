@@ -163,7 +163,7 @@ jobs:
           python scripts/webots_content_upgrade.py --check webots_world/worlds/*.wbt \
             webots_world/worlds/.*.wbproj webots_world/protos/*.proto \
             scripts/dphys/aarch64/test/worlds/*.wbt scripts/dphys/ghost_repro/worlds/*.wbt \
-            scripts/dphys/calibration/worlds/*.wbt
+            scripts/dphys/calibration/worlds/*.wbt scripts/dphys/retina_check/worlds/*.wbt
       - name: Habitat PROTOs match the content generator
         run: python scripts/sim_content.py --check --webots-only
       - name: Python scripts compile
@@ -172,6 +172,7 @@ jobs:
             ansible/roles/webots_shared_world/files/*.py scripts/dphys/*.py scripts/dphys/tests/*.py \
             scripts/dphys/images/*.py \
             scripts/dphys/ghost_repro/controllers/*/*.py scripts/dphys/calibration/controllers/*/*.py \
+            scripts/dphys/retina_check/*.py scripts/dphys/retina_check/controllers/*/*.py \
             webots_world/controllers/nm_dphys_worker/*.py webots_world/controllers/nm_dphys_load/*.py
       - name: Distributed-physics balancer and coordinator tests
         run: python -m unittest discover -s scripts/dphys/tests -v

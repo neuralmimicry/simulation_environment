@@ -55,5 +55,47 @@ else
 fi
 
 export NM_WEBOTS_SOURCE_REVISION="$source_revision"
-exec /usr/bin/xvfb-run -a -s '-screen 0 1920x1080x24 +extension GLX +render -noreset' \
+
+# OpenGL for the cameras (NM_WEBOTS_GL_VENDOR: auto, nvidia or mesa; set by the
+# unit). gl_vendor.py picks the GPU only when it has room beside Gail (auto),
+# leased for this process's life; the camera preferences are pinned
+# (NM_WEBOTS_GL_PREFS, none by default); and if Webots does not get an NVIDIA
+# renderer the world uses Mesa. Unset: __GLX_VENDOR_LIBRARY_NAME stays as the
+# environment has it (the unit before auto existed).
+if [[ -n "${NM_WEBOTS_GL_VENDOR:-}" ]]; then
+  tools="${NM_WEBOTS_TOOLS_DIR:-}"
+  stream_port="${NM_WEBOTS_STREAM_PORT:-1234}"
+  NM_GL_VENDOR=mesa NM_GL_REASON="gl_vendor.py unavailable" NM_GL_LEASED=0
+  gl_prefs=unpinned gl_renderer=unknown
+  if [[ -n "$tools" && -r "$tools/gl_vendor.py" ]]; then
+    if gl_choice="$(python3 "$tools/gl_vendor.py" select --purpose webots-shared-world \
+        --need-mib "${NM_WEBOTS_GPU_NEED_MIB:-256}" --lease-pid $$ --mode "$NM_WEBOTS_GL_VENDOR")"; then
+      eval "$gl_choice"
+    fi
+    export __GLX_VENDOR_LIBRARY_NAME="$NM_GL_VENDOR"
+    gl_prefs="$(WEBOTS_HOME="$webots_home" python3 "$tools/webots_gl_prefs.py" pin \
+      --profile "${NM_WEBOTS_GL_PREFS:-none}")" || gl_prefs=unpinned
+    # The probe opens Webots' TCP server: on the stream port, which is free
+    # until this world starts.
+    gl_renderer="$(WEBOTS_HOME="$webots_home" python3 "$tools/gl_vendor.py" renderer --port "$stream_port")" \
+      || gl_renderer=unknown
+    if [[ "$NM_GL_VENDOR" == nvidia ]] && ! grep -qi nvidia <<<"$gl_renderer"; then
+      echo "shared world: GPU chosen ($NM_GL_REASON) but Webots gets renderer '$gl_renderer'; using Mesa" >&2
+      if [[ "$NM_GL_LEASED" == 1 ]]; then
+        python3 "$tools/gl_vendor.py" unlease --purpose webots-shared-world --pid $$ || true
+      fi
+      NM_GL_VENDOR=mesa NM_GL_REASON="NVIDIA renderer not available"
+      export __GLX_VENDOR_LIBRARY_NAME=mesa
+      gl_renderer="$(WEBOTS_HOME="$webots_home" python3 "$tools/gl_vendor.py" renderer --port "$stream_port")" \
+        || gl_renderer=unknown
+    fi
+  else
+    # Without the chooser only an explicit vendor is honoured; auto means Mesa.
+    if [[ "$NM_WEBOTS_GL_VENDOR" == nvidia ]]; then NM_GL_VENDOR=nvidia NM_GL_REASON="forced (no gl_vendor.py)"; fi
+    export __GLX_VENDOR_LIBRARY_NAME="$NM_GL_VENDOR"
+  fi
+  echo "shared world: OpenGL $NM_GL_VENDOR ($NM_GL_REASON); renderer $gl_renderer; prefs $gl_prefs" >&2
+fi
+
+exec "${NM_WEBOTS_XVFB_RUN:-/usr/bin/xvfb-run}" -a -s '-screen 0 1920x1080x24 +extension GLX +render -noreset' \
   "$webots_home/webots" --batch --stdout --stderr --mode=realtime --no-rendering --stream=w3d --port="${NM_WEBOTS_STREAM_PORT:-1234}" "$world"
