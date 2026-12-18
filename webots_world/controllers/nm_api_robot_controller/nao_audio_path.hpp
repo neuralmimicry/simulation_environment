@@ -68,7 +68,7 @@ inline std::size_t nao_pcm_to_float(const void *data, std::size_t bytes, NaoPcmF
     } else {
       float value;
       std::memcpy(&value, raw + 4 * i, sizeof(value));
-      out.push_back(std::isfinite(value) ? value : 0.0f);
+      out.push_back(std::isfinite(value) ? nao_flush_subnormal(value) : 0.0f);
     }
   }
   return count;
@@ -110,7 +110,8 @@ class NaoDecimator {
       for (std::size_t k = 0; k < 2; ++k) {
         const auto &c = coeff_[k];
         auto &s = state_[k];  // x1, x2, y1, y2
-        const double y = c[0] * x + c[1] * s[0] + c[2] * s[1] - c[3] * s[2] - c[4] * s[3];
+        double y = c[0] * x + c[1] * s[0] + c[2] * s[1] - c[3] * s[2] - c[4] * s[3];
+        nao_flush_tiny(y);  // see kNaoAudioTiny
         s[1] = s[0];
         s[0] = x;
         s[3] = s[2];
