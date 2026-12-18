@@ -21,6 +21,8 @@
 #include "nao_senses.hpp"
 #include "nao_voice.hpp"
 #include "neural_effectors.hpp"
+#include "odour_field.hpp"
+#include "sonar_rays.hpp"
 
 #include <algorithm>
 #include <array>
@@ -286,6 +288,73 @@ void test_nao_motion_helpers() {
   for (int step = 0; step < 200; ++step)
     slew_group_toward(chain, crouch, member, 0.012);
   assert(near(chain[1], 1.05) && near(chain[0], -0.525));
+}
+
+// Air odour field (odour_field.hpp): the aarnn-embodiment OdourField model, bit-identical
+// burst hash, nm_odours parsing shared with the fly bodies.
+void test_air_odour_field() {
+  using namespace nm_webots::air;
+  // SplitMix64 hash = aarnn-embodiment olfaction::hash3 (reference values from the Rust code)
+  assert(std::fabs(hash3(1, 12, 7) - 0.8569537628901187) < 1e-15);
+  assert(std::fabs(hash3(5, 0, 123456789) - 0.4873459900189935) < 1e-15);
+  assert(air_odorant_index("ethyl_acetate") == 0 && air_odorant_index("cva") == 5);
+  assert(air_odorant_index("machine_oil") == 16 && air_odorant_index("nope") == -1);
+  std::vector<std::string> unknown;
+  const Mix q = parse_air_odours("ripe fruit; nm_odours: isoamyl_acetate = 300 co2=50 xyz=1",
+                                 1e-3, &unknown);
+  assert(std::fabs(q[8] - 0.3) < 1e-12 && std::fabs(q[4] - 0.05) < 1e-12);
+  assert(unknown.size() == 1 && unknown[0] == "xyz");
+  Field f;
+  f.sources.push_back({{0.0, 0.0, 0.0}, q});
+  // still air: 1/r
+  const Mix a = f.mean_at({0.5, 0.0, 0.0});
+  assert(std::fabs(a[8] - 0.3 / 0.5) < 1e-12);
+  // wind +x 0.2 m/s: downwind on the axis keeps 1/r, upwind and crosswind fall off
+  f.wind = {0.2, 0.0, 0.0};
+  assert(std::fabs(f.mean_at({0.5, 0.0, 0.0})[8] - 0.6) < 1e-12);
+  assert(f.mean_at({-0.5, 0.0, 0.0})[8] < 0.01 * f.mean_at({0.5, 0.0, 0.0})[8]);  // exp(-5)
+  assert(f.mean_at({0.5, 0.4, 0.0})[8] < 0.5 * f.mean_at({0.5, 0.0, 0.0})[8]);
+  // filaments preserve the mean: burst fraction ~ gamma, amplitude mean / gamma
+  f.wind = {0.0, 0.0, 0.0};
+  const std::array<double, 3> p{1.0, 0.0, 0.0};
+  const double gamma = 1.0 / (1.0 + 4.0);
+  double sum = 0.0;
+  int bursts = 0;
+  const int n = 4000;
+  for (int k = 0; k < n; ++k) {
+    const double c = f.sample(p, 0.1 * k + 0.05)[8];
+    sum += c;
+    bursts += c > 0.0;
+  }
+  assert(std::fabs(bursts / static_cast<double>(n) - gamma) < 0.03);
+  assert(std::fabs(sum / n - 0.3) < 0.03);
+  // mount point: body rotated 90 degrees about z, mount 0.1 m ahead -> +y in the world
+  const double r[9]{0, -1, 0, 1, 0, 0, 0, 0, 1};
+  const double pos[3]{1.0, 2.0, 0.5};
+  const auto w = mount_point(r, pos, {0.1, 0.0, 0.0});
+  assert(std::fabs(w[0] - 1.0) < 1e-12 && std::fabs(w[1] - 2.1) < 1e-12);
+}
+
+// Multi-ray sonar (sonar_rays.hpp): lidar directions and ray hits with surface normals.
+void test_sonar_rays() {
+  using namespace nm_webots::sonar;
+  const std::size_t h = 8, l = 3;
+  const double fov = 1.2, vfov = 0.6;
+  const auto dirs = lidar_directions(h, l, fov, vfov);
+  assert(dirs.size() == h * l);
+  assert(dirs[0][1] > 0.0 && dirs[h - 1][1] < 0.0);  // column 0 is the leftmost ray
+  assert(dirs[0][2] > 0.0 && dirs[(l - 1) * h][2] < 0.0);  // layer 0 is the top layer
+  // a wall at x = 1 m facing the sensor
+  std::vector<float> ranges(h * l);
+  for (std::size_t i = 0; i < ranges.size(); ++i)
+    ranges[i] = static_cast<float>(1.0 / dirs[i][0]);
+  ranges[3] = 9.0f;  // one ray with no return (beyond max range)
+  const auto hits = hits_from_range_image(ranges.data(), h, l, dirs, 4.0);
+  assert(hits.size() == h * l - 1);
+  for (const auto &hit : hits) {
+    assert(std::fabs(hit.dir[0] * hit.range_m - 1.0) < 1e-5);
+    assert(hit.normal[0] < -0.999);  // facing the sensor
+  }
 }
 
 void test_nao_senses() {
@@ -2968,6 +3037,8 @@ int main() {
   test_fly_mn_own_muscles_only();
   test_fly_mn_population_code();
   test_fly_muscles_per_sex();
+  test_air_odour_field();
+  test_sonar_rays();
   std::cout << "fly muscle layer and senses: " << g_fly_checks << " checks passed" << std::endl;
   std::cout << "nm_api_robot_controller tests passed" << std::endl;
 }

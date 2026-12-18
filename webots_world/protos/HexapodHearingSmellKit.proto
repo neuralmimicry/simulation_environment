@@ -1,0 +1,44 @@
+#VRML_SIM R2027a utf8
+# Opt-in hearing, smell and multi-ray sonar devices for HexapodRobot (hexapod_plus body of
+# aarnn-pathways). Put it in the robot's extensionSlot:
+#   HexapodRobot { extensionSlot [ HexapodHearingSmellKit { } ] }
+# Without it the hexapod is unchanged. Positions are the robot's body frame (front plate at
+# x = 0.165 m), matching aarnn-pathways BodySpec::hexapod_plus():
+#   - hex_mic_tympanum_left/right: a pressure-difference pair 18 mm apart (a quarter of the
+#     4.7 kHz cricket-song wavelength) for the tympanal (cricket-like) ear;
+#   - hex_mic_antenna_{left,right}_{front,back}: a 10 mm pressure-gradient pair on each
+#     antenna for the Johnston's-organ option (particle velocity from the pressure gradient);
+#   - hex_sonar_rays: a 16 x 6 ray Lidar (cylindrical projection, 60 x 30 degrees: twice the
+#     HC-SR04's -6 dB half-angle) at the emitter, read once per ping
+#     (60 ms) so the controller can report every echo surface (sonar_rays.hpp) rather than the
+#     DistanceSensor's first echo.
+# Odour needs no device: the controller samples the air (odour_field.hpp) at the antenna tips
+# (0.21, +/-0.035, 0.07) from the body pose.
+# The real Freenove hexapod has none of these; fitting hardware is an owner decision.
+PROTO HexapodHearingSmellKit [
+]
+{
+  Group {
+    children [
+      Microphone { translation 0.170 0.009 0.045 rotation 0 0 1 1.5708 name "hex_mic_tympanum_left" }
+      Microphone { translation 0.170 -0.009 0.045 rotation 0 0 1 -1.5708 name "hex_mic_tympanum_right" }
+      Microphone { translation 0.205 0.035 0.070 name "hex_mic_antenna_left_front" }
+      Microphone { translation 0.195 0.035 0.070 rotation 0 0 1 3.14159 name "hex_mic_antenna_left_back" }
+      Microphone { translation 0.205 -0.035 0.070 name "hex_mic_antenna_right_front" }
+      Microphone { translation 0.195 -0.035 0.070 rotation 0 0 1 3.14159 name "hex_mic_antenna_right_back" }
+      Lidar {
+        translation 0.166 0 0.050
+        name "hex_sonar_rays"
+        horizontalResolution 16
+        numberOfLayers 6
+        fieldOfView 1.05
+        verticalFieldOfView 0.52
+        near 0.02
+        minRange 0.02
+        maxRange 4.0
+        type "fixed"
+        noise 0.0
+      }
+    ]
+  }
+}
