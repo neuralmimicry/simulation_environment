@@ -225,3 +225,150 @@
       ansible.builtin.file:
         path: "{{ scratch.path }}"
         state: absent
+
+- name: A controller is rebuilt when its sources or the AARNN headers change, not its build output
+  hosts: localhost
+  gather_facts: false
+  vars:
+    sources_tasks: ../roles/webots_shared_world/tasks/controller_sources.yml
+    simulation_environment_webots_engine_id: test-engine-1
+  tasks:
+    - name: Create a scratch directory for the fake controller
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: .webots-controller
+      register: scratch
+
+    - name: Create the fake controller, its build output and the AARNN include directory
+      ansible.builtin.file:
+        path: "{{ scratch.path }}/{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - controllers/fake_controller/build/release
+        - include
+
+    - name: Write the fake controller's sources, build output and an AARNN header
+      ansible.builtin.copy:
+        content: "{{ item.content }}\n"
+        dest: "{{ scratch.path }}/{{ item.path }}"
+        mode: "0644"
+      loop:
+        - {path: controllers/fake_controller/Makefile, content: "all:"}
+        - {path: controllers/fake_controller/fake_controller.cpp, content: '#include "hearing.hpp"'}
+        - {path: controllers/fake_controller/hearing.hpp, content: "// v1"}
+        - {path: controllers/fake_controller/fake_controller, content: "binary v1"}
+        - {path: controllers/fake_controller/build/release/fake_controller.d, content: "fake_controller.o: fake_controller.cpp"}
+        - {path: include/device_mapper.hpp, content: "// mapper v1"}
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Fingerprint the fake controller
+      ansible.builtin.include_tasks: &fingerprint "{{ sources_tasks }}"
+      vars: &fingerprint_vars
+        simulation_environment_webots_controller_dirs:
+          - "{{ scratch.path }}/controllers/fake_controller"
+        simulation_environment_webots_controller_include_dir: "{{ scratch.path }}/include"
+
+    - name: Keep the first record
+      ansible.builtin.set_fact:
+        first_record: "{{ simulation_environment_webots_controller_records.fake_controller }}"
+
+    - name: The record names the engine build and a SHA-256 of the sources
+      ansible.builtin.assert:
+        that:
+          - first_record.split('\n') | length == 2
+          - first_record.split('\n')[0] == 'test-engine-1'
+          - first_record.split('\n')[1] is match('^sources [0-9a-f]{64}$')
+
+    # The role writes the record with a trailing newline and reads it back with
+    # slurp; the round trip has to compare equal or every deploy rebuilds.
+    - name: Write the record the way the role does
+      ansible.builtin.copy:
+        content: "{{ first_record }}\n"
+        dest: "{{ scratch.path }}/fake_controller.webots-engine"
+        mode: "0640"
+
+    - name: Read the record back the way the role does
+      ansible.builtin.slurp:
+        src: "{{ scratch.path }}/fake_controller.webots-engine"
+      register: written_record
+
+    - name: A written record matches the record it was written from
+      ansible.builtin.assert:
+        that:
+          - (written_record.content | b64decode | trim) == first_record
+
+    - name: Rebuild the binary and touch the build output only
+      ansible.builtin.copy:
+        content: "{{ item.content }}\n"
+        dest: "{{ scratch.path }}/{{ item.path }}"
+        mode: "0644"
+      loop:
+        - {path: controllers/fake_controller/fake_controller, content: "binary v2"}
+        - {path: controllers/fake_controller/build/release/fake_controller.d, content: "fake_controller.o: fake_controller.cpp hearing.hpp"}
+      loop_control:
+        label: "{{ item.path }}"
+
+    - name: Fingerprint after a rebuild
+      ansible.builtin.include_tasks: *fingerprint
+      vars: *fingerprint_vars
+
+    - name: Build output does not change the record
+      ansible.builtin.assert:
+        that:
+          - simulation_environment_webots_controller_records.fake_controller == first_record
+
+    # The case that kept the old hearing code running on sm00: a header the
+    # last build's dependency file did not list.
+    - name: Change a controller header
+      ansible.builtin.copy:
+        content: "// v2\n"
+        dest: "{{ scratch.path }}/controllers/fake_controller/hearing.hpp"
+        mode: "0644"
+
+    - name: Fingerprint after a header change
+      ansible.builtin.include_tasks: *fingerprint
+      vars: *fingerprint_vars
+
+    - name: Keep the record after the header change
+      ansible.builtin.set_fact:
+        header_record: "{{ simulation_environment_webots_controller_records.fake_controller }}"
+
+    - name: Change the AARNN header
+      ansible.builtin.copy:
+        content: "// mapper v2\n"
+        dest: "{{ scratch.path }}/include/device_mapper.hpp"
+        mode: "0644"
+
+    - name: Fingerprint after an AARNN header change
+      ansible.builtin.include_tasks: *fingerprint
+      vars: *fingerprint_vars
+
+    - name: Both header changes change the record
+      ansible.builtin.assert:
+        that:
+          - header_record != first_record
+          - simulation_environment_webots_controller_records.fake_controller not in [first_record, header_record]
+
+    - name: A missing controller is refused outside check mode
+      block:
+        - name: Fingerprint the missing controller strictly
+          ansible.builtin.include_tasks: *fingerprint
+          vars:
+            simulation_environment_webots_controller_dirs:
+              - "{{ scratch.path }}/controllers/missing_controller"
+            simulation_environment_webots_controller_include_dir: "{{ scratch.path }}/include"
+        - name: Fail when the missing controller was fingerprinted
+          ansible.builtin.fail:
+            msg: a missing controller directory was fingerprinted
+      rescue:
+        - name: The fingerprint task refused the missing controller
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name == 'Fingerprint the sources each controller is built from'
+
+    - name: Remove the fake controller
+      ansible.builtin.file:
+        path: "{{ scratch.path }}"
+        state: absent
