@@ -1,0 +1,64 @@
+---
+# Fingerprint the sources each Webots controller is built from: every file in
+# its directory except the build output, plus the shared AARNN headers.
+#
+# make decides what to rebuild from the dependency files of the last build.
+# Those list only the headers that build included, so a header added since
+# then (or a whole source tree swapped by a rollback) is never seen as
+# changed, and the old binary keeps running. The role compares this
+# fingerprint with the one recorded after the last successful build and
+# rebuilds from clean when they differ.
+#
+# Inputs:
+#   simulation_environment_webots_controller_dirs: controller directories
+#   simulation_environment_webots_controller_include_dir: AARNN include dir
+#   simulation_environment_webots_engine_id: the engine build being deployed
+# Output:
+#   simulation_environment_webots_controller_records: controller directory
+#   name -> the build record a successful build writes (engine id, then the
+#   source fingerprint). A directory that could not be fingerprinted maps to
+#   an empty string, which never matches a record, so it is rebuilt.
+
+- name: Fingerprint the sources each controller is built from
+  ansible.builtin.command:
+    argv:
+      - /bin/bash
+      - -c
+      - >-
+        set -euo pipefail;
+        {
+        cd "$1";
+        find . -path ./build -prune -o -type f ! -name "${1##*/}" -print
+        | LC_ALL=C sort | xargs -r -d '\n' sha256sum;
+        find "$2" -type f | LC_ALL=C sort | xargs -r -d '\n' sha256sum;
+        } | sha256sum | cut -d ' ' -f 1
+      - controller-sources
+      - "{{ item }}"
+      - "{{ simulation_environment_webots_controller_include_dir }}"
+  loop: "{{ simulation_environment_webots_controller_dirs }}"
+  register: simulation_environment_webots_controller_sources
+  changed_when: false
+  # Read-only, so it also runs in check mode. A host that has never been
+  # synchronised has no controller directory yet; a check run reports that
+  # as "will rebuild" instead of failing.
+  check_mode: false
+  failed_when:
+    - simulation_environment_webots_controller_sources.rc != 0
+    - not ansible_check_mode
+
+- name: Work out the build record each controller should have
+  ansible.builtin.set_fact:
+    simulation_environment_webots_controller_records: >-
+      {{ simulation_environment_webots_controller_records | default({})
+         | combine({
+             (item.item | basename):
+               (simulation_environment_webots_engine_id ~ record_newline ~ 'sources ' ~ item.stdout | trim)
+               if (item.rc | default(1)) == 0 and (item.stdout | default('') | trim | length) == 64
+               else ''
+           }) }}
+  vars:
+    # Jinja keeps a backslash-n literally; a YAML double-quoted string does not.
+    record_newline: "\n"
+  loop: "{{ simulation_environment_webots_controller_sources.results }}"
+  loop_control:
+    label: "{{ item.item | basename }}"

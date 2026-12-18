@@ -424,7 +424,7 @@
   loop: "{{ simulation_environment_webots_aarnn_response_headers }}"
   notify: Reload systemd and restart the shared Webots world
 
-- name: Read the Webots build each controller was last compiled against
+- name: Read the build record each controller was last compiled with
   ansible.builtin.slurp:
     src: "{{ simulation_environment_webots_home }}/controller-builds/{{ item | basename }}.webots-engine"
   loop: &simulation_environment_webots_controllers
@@ -434,9 +434,18 @@
   failed_when: false
   when: simulation_environment_webots_build_controllers | bool
 
-# libController's protocol changes between releases (cyberbotics/webots#7080)
-# and make only compares timestamps, so a new engine needs a clean build.
-- name: Clean controllers compiled against a different Webots build
+- name: Fingerprint the controller sources
+  ansible.builtin.include_tasks: controller_sources.yml
+  vars:
+    simulation_environment_webots_controller_dirs: *simulation_environment_webots_controllers
+    simulation_environment_webots_controller_include_dir: "{{ simulation_environment_webots_aarnn_header_path | dirname }}"
+  when: simulation_environment_webots_build_controllers | bool
+
+# A record names the engine build and the source fingerprint. make alone
+# misses both: libController's protocol changes between releases
+# (cyberbotics/webots#7080) while make only compares timestamps, and the
+# dependency files of an older build do not list headers added since.
+- name: Clean controllers whose engine build or sources changed since the last build
   become_user: "{{ simulation_environment_webots_service_user }}"
   ansible.builtin.command:
     argv:
@@ -455,7 +464,11 @@
   when:
     - simulation_environment_webots_build_controllers | bool
     - not ansible_check_mode
-    - (item.content | default('') | b64decode | trim) != simulation_environment_webots_engine_id
+    # An empty expected record means the sources could not be fingerprinted.
+    - >-
+      (simulation_environment_webots_controller_records[item.item | basename] | default('')) == ''
+      or simulation_environment_webots_controller_records[item.item | basename]
+      != (item.content | default('') | b64decode | trim)
 
 - name: Compile the AARNN robot controller and persistent ecology supervisor
   become_user: "{{ simulation_environment_webots_service_user }}"
@@ -485,15 +498,19 @@
     mode: "0750"
   when: simulation_environment_webots_build_controllers | bool
 
-- name: Record the Webots build the controllers were compiled against
+- name: Record the Webots build and sources the controllers were compiled from
   ansible.builtin.copy:
-    content: "{{ simulation_environment_webots_engine_id }}\n"
-    dest: "{{ simulation_environment_webots_home }}/controller-builds/{{ item | basename }}.webots-engine"
+    content: "{{ item.value }}\n"
+    dest: "{{ simulation_environment_webots_home }}/controller-builds/{{ item.key }}.webots-engine"
     owner: "{{ simulation_environment_webots_service_user }}"
     group: "{{ simulation_environment_webots_service_user }}"
     mode: "0640"
-  loop: *simulation_environment_webots_controllers
-  when: simulation_environment_webots_build_controllers | bool
+  loop: "{{ simulation_environment_webots_controller_records | default({}) | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when:
+    - simulation_environment_webots_build_controllers | bool
+    - item.value | length > 0
 
 - name: Check the Webots NAO motion primitives used by a bound NAO body
   ansible.builtin.stat:
