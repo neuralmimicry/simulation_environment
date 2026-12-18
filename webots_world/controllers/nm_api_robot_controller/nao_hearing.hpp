@@ -38,13 +38,37 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
 namespace nm_webots {
 
 inline constexpr double kNaoHearingPi = 3.14159265358979323846;
+
+// Values this far below full scale (-600 dB, while the quietest channel reads
+// floor_dbfs) cannot reach any channel, so the filters set them to zero.
+// Without that, a filter ringing down in silence ends up in subnormal numbers
+// and stays there (once k * s rounds to zero the state stops decaying), and on
+// x86 each instruction that reads a subnormal takes a microcode assist of
+// about 150 cycles: on the shared NAO this cost about 3 ms of every 8 ms
+// step, which the whole world waited for. Between two flushes (one 1 ms hop
+// here, one sample in NaoDecimator) a value falls by far less than the factor
+// from 1e-30 down to the smallest normal double, so it never gets there.
+inline constexpr double kNaoAudioTiny = 1e-30;
+inline void nao_flush_tiny(double &value) {
+  if (std::fabs(value) < kNaoAudioTiny)
+    value = 0.0;
+}
+// A subnormal float reads as zero. The test looks at the bits, so it never
+// uses the subnormal as an operand itself.
+inline float nao_flush_subnormal(float value) {
+  std::uint32_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  return (bits & 0x7f800000u) == 0u ? 0.0f : value;
+}
 
 inline double nao_erb_hz(double hz) { return 24.7 * (4.37 * hz / 1000.0 + 1.0); }
 inline double nao_erb_rate(double hz) { return 21.4 * std::log10(4.37 * hz / 1000.0 + 1.0); }
@@ -149,6 +173,15 @@ class NaoHearing {
     mix_im_.resize(n);
     z_re_.resize(m * n);
     z_im_.resize(m * n);
+    // Each microphone's block in double once, not once per band; a missing
+    // microphone is silence.
+    in_.resize(m * n);
+    for (std::size_t i = 0; i < m; ++i) {
+      const float *x = i < pcm.size() ? pcm[i] : nullptr;
+      double *in = in_.data() + i * n;
+      for (std::size_t s = 0; s < n; ++s)
+        in[s] = x ? static_cast<double>(nao_flush_subnormal(x[s])) : 0.0;
+    }
     for (std::size_t b = 0; b < nb; ++b) {
       Band &band = bands_[b];
       double pr = band.ph_re, pi = band.ph_im;
@@ -165,7 +198,7 @@ class NaoHearing {
       const bool binaural = band.fc < config_.itd_limit_hz && !pairs_.empty();
       const double k = 1.0 - band.pole;
       for (std::size_t i = 0; i < m; ++i) {
-        const float *x = i < pcm.size() ? pcm[i] : nullptr;
+        const double *in = in_.data() + i * n;
         auto &st = stage_[i * nb + b];
         double s0r = st[0], s0i = st[1], s1r = st[2], s1i = st[3];
         double s2r = st[4], s2i = st[5], s3r = st[6], s3i = st[7];
@@ -175,7 +208,7 @@ class NaoHearing {
         double *zr = z_re_.data() + i * n;
         double *zi = z_im_.data() + i * n;
         for (std::size_t s = 0; s < n; ++s) {
-          const double v = x ? static_cast<double>(x[s]) : 0.0;
+          const double v = in[s];
           s0r += k * (v * mix_re_[s] - s0r);
           s0i += k * (v * mix_im_[s] - s0i);
           s1r += k * (s0r - s1r);
@@ -191,6 +224,8 @@ class NaoHearing {
           if (++since_hop >= hop_) {
             since_hop = 0;
             adapt(index, power);
+            for (double *state : {&s0r, &s0i, &s1r, &s1i, &s2r, &s2i, &s3r, &s3i, &power})
+              nao_flush_tiny(*state);
           }
         }
         st = {s0r, s0i, s1r, s1i, s2r, s2i, s3r, s3i};
@@ -208,6 +243,10 @@ class NaoHearing {
           cr += binaural_alpha_ * (ar[s] * br[s] + ai[s] * bi[s] - cr);
           ci += binaural_alpha_ * (ai[s] * br[s] - ar[s] * bi[s] - ci);
         }
+        // binaural_tau_ms is long: the smoothed product decays slowly enough
+        // to be flushed once per block.
+        nao_flush_tiny(cr);
+        nao_flush_tiny(ci);
         cross = {cr, ci};
       }
     }
@@ -220,6 +259,18 @@ class NaoHearing {
     for (std::size_t c = 0; c < channels_.size(); ++c)
       out[c] = static_cast<float>(value(channels_[c]));
     std::fill(onset_peak_.begin(), onset_peak_.end(), 0.0);
+  }
+
+  // Whether a filter state is subnormal (tests: see kNaoAudioTiny).
+  bool has_subnormal_state() const {
+    const auto subnormal = [](double v) { return std::fpclassify(v) == FP_SUBNORMAL; };
+    for (const auto &st : stage_)
+      if (std::any_of(st.begin(), st.end(), subnormal))
+        return true;
+    for (const auto &cross : cross_)
+      if (subnormal(cross[0]) || subnormal(cross[1]))
+        return true;
+    return std::any_of(power_.begin(), power_.end(), subnormal);
   }
 
   // Band level in dB full scale (tests and diagnostics).
@@ -450,7 +501,7 @@ class NaoHearing {
   std::vector<double> adapted_db_;
   std::vector<double> onset_peak_;
   std::vector<std::array<double, 2>> cross_;  // smoothed z_a conj(z_b)
-  std::vector<double> mix_re_, mix_im_, z_re_, z_im_;  // per-block scratch
+  std::vector<double> in_, mix_re_, mix_im_, z_re_, z_im_;  // per-block scratch
   std::vector<Pair> pairs_;
   std::array<std::size_t, 2> left_{}, right_{}, front_{}, rear_{};
   bool quadrant_ok_ = false;

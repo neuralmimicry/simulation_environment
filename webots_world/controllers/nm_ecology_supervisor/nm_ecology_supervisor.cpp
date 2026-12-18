@@ -397,7 +397,11 @@ int main() {
       const double z = npc.base_z + npc.lift * (0.5 + 0.5 * std::sin(phase * 1.91));
       set_vec3(entry.translation, x, y, z);
       if (entry.rotation) {
-        const double rotation[4]{0.0, 0.0, 1.0, phase + 1.5707963267948966};
+        // The heading grows with the world clock (millions of radians after
+        // weeks of world time): send it within [-pi, pi]. Webots normalises a
+        // rotation angle by subtracting 2 pi in a loop, once per turn, so the
+        // raw headings cost it about 2 ms of every 8 ms step on sm00.
+        const double rotation[4]{0.0, 0.0, 1.0, std::remainder(phase + 1.5707963267948966, kTau)};
         entry.rotation->setSFRotation(rotation);
       }
     }
