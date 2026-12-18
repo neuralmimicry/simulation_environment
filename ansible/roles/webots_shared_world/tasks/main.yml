@@ -285,6 +285,9 @@
 - name: Install Webots runtime and controller build dependencies
   ansible.builtin.apt:
     name:
+      # setfacl, which Ansible needs to run the controller builds as the
+      # unprivileged Webots user (sm00 lacked it on 18 Dec 2026).
+      - acl
       - ca-certificates
       - curl
       - build-essential

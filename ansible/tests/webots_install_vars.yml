@@ -119,3 +119,109 @@
           ansible.builtin.assert:
             that:
               - ansible_failed_task.name == 'Require the world content to declare the configured Webots release'
+
+- name: The library check passes a complete build and names what a broken one cannot load
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../roles/webots_shared_world/defaults/main.yml
+  vars:
+    library_tasks: ../roles/webots_shared_world/tasks/tarball_libraries.yml
+  tasks:
+    - name: Create a scratch directory for the fake builds
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: .webots-libs
+      register: scratch
+
+    - name: Create the fake builds' engine and Qt plugin directories
+      ansible.builtin.file:
+        path: "{{ scratch.path }}/{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - complete/bin
+        - complete/lib/webots/qt/plugins/platforms
+        - broken/bin
+        - broken/lib/webots/qt/plugins/platforms
+
+    # /bin/true stands in for the engine and the plugin: it loads only libc.
+    - name: Install the stand-in engine and Qt xcb plugin in both fake builds
+      ansible.builtin.copy:
+        src: /bin/true
+        dest: "{{ scratch.path }}/{{ item }}"
+        remote_src: true
+        mode: "0755"
+      loop:
+        - complete/bin/webots-bin
+        - complete/lib/webots/qt/plugins/platforms/libqxcb.so
+        - broken/lib/webots/qt/plugins/platforms/libqxcb.so
+
+    - name: Give the broken build's engine a library no host has
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -I
+          - -c
+          - |
+            import sys
+            src, dest = sys.argv[1:]
+            data = open(src, "rb").read()
+            broken = data.replace(b"libc.so.6\x00", b"libq.so.6\x00", 1)
+            assert broken != data, "no libc.so.6 entry to rename"
+            open(dest, "wb").write(broken)
+          - /bin/true
+          - "{{ scratch.path }}/broken/bin/webots-bin"
+        creates: "{{ scratch.path }}/broken/bin/webots-bin"
+
+    - name: Make the broken engine executable
+      ansible.builtin.file:
+        path: "{{ scratch.path }}/broken/bin/webots-bin"
+        mode: "0755"
+
+    - name: Check the complete build
+      ansible.builtin.include_tasks: "{{ library_tasks }}"
+      vars:
+        simulation_environment_webots_install_dir: "{{ scratch.path }}/complete"
+
+    - name: The complete build has nothing unresolved
+      ansible.builtin.assert:
+        that:
+          - simulation_environment_webots_tarball_unresolved.stdout == ''
+
+    - name: The broken build is refused by name
+      block:
+        - name: Check the broken build
+          ansible.builtin.include_tasks: "{{ library_tasks }}"
+          vars:
+            simulation_environment_webots_install_dir: "{{ scratch.path }}/broken"
+        - name: Fail when the broken build was accepted
+          ansible.builtin.fail:
+            msg: the build with an unresolvable library was accepted
+      rescue:
+        - name: The library check refused it and named the missing library
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name == 'Require every library the pinned Webots build loads to be installed'
+              - simulation_environment_webots_tarball_unresolved.stdout_lines == ['libq.so.6']
+
+    - name: A build that was never unpacked is refused outside check mode
+      block:
+        - name: Check a missing build
+          ansible.builtin.include_tasks: "{{ library_tasks }}"
+          vars:
+            simulation_environment_webots_install_dir: "{{ scratch.path }}/missing"
+        - name: Fail when the missing build was accepted
+          ansible.builtin.fail:
+            msg: the missing build was accepted
+      rescue:
+        - name: The library check refused the missing build
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_task.name == 'Require every library the pinned Webots build loads to be installed'
+              - simulation_environment_webots_tarball_unresolved.stdout == 'absent'
+
+    - name: Remove the fake builds
+      ansible.builtin.file:
+        path: "{{ scratch.path }}"
+        state: absent
