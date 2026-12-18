@@ -372,3 +372,54 @@
       ansible.builtin.file:
         path: "{{ scratch.path }}"
         state: absent
+
+- name: The engine tuning knobs reach the unit only when set
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../roles/webots_shared_world/defaults/main.yml
+  vars:
+    unit_template: ../roles/webots_shared_world/templates/nm-webots-shared-world.service.j2
+  tasks:
+    - name: Create a scratch directory for the rendered units
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: .webots-unit
+      register: scratch
+
+    - name: Render the unit with the default knobs
+      ansible.builtin.template:
+        src: "{{ unit_template }}"
+        dest: "{{ scratch.path }}/default.service"
+        mode: "0644"
+
+    - name: Render the unit with two island threads and a 160 ms catch-up window
+      ansible.builtin.template:
+        src: "{{ unit_template }}"
+        dest: "{{ scratch.path }}/tuned.service"
+        mode: "0644"
+      vars:
+        simulation_environment_webots_ode_island_threads: 2
+        simulation_environment_webots_realtime_catchup_ms: 160
+
+    - name: Read both units
+      ansible.builtin.slurp:
+        src: "{{ scratch.path }}/{{ item }}.service"
+      loop: [default, tuned]
+      register: units
+
+    - name: The defaults add nothing; set knobs add one line each
+      vars:
+        default_unit: "{{ units.results[0].content | b64decode }}"
+        tuned_unit: "{{ units.results[1].content | b64decode }}"
+      ansible.builtin.assert:
+        that:
+          - "'WEBOTS_ODE_ISLAND_THREADS' not in default_unit"
+          - "'WEBOTS_REALTIME_CATCHUP_MS' not in default_unit"
+          - "'Environment=WEBOTS_ODE_ISLAND_THREADS=2' in tuned_unit.splitlines()"
+          - "'Environment=WEBOTS_REALTIME_CATCHUP_MS=160' in tuned_unit.splitlines()"
+
+    - name: Remove the rendered units
+      ansible.builtin.file:
+        path: "{{ scratch.path }}"
+        state: absent

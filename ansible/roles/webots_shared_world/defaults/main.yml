@@ -156,6 +156,16 @@ simulation_environment_webots_access_token: >-
 # eyes), rounded up to whole physics steps. 0 keeps the physics step. The
 # NAO's CameraTop has its own 64 ms period.
 simulation_environment_webots_camera_period_ms: 64
+# Engine tuning for the neuralmimicry Webots fork (nm-r2027a-acoustics-6 and
+# later; older engines ignore both). Defaults leave the unit unchanged.
+# Physics threads: dWorldStep steps independent islands (one per robot body)
+# on this many threads, byte-identical to serial stepping. 1 is serial.
+simulation_environment_webots_ode_island_threads: 1
+# Realtime catch-up window in ms: realtime steps follow a wall-clock deadline
+# and make up overruns of up to this much; a longer stall re-anchors the
+# deadline instead of bursting. 0 keeps stock Webots pacing, where a step that
+# overruns the basic time step loses the overrun for good.
+simulation_environment_webots_realtime_catchup_ms: 0
 simulation_environment_webots_require_network_bindings: false
 simulation_environment_webots_build_controllers: true
 simulation_environment_webots_runtime_service: nm-webots-shared-world.service
