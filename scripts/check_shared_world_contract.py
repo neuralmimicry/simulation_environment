@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -105,6 +106,37 @@ errors: list[str] = []
 def check(condition: bool, message: str) -> None:
     if not condition:
         errors.append(message)
+
+
+HEXAPOD_PROTO = ROOT / "webots_world/protos/HexapodRobot.proto"
+
+
+def facing(rotation: list[float]) -> list[float]:
+    """The +x axis (a Webots camera's and distance sensor's view direction) after an axis-angle rotation."""
+    x, y, z, angle = rotation
+    norm = math.sqrt(x * x + y * y + z * z) or 1.0
+    x, y, z = x / norm, y / norm, z / norm
+    c, s = math.cos(angle), math.sin(angle)
+    return [c + x * x * (1 - c), y * x * (1 - c) + z * s, z * x * (1 - c) - y * s]
+
+
+def check_hexapod_sonar() -> None:
+    """The hexapod's ultrasonic pair looks where its head camera looks: forward."""
+    text = HEXAPOD_PROTO.read_text()
+    devices = re.findall(r'(Camera|DistanceSensor) \{\s*translation ([-\d. ]+)\s*rotation ([-\d. ]+)\s*name "([^"]+)"', text)
+    views = {name: (kind, [float(v) for v in t.split()], facing([float(v) for v in r.split()]))
+             for kind, t, r, name in devices}
+    camera = views.get("hex_s_26_head_camera")
+    sonars = {name: view for name, view in views.items() if "ultrasonic" in name}
+    check(camera is not None and camera[0] == "Camera", "HexapodRobot.proto lacks hex_s_26_head_camera")
+    check(len(sonars) == 2, f"HexapodRobot.proto must carry two ultrasonic sensors, found {sorted(sonars)}")
+    if camera is None:
+        return
+    for name, (kind, translation, view) in sorted(sonars.items()):
+        cos = sum(a * b for a, b in zip(view, camera[2]))
+        check(kind == "DistanceSensor" and cos > math.cos(math.radians(20)),
+              f"{name} looks {math.degrees(math.acos(max(-1.0, min(1.0, cos)))):.0f} deg away from the head camera")
+        check(translation[0] > 0.1, f"{name} must sit on the front plate (x {translation[0]})")
 
 
 def node_block(text: str, name: str) -> str | None:
@@ -330,6 +362,7 @@ def main() -> int:
           "the shared SNN's NAO must stay bound to neuralmimicry-shared-snn")
     check(capabilities["slots"].get("AARNN_NETWORK_HEXAPOD_01") == "hexapod",
           "the separate hexapod slot must stay a hexapod")
+    check_hexapod_sonar()
 
     # Every bound slot: one robot of the right body, a capability profile, the
     # network's I/O contract, its own network and exactly one peripheral input
