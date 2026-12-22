@@ -7,7 +7,11 @@
 # implementation so a normal Ansible deployment selects the persistent
 # shared fleet world and links back to this repository.
 continuum_tenant_webots_client_user: "pbisaacs"
-continuum_tenant_webots_image: "ghcr.io/neuralmimicry/webots@sha256:9dae588063b4182c96cac71dcc2a958e9f50a3128406a57012ea2e209006a45d"
+# Front end built from this repository's main at 62b3fe0 (R2027a web client,
+# wwi/R2027a/WebotsView.js), arm64, tag simenv-62b3fe0-arm64. Pin by digest:
+# ghcr.io/neuralmimicry/webots:latest is published by aarnn_rust's older copy
+# of webots_service, which has no /viewer page.
+continuum_tenant_webots_image: "ghcr.io/neuralmimicry/webots@sha256:a1e57e71502fd94f9a4f40714d8d29a40d7150ea2c7d5cb7a75066a15bcbc3c1"
 continuum_tenant_webots_build_image: false
 continuum_tenant_webots_push_image: false
 continuum_tenant_webots_use_local_dev_source: false
