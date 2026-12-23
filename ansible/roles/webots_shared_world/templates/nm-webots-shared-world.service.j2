@@ -45,8 +45,17 @@ Environment=WEBOTS_ODE_ISLAND_THREADS={{ simulation_environment_webots_ode_islan
 # Recover realtime step overruns of up to this many milliseconds.
 Environment=WEBOTS_REALTIME_CATCHUP_MS={{ simulation_environment_webots_realtime_catchup_ms | int }}
 {% endif %}
+# OpenGL for the cameras: the start script exports a forced vendor as is,
+# or picks the GPU (auto: only when it has room beside Gail) or Mesa; it
+# pins the camera preferences unless they are none, and probes the renderer
+# only when NM_WEBOTS_GL_PROBE=1. /etc/default/nm-webots-shared-world below
+# overrides these.
+Environment=NM_WEBOTS_GL_VENDOR={{ simulation_environment_webots_open_gl_vendor }}
+Environment=NM_WEBOTS_GL_PROBE={{ simulation_environment_webots_gl_probe | bool | ternary('1', '0') }}
+Environment=NM_WEBOTS_GPU_NEED_MIB={{ simulation_environment_webots_gpu_need_mib | int }}
+Environment=NM_WEBOTS_GL_PREFS={{ simulation_environment_webots_gl_prefs }}
+Environment=NM_WEBOTS_TOOLS_DIR={{ simulation_environment_webots_repo_path }}/scripts/dphys
 EnvironmentFile=-/etc/default/nm-webots-shared-world
-Environment=__GLX_VENDOR_LIBRARY_NAME={{ simulation_environment_webots_open_gl_vendor }}
 ExecStart={{ simulation_environment_webots_runtime_script }}
 Restart=always
 RestartSec=5
@@ -59,7 +68,8 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectHome=true
 ProtectSystem=strict
-ReadWritePaths={{ simulation_environment_webots_home }} {{ simulation_environment_webots_state_dir }}
+# /run/nm-gpu: the GPU arbiter's leases (absent until nm-gpu is installed).
+ReadWritePaths={{ simulation_environment_webots_home }} {{ simulation_environment_webots_state_dir }} -/run/nm-gpu
 ReadOnlyPaths={{ simulation_environment_webots_repo_path }}
 
 [Install]

@@ -1111,6 +1111,83 @@ neuralmimicry/swarmhpc#398 (draft; not run against any host).
   - a timer that copies `coordinator-state.json` to the owner-backup path;
   - a Slurm memory reservation on qc03 and qc04.
 
+## GPU rendering (opt-in)
+
+Workers and the shared world render camera images on the CPU (Mesa
+llvmpipe) unless a GPU is spare. GPU rendering is off by default for the
+workers, and the soak does not use it.
+
+**Workers.** swarmhpc sets `webots_dphys_gpu: auto` on a host with
+`nm_gpu_host: true`. With that, the worker unit adds the GPU's CDI device
+and `NM_DPHYS_GPU=auto`. With it off, the units are byte for byte as
+before. `launch_worker.sh` then, before calibration:
+
+1. asks `gl_vendor.py select` for a vendor (purpose
+   `webots-dphys-<worker>`, a lease held by the launcher's PID);
+2. pins Webots' camera preferences to the `mesa` profile
+   (`webots_gl_prefs.py`), so that both renderers use the same shadow,
+   anti-aliasing, ambient-occlusion and texture settings;
+3. starts Webots once with `--sysinfo` to read the OpenGL renderer, and
+   falls back to Mesa if NVIDIA was chosen but did not load.
+
+The calibration key gains the renderer and the preference signature, so a
+GPU worker never reuses a CPU worker's calibration.
+
+`gl_vendor.py select` asks the `nm-gpu` arbiter when it can run (exit 0
+and `vendor=nvidia` = spare; anything else = Mesa). Without the arbiter it
+probes for itself. It picks NVIDIA only if all of these hold:
+- `/dev/nvidia0` exists;
+- `libGLX_nvidia.so.0` is installed;
+- no `llama-server` runs with `--fit` (Gail keeps GPU priority);
+- `nvidia-smi` reports at least the need plus 1024 MiB free.
+
+**Shared world.** `start-world.sh` uses the same tools, all opt-in. The
+defaults start the world exactly as before: `__GLX_VENDOR_LIBRARY_NAME=nvidia`
+and no tool runs.
+- `simulation_environment_webots_open_gl_vendor`: `nvidia` (default),
+  `mesa`, or `auto`. `auto` waits for an owner decision: on sm00, with a
+  `--fit` llama-server, it renders with Mesa.
+- `simulation_environment_webots_gl_prefs`: `none` (default) leaves
+  Webots' own camera preferences alone.
+- `simulation_environment_webots_gl_probe`: `false` (default). When true,
+  the start script asks Webots for its renderer and logs it. With `auto`, an
+  NVIDIA choice that did not load falls back to Mesa. A forced `nvidia` or
+  `mesa` never falls back.
+
+**Handoffs between renderers.** A robot's camera image must not change
+when it moves between a GPU worker and a CPU worker. Until
+`retina_check/run_check.sh` passes on the target host, keep GPU and CPU
+workers out of each other's handoff paths:
+
+```bash
+WEBOTS_HOME=<webots> scripts/dphys/retina_check/run_check.sh <out> \
+  --max-retina-delta <owner threshold> --a nvidia --b mesa --prefs mesa
+```
+
+The check renders one world (a fly and a NAO+ in front of coloured
+blocks, with shadows) once with each renderer. It compares the cameras
+frame by frame, both as full images and as the AARNN retina sees them.
+The retina view uses the same grey level, cell grid and log encoding as
+`device_mapper.hpp`: 12x8 for the fly eyes, 16x12 and 8x6 for the NAO
+cameras. Exit codes:
+- 0: every retina cell is within the threshold;
+- 1: at least one cell is over it;
+- 2: the renders cannot be compared;
+- 3: a render failed.
+
+**Still open.**
+- **Owner decisions:**
+  - the retina threshold (proposal: 0.02, a quarter of the 0.08 event
+    threshold);
+  - whether the shared world pins the `mesa` profile. That makes it
+    comparable with the workers, but changes what the robots see.
+- **Images:** the runtime image needs `libglx0` and `libegl1`. That means
+  a `dphys-images` run and a swarmhpc pin bump.
+- **Arbiter:** a host-built `nm-gpu` may not run inside the container
+  (glibc), so the workers fall back to the probe. The arbiter trusts only
+  lease files it owns, so it may ignore leases taken as container root.
+  Its configuration must be world-readable, or absent.
+
 ## Soak plan (about 24 h; not started)
 
 **Goal.** Run the distributed world for one day on both architectures
