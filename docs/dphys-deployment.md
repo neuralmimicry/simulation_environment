@@ -1141,11 +1141,18 @@ probes for itself. It picks NVIDIA only if all of these hold:
 - no `llama-server` runs with `--fit` (Gail keeps GPU priority);
 - `nvidia-smi` reports at least the need plus 1024 MiB free.
 
-**Shared world.** `start-world.sh` uses the same tools.
-- `simulation_environment_webots_open_gl_vendor`: `auto` (default),
-  `nvidia` or `mesa`.
+**Shared world.** `start-world.sh` uses the same tools, all opt-in. The
+defaults start the world exactly as before: `__GLX_VENDOR_LIBRARY_NAME=nvidia`
+and no tool runs.
+- `simulation_environment_webots_open_gl_vendor`: `nvidia` (default),
+  `mesa`, or `auto`. `auto` waits for an owner decision: on sm00, with a
+  `--fit` llama-server, it renders with Mesa.
 - `simulation_environment_webots_gl_prefs`: `none` (default) leaves
   Webots' own camera preferences alone.
+- `simulation_environment_webots_gl_probe`: `false` (default). When true,
+  the start script asks Webots for its renderer and logs it. With `auto`, an
+  NVIDIA choice that did not load falls back to Mesa. A forced `nvidia` or
+  `mesa` never falls back.
 
 **Handoffs between renderers.** A robot's camera image must not change
 when it moves between a GPU worker and a CPU worker. Until

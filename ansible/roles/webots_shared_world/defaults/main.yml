@@ -179,15 +179,19 @@ simulation_environment_webots_keepalive_interval_seconds: 60
 simulation_environment_webots_keepalive_window_seconds: 180
 simulation_environment_webots_keepalive_hold_file: /run/neuralmimicry/webots-world-hold
 # OpenGL for the world's cameras (physics is CPU-only either way):
-# - auto: the NVIDIA GPU when it has room beside Gail (the nm-gpu arbiter,
-#   else scripts/dphys/gl_vendor.py's own checks, which never take a GPU
-#   from a llama-server started with --fit), else Mesa (llvmpipe);
-# - nvidia: always the GPU (the behaviour before auto existed);
-# - mesa: always llvmpipe.
-# Either way the world falls back to Mesa if Webots does not get an NVIDIA
-# renderer. /etc/default/nm-webots-shared-world may override
-# NM_WEBOTS_GL_VENDOR.
-simulation_environment_webots_open_gl_vendor: auto
+# - nvidia (default): always the GPU, as before auto existed;
+# - mesa: always llvmpipe;
+# - auto (opt-in, an owner decision): the NVIDIA GPU when it has room beside
+#   Gail (the nm-gpu arbiter, else scripts/dphys/gl_vendor.py's own checks,
+#   which never take a GPU from a llama-server started with --fit), else
+#   Mesa. On sm00 with a --fit llama-server, auto renders with Mesa.
+# /etc/default/nm-webots-shared-world may override NM_WEBOTS_GL_VENDOR.
+simulation_environment_webots_open_gl_vendor: nvidia
+# Ask Webots at start which renderer it gets and log it (opt-in, default
+# off). With auto, an NVIDIA choice that did not load then falls back to
+# Mesa; a forced nvidia or mesa never falls back. The probe starts Webots
+# once more before the world, on the stream port.
+simulation_environment_webots_gl_probe: false
 # VRAM the world asks the arbiter for (it used 197 MiB on sm00, 16 Dec).
 simulation_environment_webots_gpu_need_mib: 256
 # Camera preferences pinned before each start (scripts/dphys/webots_gl_prefs.py).

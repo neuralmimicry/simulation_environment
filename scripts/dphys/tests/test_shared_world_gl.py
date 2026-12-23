@@ -96,11 +96,23 @@ class SharedWorldGlTest(unittest.TestCase):
 
     def test_auto_spare_gpu(self) -> None:
         self.set_arbiter(0, "vendor=nvidia device=0 uuid=GPU-aaaa")
-        run, err = self.start(NM_WEBOTS_GL_VENDOR="auto", NM_WEBOTS_GPU_NEED_MIB="256")
+        run, err = self.start(NM_WEBOTS_GL_VENDOR="auto", NM_WEBOTS_GPU_NEED_MIB="256", NM_WEBOTS_GL_PROBE="1")
         self.assertIn("vendor=nvidia", run)
         self.assertRegex(self.calls_made()[0], r"^lease --purpose webots-shared-world --need-mib 256 --pid [0-9]+$")
         self.assertIn("renderer NVIDIA GeForce RTX 3060", err)
         self.assertFalse(self.prefs_file().exists())  # NM_WEBOTS_GL_PREFS defaults to none
+
+    def test_probe_is_off_by_default(self) -> None:
+        self.set_arbiter(0, "vendor=nvidia device=0 uuid=GPU-aaaa")
+        run, err = self.start(NM_WEBOTS_GL_VENDOR="auto")
+        self.assertIn("vendor=nvidia", run)
+        self.assertIn("renderer unprobed", err)
+
+    def test_auto_without_the_probe_never_falls_back(self) -> None:
+        self.set_arbiter(0, "vendor=nvidia device=0 uuid=GPU-aaaa")
+        run, _ = self.start(NM_WEBOTS_GL_VENDOR="auto", FAKE_NVIDIA_RENDERER="llvmpipe (LLVM 21)")
+        self.assertIn("vendor=nvidia", run)
+        self.assertEqual(len(self.calls_made()), 1)  # the lease, no unlease
 
     def test_auto_busy_gpu_uses_mesa(self) -> None:
         self.set_arbiter(3, "reason=gail-fit")
@@ -110,15 +122,40 @@ class SharedWorldGlTest(unittest.TestCase):
 
     def test_auto_without_nvidia_renderer_falls_back(self) -> None:
         self.set_arbiter(0, "vendor=nvidia device=0 uuid=GPU-aaaa")
-        run, err = self.start(NM_WEBOTS_GL_VENDOR="auto", FAKE_NVIDIA_RENDERER="llvmpipe (LLVM 21)")
+        run, err = self.start(NM_WEBOTS_GL_VENDOR="auto", FAKE_NVIDIA_RENDERER="llvmpipe (LLVM 21)",
+                              NM_WEBOTS_GL_PROBE="1")
         self.assertIn("vendor=mesa", run)
         self.assertEqual(len(self.calls_made()), 2)
         self.assertTrue(self.calls_made()[1].startswith("unlease --purpose webots-shared-world --pid "))
 
     def test_forced_nvidia_skips_the_arbiter(self) -> None:
         self.set_arbiter(3, "reason=busy")
-        run, _ = self.start(NM_WEBOTS_GL_VENDOR="nvidia")
+        run, err = self.start(NM_WEBOTS_GL_VENDOR="nvidia")
         self.assertIn("vendor=nvidia", run)
+        self.assertEqual(self.calls_made(), [])
+        self.assertIn("OpenGL nvidia (forced); renderer unprobed; prefs none", err)
+
+    def test_forced_vendor_runs_no_tool(self) -> None:
+        # The role default (nvidia, prefs none, probe off) must start the world
+        # as the unit did before auto existed: no chooser, preference or probe.
+        tools = Path(self.tmp.name) / "tools"
+        tools.mkdir()
+        tool_calls = Path(self.tmp.name) / "tool-calls"
+        for name in ("gl_vendor.py", "webots_gl_prefs.py"):
+            (tools / name).write_text(f"import sys\nopen({str(tool_calls)!r}, 'a').write(' '.join(sys.argv) + '\\n')\n")
+        for vendor in ("nvidia", "mesa"):
+            run, _ = self.start(NM_WEBOTS_GL_VENDOR=vendor, NM_WEBOTS_TOOLS_DIR=str(tools))
+            self.assertIn(f"vendor={vendor}", run)
+        self.assertFalse(tool_calls.exists(), tool_calls.read_text() if tool_calls.exists() else "")
+
+    def test_forced_nvidia_never_falls_back(self) -> None:
+        self.set_arbiter(3, "reason=busy")
+        run, _ = self.start(NM_WEBOTS_GL_VENDOR="nvidia", FAKE_NVIDIA_RENDERER="llvmpipe (LLVM 21)")
+        self.assertIn("vendor=nvidia", run)
+        run, err = self.start(NM_WEBOTS_GL_VENDOR="nvidia", FAKE_NVIDIA_RENDERER="llvmpipe (LLVM 21)",
+                              NM_WEBOTS_GL_PROBE="1")
+        self.assertIn("vendor=nvidia", run)
+        self.assertIn("keeping NVIDIA (forced)", err)
         self.assertEqual(self.calls_made(), [])
 
     def test_auto_without_the_tools_uses_mesa(self) -> None:
