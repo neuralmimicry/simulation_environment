@@ -37,6 +37,14 @@ Environment=NM_CAMERA_RETINA_HEIGHT_ZEBRAFISH_S_18_EYE_RIGHT=1
 # rate of the NAO's CameraTop. Measured locally with the full fleet, this
 # alone made the world about 5x faster.
 Environment=NM_WEBOTS_CAMERA_PERIOD_MS={{ simulation_environment_webots_camera_period_ms | int }}
+{% if (simulation_environment_webots_ode_island_threads | int) > 1 %}
+# Step the robot bodies' physics islands in parallel (byte-identical results).
+Environment=WEBOTS_ODE_ISLAND_THREADS={{ simulation_environment_webots_ode_island_threads | int }}
+{% endif %}
+{% if (simulation_environment_webots_realtime_catchup_ms | int) > 0 %}
+# Recover realtime step overruns of up to this many milliseconds.
+Environment=WEBOTS_REALTIME_CATCHUP_MS={{ simulation_environment_webots_realtime_catchup_ms | int }}
+{% endif %}
 # OpenGL for the cameras: the start script picks the GPU (auto: only when it
 # has room beside Gail) or Mesa, pins the camera preferences and logs the
 # renderer. /etc/default/nm-webots-shared-world below overrides these.

@@ -165,9 +165,11 @@ PROTO HexapodRobot [
         height 24
         fieldOfView 1.117
       }
+      # A Webots DistanceSensor measures along its own +x axis: like the camera,
+      # both transducers face forward (the Freenove HC-SR04 module's pair).
       DistanceSensor {
         translation 0.165 0.024 0.050
-        rotation 0 0 1 1.5708
+        rotation 0 0 1 0
         name "hex_s_27_ultrasonic_left"
         type "sonar"
         lookupTable [
@@ -179,7 +181,7 @@ PROTO HexapodRobot [
       }
       DistanceSensor {
         translation 0.165 -0.024 0.050
-        rotation 0 0 1 1.5708
+        rotation 0 0 1 0
         name "hex_s_28_ultrasonic_right"
         type "sonar"
         lookupTable [

@@ -50,10 +50,13 @@ Each method makes the role check these things before it changes the service:
 - a deployment that changes the engine release does not also ask to keep the
   saved world snapshot (`simulation_environment_webots_preserve_runtime_viewpoint`).
 
-The role records the engine build that each controller was compiled against
-in `controller-builds/` under the service home. When that build changes, it
-runs `make clean` first, because libController's protocol differs between
-releases. In tarball mode an APT-installed `webots` package is held, not
+The role records, in `controller-builds/` under the service home, the engine
+build each controller was compiled against and a fingerprint of its sources:
+every file in the controller directory except the build output, plus the
+AARNN headers. When either changes, the role runs `make clean` first.
+libController's protocol differs between releases, and make cannot see a
+header that the previous build's dependency files do not list. A rollback to
+an older source tree also rebuilds from clean, with no manual step. In tarball mode an APT-installed `webots` package is held, not
 removed. The R2025a engine therefore stays at `/usr/local/webots`, and a
 rollback needs no download.
 

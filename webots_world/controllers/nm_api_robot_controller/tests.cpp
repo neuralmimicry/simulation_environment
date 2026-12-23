@@ -939,6 +939,39 @@ void test_nao_voice() {
   assert(onset_peak > 0.9f);
 }
 
+// A filter ringing down in silence must never reach subnormal numbers (each
+// read of one costs an x86 microcode assist; see kNaoAudioTiny); silence and
+// subnormal input still read as zero, and sound still comes through.
+void test_nao_hearing_no_subnormals() {
+  constexpr double kPi = 3.14159265358979323846;
+  HearingRig rig;
+  rig.feed(200.0, [&](std::size_t m, double t) { return (0.3 + 0.1 * m) * std::sin(2.0 * kPi * 440.0 * t); });
+  assert(*std::max_element(rig.values.begin(), rig.values.end()) > 0.5f);
+  bool flushed_to_zero = false;
+  // Six seconds of silence take every band's states through the range where
+  // they would turn subnormal (the 100 Hz band's after about 3.3 s).
+  for (int block = 0; block < 750; ++block) {
+    rig.feed(8.0, [](std::size_t, double) { return 0.0; });
+    assert(!rig.hearing.has_subnormal_state());
+    // level_db() adds 1e-15 to the power: -150 dB is a power of exactly zero.
+    flushed_to_zero = flushed_to_zero || rig.hearing.level_db(0, 0) < -149.999;
+  }
+  assert(flushed_to_zero);
+  for (float v : rig.values)
+    assert(v == 0.0f);
+  // Subnormal input reads as silence.
+  rig.feed(80.0, [](std::size_t, double) { return 1e-40; });
+  assert(!rig.hearing.has_subnormal_state());
+  for (float v : rig.values)
+    assert(v == 0.0f);
+  // Sound comes back through the flushed filters as before.
+  rig.feed(200.0, [&](std::size_t, double t) { return 0.5 * std::sin(2.0 * kPi * 1000.0 * t); });
+  float loudest = 0.0f;
+  for (float v : rig.values)
+    loudest = std::max(loudest, v);
+  assert(loudest > 0.5f);
+}
+
 void test_nao_audio_path() {
   // int16 little-endian, full scale 32767; float32 as is.
   const unsigned char s16[] = {0xFF, 0x7F, 0x01, 0x80, 0x00, 0x00, 0x00, 0x40};
@@ -971,6 +1004,24 @@ void test_nao_audio_path() {
   };
   assert(std::fabs(through(1000.0) - std::sqrt(0.5)) < 0.02);
   assert(through(20000.0) < 0.01 * std::sqrt(0.5));
+
+  // A subnormal float32 sample reads as zero; ringing down after a burst, the
+  // decimator never hands on a subnormal sample (see kNaoAudioTiny).
+  const float tiny[] = {1e-40f, -1e-41f, 1e-30f};
+  out.clear();
+  assert(nm_webots::nao_pcm_to_float(tiny, sizeof(tiny), nm_webots::NaoPcmFormat::float32, out) == 3);
+  assert(out[0] == 0.0f && out[1] == 0.0f && out[2] == 1e-30f);
+  {
+    nm_webots::NaoDecimator decimator;
+    decimator.configure(3, 48000.0);
+    std::vector<float> in(48000 * 3, 0.0f), kept;
+    for (std::size_t i = 0; i < 480; ++i)
+      in[i] = static_cast<float>(std::sin(2.0 * kPi * 1000.0 * i / 48000.0));
+    decimator.process(in.data(), in.size(), kept);
+    for (float v : kept)
+      assert(std::fpclassify(v) != FP_SUBNORMAL);
+    assert(kept.back() == 0.0f);
+  }
 
   // The stub room delays each path by distance / c and scales it by 1 / d.
   nm_webots::NaoSelfHearingStub room;
@@ -2890,6 +2941,7 @@ int main() {
   test_nao_led_drive();
   test_nao_joint_drive();
   test_nao_hearing();
+  test_nao_hearing_no_subnormals();
   test_nao_voice();
   test_nao_audio_path();
   test_camera_sampling();

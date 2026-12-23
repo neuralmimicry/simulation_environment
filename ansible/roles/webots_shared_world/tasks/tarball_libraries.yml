@@ -1,0 +1,60 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+---
+# Proves the unpacked fork build in simulation_environment_webots_install_dir
+# can load every library it needs before install.yml moves the stable Webots
+# path to it, so a missing runtime package fails the play while the running
+# world keeps its current engine. Covers the engine, its own and controller
+# libraries, and the Qt xcb platform plugin (bundled, or the system one when
+# the build links the distribution's Qt). The sample projects' libraries are
+# left out: Webots resolves them from their own project folders.
+
+- name: List the libraries the pinned Webots build cannot load
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      dir={{ simulation_environment_webots_install_dir | quote }}
+      if [[ ! -x "$dir/bin/webots-bin" ]]; then
+        echo absent
+        exit 0
+      fi
+      export LD_LIBRARY_PATH="$dir/lib/webots:$dir/lib/controller"
+      files=("$dir/bin/webots-bin" "$dir"/lib/webots/*.so* "$dir"/lib/controller/*.so*)
+      qxcb="$dir/lib/webots/qt/plugins/platforms/libqxcb.so"
+      if [[ ! -e "$qxcb" ]]; then
+        qxcb="$(compgen -G '/usr/lib/*/qt6/plugins/platforms/libqxcb.so' | head -n 1 || true)"
+      fi
+      if [[ -n "$qxcb" ]]; then
+        files+=("$qxcb")
+      else
+        echo "Qt xcb platform plugin (libqxcb.so)"
+      fi
+      for f in "${files[@]}"; do
+        [[ -f "$f" && ! -L "$f" ]] || continue
+        { ldd "$f" 2>/dev/null || true; } | sed -n 's/^[[:space:]]*\([^[:space:]]*\) => not found$/\1/p'
+      done | sort -u
+    executable: /bin/bash
+  register: simulation_environment_webots_tarball_unresolved
+  changed_when: false
+  # Read-only; in check mode a build that is not unpacked yet reads "absent".
+  check_mode: false
+
+- name: Require every library the pinned Webots build loads to be installed
+  ansible.builtin.assert:
+    that:
+      - simulation_environment_webots_tarball_unresolved.stdout | trim in ['', 'absent']
+      - (simulation_environment_webots_tarball_unresolved.stdout | trim) != 'absent' or ansible_check_mode
+    fail_msg: >-
+      {% if (simulation_environment_webots_tarball_unresolved.stdout | trim) == 'absent' %}
+      {{ simulation_environment_webots_install_dir }}/bin/webots-bin is missing,
+      so the build was not unpacked.
+      {% else %}
+      {{ simulation_environment_webots_install_dir }} cannot load:
+      {{ simulation_environment_webots_tarball_unresolved.stdout_lines | join(', ') }}.
+      Add the packages that provide them to
+      simulation_environment_webots_tarball_runtime_packages.
+      {% endif %}
+      The stable Webots path and the running world are unchanged.
+    quiet: true
