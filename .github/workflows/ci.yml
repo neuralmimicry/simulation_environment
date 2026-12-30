@@ -191,3 +191,8 @@ jobs:
         env:
           ANSIBLE_CONFIG: ./ansible.cfg
         run: ansible-playbook -i localhost, -c local tests/webots_install_vars.yml
+      - name: Webots Deployment soft spread, no pin
+        working-directory: ansible
+        env:
+          ANSIBLE_CONFIG: ./ansible.cfg
+        run: ansible-playbook -i localhost, -c local tests/webots_site_service_spread.yml
