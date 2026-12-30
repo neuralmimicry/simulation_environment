@@ -1,0 +1,88 @@
+# SPDX-FileCopyrightText: masterkiga
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE in the project root.
+---
+# The Webots site service runs two or more replicas (HPA minimum 2). They must
+# prefer different nodes (a soft hostname topology spread) but never wait for
+# that, and never be pinned: the scheduler picks the nodes from live capacity.
+# Renders the Deployment on the control node only:
+#   ansible-playbook -i localhost, -c local tests/webots_site_service_spread.yml
+- name: The Webots Deployment spreads its replicas softly across nodes, unpinned
+  hosts: localhost
+  gather_facts: false
+  vars_files:
+    - ../roles/webots_site_service/defaults/main.yml
+  vars:
+    webots_template: "{{ playbook_dir }}/../roles/webots_site_service/templates/webots-stack.yaml.j2"
+    # Values the role computes at run time. Fixtures only: nothing secret.
+    continuum_tenant_webots_image_effective: "ghcr.io/neuralmimicry/webots:test-fixture"
+    continuum_tenant_webots_replicas_effective: 2
+    continuum_tenant_webots_env_items: []
+    continuum_tenant_webots_secret_key_effective: fixture-only-webots-secret-key
+    continuum_tenant_webots_registry_secret_enabled_effective: false
+    continuum_tenant_webots_registry_secret_create_enabled_effective: false
+    continuum_tenant_webots_registry_secret_sync_enabled_effective: false
+    continuum_tenant_webots_registry_secret_dockerconfigjson_effective: ""
+  tasks:
+    - name: Load the neuralmimicry site profile (what swarmhpc deploys with)
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../vars/neuralmimicry-site.yml"
+        name: site_profile
+
+    - name: Render the Deployment with the role defaults, the site profile, and the spread switched off
+      ansible.builtin.set_fact:
+        webots_deployment_role_default: >-
+          {{ lookup('ansible.builtin.template', webots_template)
+             | from_yaml_all | select('mapping') | selectattr('kind', 'equalto', 'Deployment') | first }}
+        webots_deployment_site: >-
+          {{ lookup('ansible.builtin.template', webots_template,
+                    template_vars={
+                      'continuum_tenant_webots_soft_spread_enable':
+                        site_profile.continuum_tenant_webots_soft_spread_enable
+                        | default(continuum_tenant_webots_soft_spread_enable),
+                      'continuum_tenant_webots_node_name':
+                        site_profile.continuum_tenant_webots_node_name
+                        | default(continuum_tenant_webots_node_name),
+                      'continuum_tenant_webots_node_selector':
+                        site_profile.continuum_tenant_webots_node_selector
+                        | default(continuum_tenant_webots_node_selector)})
+             | from_yaml_all | select('mapping') | selectattr('kind', 'equalto', 'Deployment') | first }}
+        webots_deployment_switched_off: >-
+          {{ lookup('ansible.builtin.template', webots_template,
+                    template_vars={'continuum_tenant_webots_soft_spread_enable': false})
+             | from_yaml_all | select('mapping') | selectattr('kind', 'equalto', 'Deployment') | first }}
+
+    - name: One soft hostname spread over the Deployment's own pods, and no pin
+      vars:
+        pod_spec: "{{ item.deployment.spec.template.spec }}"
+        pod_labels: "{{ item.deployment.spec.template.metadata.labels }}"
+        spreads: "{{ pod_spec.topologySpreadConstraints | default([]) }}"
+        host_spreads: "{{ spreads | selectattr('topologyKey', 'equalto', 'kubernetes.io/hostname') | list }}"
+      ansible.builtin.assert:
+        that:
+          - host_spreads | length == 1
+          - host_spreads[0].whenUnsatisfiable == 'ScheduleAnyway'
+          - host_spreads[0].maxSkew | int == 1
+          - host_spreads[0].labelSelector.matchLabels == pod_labels
+          - host_spreads[0].matchLabelKeys | default([]) == ['pod-template-hash']
+          - item.deployment.spec.selector.matchLabels == pod_labels
+          # A soft spread only: nothing may hold a pod Pending for it.
+          - spreads | selectattr('whenUnsatisfiable', 'equalto', 'DoNotSchedule') | list | length == 0
+          - "'kubernetes.io/hostname' not in (pod_spec.nodeSelector | default({}))"
+          - (pod_spec.affinity.nodeAffinity | default({}) | to_json) is not search('kubernetes.io/hostname')
+        fail_msg: >-
+          {{ item.case }}: expected one kubernetes.io/hostname spread with maxSkew 1,
+          ScheduleAnyway and the Deployment's own pod labels, and no hostname pin.
+        quiet: true
+      loop:
+        - {case: role defaults, deployment: "{{ webots_deployment_role_default }}"}
+        - {case: neuralmimicry site profile, deployment: "{{ webots_deployment_site }}"}
+      loop_control:
+        label: "{{ item.case }}"
+
+    - name: The switch removes the spread
+      ansible.builtin.assert:
+        that:
+          - webots_deployment_switched_off.spec.template.spec.topologySpreadConstraints is not defined
+        quiet: true

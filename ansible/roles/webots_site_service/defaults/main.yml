@@ -102,6 +102,10 @@ continuum_tenant_webots_secret_key: "{{ lookup('env', 'WEBOTS_SECRET_KEY') | def
 
 continuum_tenant_webots_node_name: ""
 continuum_tenant_webots_node_selector: {}
+# Soft hostname spread (maxSkew 1, ScheduleAnyway) over the Deployment's own
+# pods: replicas prefer different nodes but are never held Pending for it, and
+# no host is named. The scheduler places them from live capacity.
+continuum_tenant_webots_soft_spread_enable: true
 continuum_tenant_webots_resources:
   requests:
     cpu: "250m"

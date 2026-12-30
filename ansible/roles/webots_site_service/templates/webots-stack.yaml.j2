@@ -113,6 +113,22 @@ spec:
         {{ item.0 }}: {{ item.1 | quote }}
 {% endfor %}
 {% endif %}
+{% if continuum_tenant_webots_soft_spread_enable | default(true) | bool %}
+      # Soft spread: replicas prefer different nodes, so one node or kubelet
+      # restart does not take every replica, but a pod is never left Pending
+      # for it. The scheduler still picks the nodes from live capacity.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ continuum_tenant_webots_name }}
+              app.kubernetes.io/component: api
+          # Count only pods of the same revision, so a rollout spreads the new
+          # pods instead of balancing them against pods that are going away.
+          matchLabelKeys: [pod-template-hash]
+{% endif %}
       containers:
         - name: webots
           image: {{ continuum_tenant_webots_image_effective | quote }}
